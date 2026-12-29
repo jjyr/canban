@@ -654,17 +654,216 @@ fn qualify_id_value(
     }
 }
 
-fn remap_string(id: &mut String, map: &std::collections::HashMap<String, String>) {
-    if let Some(mapped) = map.get(id.as_str()) {
-        *id = mapped.clone();
+#[derive(Default)]
+struct IdTable {
+    map: std::collections::HashMap<String, String>,
+}
+
+impl IdTable {
+    fn remap(&self, id: &mut String) {
+        if let Some(mapped) = self.map.get(id.as_str()) {
+            *id = mapped.clone();
+        }
+    }
+
+    fn remap_opt(&self, id: &mut Option<String>) {
+        if let Some(cur) = id.as_deref()
+            && let Some(mapped) = self.map.get(cur)
+        {
+            *id = Some(mapped.clone());
+        }
+    }
+
+    fn get(&self, raw: &str) -> Option<&str> {
+        self.map.get(raw).map(String::as_str)
+    }
+
+    fn qualify(&mut self, host_id: &str, raw_id: &str) -> String {
+        self.map
+            .entry(raw_id.to_owned())
+            .or_insert_with(|| qualify_host_id(host_id, raw_id))
+            .clone()
     }
 }
 
-fn remap_opt(id: &mut Option<String>, map: &std::collections::HashMap<String, String>) {
-    if let Some(cur) = id.as_deref()
-        && let Some(mapped) = map.get(cur)
-    {
-        *id = Some(mapped.clone());
+/// Coordinates collision planning across entity collections that share a single
+/// ID namespace (e.g. `terminals` and terminal-backed `scheduled_runs`,
+/// `configuration_sessions`, and `merge_batches`).
+struct SharedIdNamespace<'a> {
+    host_id: &'a str,
+    existing: std::collections::HashSet<&'a str>,
+    table: IdTable,
+}
+
+impl<'a> SharedIdNamespace<'a> {
+    fn new(host_id: &'a str, existing: impl IntoIterator<Item = &'a str>) -> Self {
+        Self {
+            host_id,
+            existing: existing.into_iter().collect(),
+            table: IdTable::default(),
+        }
+    }
+
+    fn plan_shared<T>(
+        &mut self,
+        existing: &[T],
+        remote: &[T],
+        id_of: impl Fn(&T) -> &str,
+        force_qualify: impl Fn(&T) -> bool,
+    ) -> IdTable {
+        let own_existing: std::collections::HashSet<&str> = existing.iter().map(&id_of).collect();
+        let mut table = IdTable::default();
+        for item in remote {
+            let raw_id = id_of(item);
+            if force_qualify(item)
+                || own_existing.contains(raw_id)
+                || self.existing.contains(raw_id)
+            {
+                let q = self.table.qualify(self.host_id, raw_id);
+                table.map.insert(raw_id.to_owned(), q);
+            }
+        }
+        table
+    }
+
+    fn finish<T>(mut self, remote: &[T], id_of: impl Fn(&T) -> &str) -> IdTable {
+        for item in remote {
+            let raw_id = id_of(item);
+            if self.existing.contains(raw_id) {
+                self.table.qualify(self.host_id, raw_id);
+            }
+        }
+        self.table
+    }
+}
+
+/// Encapsulates multi-host entity ownership registration, collision detection,
+/// deterministic `qualify_host_id` remapping, and remap-table recording.
+struct HostMergeContext<'a> {
+    host_id: &'a str,
+    entity_hosts: &'a mut BTreeMap<String, String>,
+}
+
+impl<'a> HostMergeContext<'a> {
+    fn new(host_id: &'a str, entity_hosts: &'a mut BTreeMap<String, String>) -> Self {
+        Self {
+            host_id,
+            entity_hosts,
+        }
+    }
+
+    fn register_ids<T>(&mut self, items: &[T], id_of: impl Fn(&T) -> &str) {
+        for item in items {
+            self.entity_hosts
+                .insert(id_of(item).to_owned(), self.host_id.to_owned());
+        }
+    }
+
+    fn register_hosted_ids<T>(
+        &mut self,
+        items: &mut [T],
+        host_of: impl Fn(&mut T) -> &mut String,
+        id_of: impl Fn(&T) -> &str,
+    ) {
+        for item in items {
+            let host = host_of(item);
+            if host.is_empty() {
+                *host = self.host_id.to_owned();
+            }
+            self.entity_hosts
+                .insert(id_of(item).to_owned(), self.host_id.to_owned());
+        }
+    }
+
+    fn claim_owner(&mut self, id: &str) {
+        self.entity_hosts
+            .entry(id.to_owned())
+            .or_insert_with(|| self.host_id.to_owned());
+    }
+
+    fn plan_ids<T>(
+        &self,
+        existing: &[T],
+        remote: &[T],
+        id_of: impl Fn(&T) -> &str,
+        force_qualify: impl Fn(&T) -> bool,
+    ) -> IdTable {
+        let existing_ids: std::collections::HashSet<&str> = existing.iter().map(&id_of).collect();
+        let mut table = IdTable::default();
+        for item in remote {
+            let raw_id = id_of(item);
+            if force_qualify(item) || existing_ids.contains(raw_id) {
+                table.qualify(self.host_id, raw_id);
+            }
+        }
+        table
+    }
+
+    fn merge_into<T>(
+        &mut self,
+        target: &mut Vec<T>,
+        remote: Vec<T>,
+        id_mut: impl Fn(&mut T) -> &mut String,
+        mut remap: impl FnMut(&mut T),
+        mut table: Option<&mut IdTable>,
+    ) {
+        let existing: std::collections::HashSet<String> =
+            target.iter_mut().map(|item| id_mut(item).clone()).collect();
+        for mut item in remote {
+            remap(&mut item);
+            let id = id_mut(&mut item);
+            if existing.contains(id.as_str()) {
+                let q = qualify_host_id(self.host_id, id);
+                let raw = std::mem::replace(id, q.clone());
+                if let Some(table) = table.as_deref_mut() {
+                    table.map.insert(raw, q);
+                }
+            }
+            let final_id = id_mut(&mut item).clone();
+            self.claim_owner(&final_id);
+            if !existing.contains(&final_id) {
+                target.push(item);
+            }
+        }
+    }
+
+    fn merge_entities<T>(
+        &mut self,
+        target: &mut Vec<T>,
+        remote: Vec<T>,
+        id_mut: impl Fn(&mut T) -> &mut String,
+        remap: impl FnMut(&mut T),
+    ) {
+        self.merge_into(target, remote, id_mut, remap, None);
+    }
+
+    fn merge_mapped_entities<T>(
+        &mut self,
+        target: &mut Vec<T>,
+        remote: Vec<T>,
+        id_mut: impl Fn(&mut T) -> &mut String,
+        remap: impl FnMut(&mut T),
+    ) -> IdTable {
+        let mut table = IdTable::default();
+        self.merge_into(target, remote, id_mut, remap, Some(&mut table));
+        table
+    }
+
+    fn apply_planned_entities<T>(
+        &mut self,
+        target: &mut Vec<T>,
+        remote: Vec<T>,
+        table: &IdTable,
+        id_mut: impl Fn(&mut T) -> &mut String,
+        mut remap: impl FnMut(&mut T),
+    ) {
+        for mut item in remote {
+            remap(&mut item);
+            let id = id_mut(&mut item);
+            table.remap(id);
+            self.claim_owner(id);
+            target.push(item);
+        }
     }
 }
 
@@ -702,662 +901,370 @@ pub fn merge_host_snapshots(
 
 impl Snapshot {
     pub fn register_host_entities(&mut self, host_id: &str) {
-        let h = host_id.to_owned();
-        for s in &mut self.workflow_sources {
-            if s.host_id.is_empty() {
-                s.host_id = h.clone();
-            }
-        }
-        for r in &mut self.workflow_revisions {
-            if r.host_id.is_empty() {
-                r.host_id = h.clone();
-            }
-        }
-        for st in &mut self.schedule_states {
-            if st.host_id.is_empty() {
-                st.host_id = h.clone();
-            }
-        }
-        for sr in &mut self.scheduled_runs {
-            if sr.host_id.is_empty() {
-                sr.host_id = h.clone();
-            }
-        }
-        for p in &self.projects {
-            self.client.entity_hosts.insert(p.id.clone(), h.clone());
-        }
-        for c in &self.cards {
-            self.client.entity_hosts.insert(c.id.clone(), h.clone());
-        }
-        for t in &self.terminals {
-            self.client.entity_hosts.insert(t.id.clone(), h.clone());
-        }
-        for w in &self.worktrees {
-            self.client.entity_hosts.insert(w.id.clone(), h.clone());
-        }
-        for r in &self.workflow_runs {
-            self.client.entity_hosts.insert(r.id.clone(), h.clone());
-        }
-        for s in &self.workflow_sources {
-            self.client.entity_hosts.insert(s.id.clone(), h.clone());
-        }
-        for r in &self.workflow_revisions {
-            self.client.entity_hosts.insert(r.id.clone(), h.clone());
-        }
-        for cs in &self.configuration_sessions {
-            self.client.entity_hosts.insert(cs.id.clone(), h.clone());
-        }
-        for mb in &self.merge_batches {
-            self.client.entity_hosts.insert(mb.id.clone(), h.clone());
-        }
-        for st in &self.schedule_states {
-            self.client.entity_hosts.insert(st.id.clone(), h.clone());
-        }
-        for sr in &self.scheduled_runs {
-            self.client.entity_hosts.insert(sr.id.clone(), h.clone());
-        }
-        for gi in &self.github_issues {
-            self.client.entity_hosts.insert(gi.id.clone(), h.clone());
-        }
-        for cr in &self.card_reads {
-            self.client.entity_hosts.insert(cr.id.clone(), h.clone());
-        }
-        for rem in &self.reminders {
-            self.client.entity_hosts.insert(rem.id.clone(), h.clone());
-        }
-        for rep in &self.reports {
-            self.client.entity_hosts.insert(rep.id.clone(), h.clone());
-        }
-        for note in &self.notes {
-            self.client.entity_hosts.insert(note.id.clone(), h.clone());
-        }
-        for notice in &self.notices {
-            self.client
-                .entity_hosts
-                .insert(notice.id.clone(), h.clone());
-        }
-        for art in &self.artifacts {
-            self.client.entity_hosts.insert(art.id.clone(), h.clone());
-        }
-        for conv in &self.conversations {
-            self.client.entity_hosts.insert(conv.id.clone(), h.clone());
-        }
-        for q in &self.questions {
-            self.client.entity_hosts.insert(q.id.clone(), h.clone());
-        }
-        for ne in &self.note_events {
-            self.client.entity_hosts.insert(ne.id.clone(), h.clone());
-        }
-        for rd in &self.review_drafts {
-            self.client
-                .entity_hosts
-                .insert(rd.card_id.clone(), h.clone());
-        }
-        for sub in &self.event_subscriptions {
-            self.client.entity_hosts.insert(sub.id.clone(), h.clone());
-        }
         for pa in &mut self.pending_actions {
             if pa.host_id.is_empty() || (pa.host_id == "local" && host_id != "local") {
-                pa.host_id = h.clone();
+                pa.host_id = host_id.to_owned();
             }
         }
-        for b in &self.bots {
-            self.client.entity_hosts.insert(b.id.clone(), h.clone());
-        }
-        for bs in &self.bot_schedules {
-            self.client.entity_hosts.insert(bs.id.clone(), h.clone());
-        }
-        for t in &self.chat_threads {
-            self.client.entity_hosts.insert(t.id.clone(), h.clone());
-        }
-        for pa in &self.pending_actions {
-            self.client.entity_hosts.insert(pa.id.clone(), h.clone());
-        }
-        for s in &self.acp_sessions {
-            self.client.entity_hosts.insert(s.id.clone(), h.clone());
-        }
-        for ca in &self.channel_accounts {
-            self.client.entity_hosts.insert(ca.id.clone(), h.clone());
-        }
-        for cb in &self.channel_bindings {
-            self.client.entity_hosts.insert(cb.id.clone(), h.clone());
-        }
-        for cp in &self.channel_pairings {
-            self.client.entity_hosts.insert(cp.id.clone(), h.clone());
-        }
-        for ps in &self.prompt_snippets {
-            self.client.entity_hosts.insert(ps.id.clone(), h.clone());
-        }
-        for qw in &self.queued_workflows {
-            self.client
-                .entity_hosts
-                .insert(qw.thread_id.clone(), h.clone());
-        }
+
+        let mut ctx = HostMergeContext::new(host_id, &mut self.client.entity_hosts);
+        ctx.register_hosted_ids(&mut self.workflow_sources, |s| &mut s.host_id, |s| &s.id);
+        ctx.register_hosted_ids(&mut self.workflow_revisions, |r| &mut r.host_id, |r| &r.id);
+        ctx.register_hosted_ids(&mut self.schedule_states, |s| &mut s.host_id, |s| &s.id);
+        ctx.register_hosted_ids(&mut self.scheduled_runs, |r| &mut r.host_id, |r| &r.id);
+
+        ctx.register_ids(&self.projects, |p| &p.id);
+        ctx.register_ids(&self.cards, |c| &c.id);
+        ctx.register_ids(&self.terminals, |t| &t.id);
+        ctx.register_ids(&self.worktrees, |w| &w.id);
+        ctx.register_ids(&self.workflow_runs, |r| &r.id);
+        ctx.register_ids(&self.configuration_sessions, |cs| &cs.id);
+        ctx.register_ids(&self.merge_batches, |mb| &mb.id);
+        ctx.register_ids(&self.github_issues, |gi| &gi.id);
+        ctx.register_ids(&self.card_reads, |cr| &cr.id);
+        ctx.register_ids(&self.reminders, |rem| &rem.id);
+        ctx.register_ids(&self.reports, |rep| &rep.id);
+        ctx.register_ids(&self.notes, |n| &n.id);
+        ctx.register_ids(&self.notices, |n| &n.id);
+        ctx.register_ids(&self.artifacts, |a| &a.id);
+        ctx.register_ids(&self.conversations, |c| &c.id);
+        ctx.register_ids(&self.questions, |q| &q.id);
+        ctx.register_ids(&self.note_events, |e| &e.id);
+        ctx.register_ids(&self.review_drafts, |rd| &rd.card_id);
+        ctx.register_ids(&self.event_subscriptions, |s| &s.id);
+        ctx.register_ids(&self.bots, |b| &b.id);
+        ctx.register_ids(&self.bot_schedules, |bs| &bs.id);
+        ctx.register_ids(&self.chat_threads, |t| &t.id);
+        ctx.register_ids(&self.pending_actions, |pa| &pa.id);
+        ctx.register_ids(&self.acp_sessions, |s| &s.id);
+        ctx.register_ids(&self.channel_accounts, |ca| &ca.id);
+        ctx.register_ids(&self.channel_bindings, |cb| &cb.id);
+        ctx.register_ids(&self.channel_pairings, |cp| &cp.id);
+        ctx.register_ids(&self.prompt_snippets, |ps| &ps.id);
+        ctx.register_ids(&self.queued_workflows, |qw| &qw.thread_id);
     }
 
     pub fn merge_remote_snapshot(&mut self, mut remote: Snapshot, summary: HostSummary) {
-        use std::collections::{HashMap, HashSet};
-
         let host_id = summary.id.clone();
         let host_offline = summary.is_offline();
         remote.register_host_entities(&host_id);
         self.client.host_summaries.insert(host_id.clone(), summary);
 
-        let existing_projects: HashSet<String> =
-            self.projects.iter().map(|p| p.id.clone()).collect();
-        let existing_cards: HashSet<String> = self.cards.iter().map(|c| c.id.clone()).collect();
-        let existing_terminals: HashSet<String> =
-            self.terminals.iter().map(|t| t.id.clone()).collect();
-        let existing_worktrees: HashSet<String> =
-            self.worktrees.iter().map(|w| w.id.clone()).collect();
-        let existing_workflow_sources: HashSet<String> =
-            self.workflow_sources.iter().map(|w| w.id.clone()).collect();
-        let existing_workflow_revisions: HashSet<String> = self
-            .workflow_revisions
-            .iter()
-            .map(|r| r.id.clone())
-            .collect();
-        let existing_workflow_runs: HashSet<String> =
-            self.workflow_runs.iter().map(|r| r.id.clone()).collect();
-        let existing_config_sessions: HashSet<String> = self
-            .configuration_sessions
-            .iter()
-            .map(|c| c.id.clone())
-            .collect();
-        let existing_merge_batches: HashSet<String> =
-            self.merge_batches.iter().map(|b| b.id.clone()).collect();
-        let existing_schedule_states: HashSet<String> =
-            self.schedule_states.iter().map(|s| s.id.clone()).collect();
-        let existing_scheduled_runs: HashSet<String> =
-            self.scheduled_runs.iter().map(|r| r.id.clone()).collect();
-        let existing_github_issues: HashSet<String> =
-            self.github_issues.iter().map(|g| g.id.clone()).collect();
-        let existing_card_reads: HashSet<String> =
-            self.card_reads.iter().map(|c| c.id.clone()).collect();
-        let existing_reminders: HashSet<String> =
-            self.reminders.iter().map(|r| r.id.clone()).collect();
-        let existing_reports: HashSet<String> = self.reports.iter().map(|r| r.id.clone()).collect();
-        let existing_notes: HashSet<String> = self.notes.iter().map(|n| n.id.clone()).collect();
-        let existing_notices: HashSet<String> = self.notices.iter().map(|n| n.id.clone()).collect();
-        let existing_artifacts: HashSet<String> =
-            self.artifacts.iter().map(|a| a.id.clone()).collect();
-        let existing_conversations: HashSet<String> =
-            self.conversations.iter().map(|c| c.id.clone()).collect();
-        let existing_questions: HashSet<String> =
-            self.questions.iter().map(|q| q.id.clone()).collect();
-        let existing_note_events: HashSet<String> =
-            self.note_events.iter().map(|e| e.id.clone()).collect();
-        let existing_review_drafts: HashSet<String> = self
-            .review_drafts
-            .iter()
-            .map(|d| d.card_id.clone())
-            .collect();
-        let existing_event_subscriptions: HashSet<String> = self
-            .event_subscriptions
-            .iter()
-            .map(|s| s.id.clone())
-            .collect();
-        let existing_bots: HashSet<String> = self.bots.iter().map(|b| b.id.clone()).collect();
-        let existing_bot_schedules: HashSet<String> =
-            self.bot_schedules.iter().map(|s| s.id.clone()).collect();
-        let existing_chat_threads: HashSet<String> =
-            self.chat_threads.iter().map(|t| t.id.clone()).collect();
-        let existing_pending_actions: HashSet<String> =
-            self.pending_actions.iter().map(|p| p.id.clone()).collect();
-        let existing_acp_sessions: HashSet<String> =
-            self.acp_sessions.iter().map(|s| s.id.clone()).collect();
-        let existing_channel_accounts: HashSet<String> =
-            self.channel_accounts.iter().map(|a| a.id.clone()).collect();
-        let existing_channel_bindings: HashSet<String> =
-            self.channel_bindings.iter().map(|b| b.id.clone()).collect();
-        let existing_channel_pairings: HashSet<String> =
-            self.channel_pairings.iter().map(|p| p.id.clone()).collect();
-        let existing_prompt_snippets: HashSet<String> =
-            self.prompt_snippets.iter().map(|s| s.id.clone()).collect();
-        let existing_queued_workflows: HashSet<String> = self
-            .queued_workflows
-            .iter()
-            .map(|q| q.thread_id.clone())
-            .collect();
+        let mut ctx = HostMergeContext::new(&host_id, &mut self.client.entity_hosts);
 
-        let mut project_map: HashMap<String, String> = HashMap::new();
-        let mut card_map: HashMap<String, String> = HashMap::new();
-        let mut terminal_map: HashMap<String, String> = HashMap::new();
-        let mut config_session_map: HashMap<String, String> = HashMap::new();
-        let mut merge_batch_map: HashMap<String, String> = HashMap::new();
-        let mut worktree_map: HashMap<String, String> = HashMap::new();
-        let mut workflow_source_map: HashMap<String, String> = HashMap::new();
-        let mut workflow_revision_map: HashMap<String, String> = HashMap::new();
-        let mut workflow_run_map: HashMap<String, String> = HashMap::new();
-        let mut schedule_map: HashMap<String, String> = HashMap::new();
-        let mut scheduled_run_map: HashMap<String, String> = HashMap::new();
-        let mut note_map: HashMap<String, String> = HashMap::new();
-        let mut bot_map: HashMap<String, String> = HashMap::new();
-        let mut chat_thread_map: HashMap<String, String> = HashMap::new();
-        let mut acp_session_map: HashMap<String, String> = HashMap::new();
-
-        // 1. Projects
-        for mut p in remote.projects {
-            if existing_projects.contains(&p.id) {
-                let q = qualify_host_id(&host_id, &p.id);
-                project_map.insert(p.id, q.clone());
-                p.id = q;
-            }
-            self.client
-                .entity_hosts
-                .entry(p.id.clone())
-                .or_insert_with(|| host_id.clone());
-            if !existing_projects.contains(&p.id) {
-                self.projects.push(p);
-            }
-        }
-
-        // 2. Cards (build card_map before runs/terminals/comments/drafts)
-        for mut c in remote.cards {
-            remap_string(&mut c.project_id, &project_map);
-            if existing_cards.contains(&c.id) {
-                let q = qualify_host_id(&host_id, &c.id);
-                card_map.insert(c.id, q.clone());
-                c.id = q;
-            }
-            self.cards.push(c);
-        }
-
-        // 3. Worktrees
-        for mut w in remote.worktrees {
-            remap_string(&mut w.project_id, &project_map);
-            if existing_worktrees.contains(&w.id) {
-                let q = qualify_host_id(&host_id, &w.id);
-                worktree_map.insert(w.id, q.clone());
-                w.id = q;
-            }
-            self.client
-                .entity_hosts
-                .entry(w.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.worktrees.push(w);
-        }
-
-        // 4. Workflow sources & revisions (always qualify remote __global entries or collisions)
-        for mut wr in remote.workflow_revisions {
-            if wr.host_id.is_empty() {
-                wr.host_id = host_id.clone();
-            }
-            let is_global = wr.project_id == GLOBAL_PROJECT_ID;
-            remap_string(&mut wr.project_id, &project_map);
-            if is_global || existing_workflow_revisions.contains(&wr.id) {
-                let q = qualify_host_id(&host_id, &wr.id);
-                workflow_revision_map.insert(wr.id, q.clone());
-                wr.id = q;
-            }
-            self.client
-                .entity_hosts
-                .entry(wr.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.workflow_revisions.push(wr);
-        }
-        for mut ws in remote.workflow_sources {
-            if ws.host_id.is_empty() {
-                ws.host_id = host_id.clone();
-            }
-            let is_global = ws.project_id == GLOBAL_PROJECT_ID;
-            remap_string(&mut ws.project_id, &project_map);
-            remap_string(&mut ws.revision_id, &workflow_revision_map);
-            if is_global || existing_workflow_sources.contains(&ws.id) {
-                let q = qualify_host_id(&host_id, &ws.id);
-                workflow_source_map.insert(ws.id, q.clone());
-                ws.id = q;
-            }
-            self.client
-                .entity_hosts
-                .entry(ws.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.workflow_sources.push(ws);
-        }
-
-        // 5. Terminals (and AgentRuns) & ScheduledRuns & ScheduleStates
-        // Pre-pass shared-ID entities (`scheduled_runs`, `configuration_sessions`, `merge_batches`,
-        // and `terminals`) together so cross-references and `id == terminal.id` joins stay aligned.
-        for sr in &remote.scheduled_runs {
-            let is_global = sr.project_id == GLOBAL_PROJECT_ID;
-            if is_global
-                || existing_scheduled_runs.contains(&sr.id)
-                || existing_terminals.contains(&sr.id)
-            {
-                let q = qualify_host_id(&host_id, &sr.id);
-                scheduled_run_map.insert(sr.id.clone(), q.clone());
-                terminal_map.insert(sr.id.clone(), q);
-            }
-        }
-        for cs in &remote.configuration_sessions {
-            let is_global = cs.project_id == GLOBAL_PROJECT_ID;
-            if is_global
-                || existing_config_sessions.contains(&cs.id)
-                || existing_terminals.contains(&cs.id)
-            {
-                let q = qualify_host_id(&host_id, &cs.id);
-                config_session_map.insert(cs.id.clone(), q.clone());
-                terminal_map.insert(cs.id.clone(), q);
-            }
-        }
-        for mb in &remote.merge_batches {
-            if existing_merge_batches.contains(&mb.id) || existing_terminals.contains(&mb.id) {
-                let q = qualify_host_id(&host_id, &mb.id);
-                merge_batch_map.insert(mb.id.clone(), q.clone());
-                terminal_map.insert(mb.id.clone(), q);
-            }
-        }
-        for ss in &remote.schedule_states {
-            let is_global = ss.project_id == GLOBAL_PROJECT_ID;
-            if is_global || existing_schedule_states.contains(&ss.id) {
-                schedule_map.insert(ss.id.clone(), qualify_host_id(&host_id, &ss.id));
-            }
-        }
-        for r in &remote.workflow_runs {
-            if existing_workflow_runs.contains(&r.id) {
-                workflow_run_map.insert(r.id.clone(), qualify_host_id(&host_id, &r.id));
-            }
-        }
-        for t in &remote.terminals {
-            if existing_terminals.contains(&t.id) {
-                terminal_map
-                    .entry(t.id.clone())
-                    .or_insert_with(|| qualify_host_id(&host_id, &t.id));
-            }
-        }
-        for t in &remote.chat_threads {
-            if existing_chat_threads.contains(&t.id) {
-                chat_thread_map
-                    .entry(t.id.clone())
-                    .or_insert_with(|| qualify_host_id(&host_id, &t.id));
-            }
-        }
-
-        // Fixup Card schedule_source and human_gate refs now that maps are populated.
-        for mut c_fix in std::mem::take(&mut self.cards) {
-            if !existing_cards.contains(&c_fix.id) || card_map.values().any(|v| v == &c_fix.id) {
-                // Card either wasn't in `self` originally or was remapped for this remote host.
-                if let Some(ref mut ss_ref) = c_fix.schedule_source {
-                    remap_string(&mut ss_ref.schedule_id, &schedule_map);
-                    remap_string(&mut ss_ref.run_id, &scheduled_run_map);
+        // 1. Projects, worktrees, and workflow definitions
+        let project_map =
+            ctx.merge_mapped_entities(&mut self.projects, remote.projects, |p| &mut p.id, |_| {});
+        let worktree_map = ctx.merge_mapped_entities(
+            &mut self.worktrees,
+            remote.worktrees,
+            |w| &mut w.id,
+            |w| project_map.remap(&mut w.project_id),
+        );
+        let workflow_revision_map = ctx.plan_ids(
+            &self.workflow_revisions,
+            &remote.workflow_revisions,
+            |wr| &wr.id,
+            |wr| wr.project_id == GLOBAL_PROJECT_ID,
+        );
+        ctx.apply_planned_entities(
+            &mut self.workflow_revisions,
+            remote.workflow_revisions,
+            &workflow_revision_map,
+            |wr| &mut wr.id,
+            |wr| {
+                if wr.host_id.is_empty() {
+                    wr.host_id = host_id.clone();
                 }
-                if let Some(ref mut gate) = c_fix.human_gate {
-                    remap_opt(&mut gate.terminal_id, &terminal_map);
+                project_map.remap(&mut wr.project_id);
+            },
+        );
+        ctx.merge_entities(
+            &mut self.workflow_sources,
+            remote.workflow_sources,
+            |ws| &mut ws.id,
+            |ws| {
+                if ws.host_id.is_empty() {
+                    ws.host_id = host_id.clone();
                 }
-            }
-            self.cards.push(c_fix);
-        }
+                if ws.project_id == GLOBAL_PROJECT_ID {
+                    ws.id = qualify_host_id(&host_id, &ws.id);
+                }
+                project_map.remap(&mut ws.project_id);
+                workflow_revision_map.remap(&mut ws.revision_id);
+            },
+        );
 
-        for c in &self.cards {
-            if !existing_cards.contains(&c.id) || card_map.values().any(|v| v == &c.id) {
-                self.client
-                    .entity_hosts
-                    .entry(c.id.clone())
-                    .or_insert_with(|| host_id.clone());
-            }
-        }
+        // 2. Pre-pass shared-ID and mutually referenced entities (`scheduled_runs`,
+        // `configuration_sessions`, `merge_batches`, `terminals`, `schedule_states`,
+        // `workflow_runs`, `chat_threads`) so cross-references and `id == terminal.id`
+        // joins stay aligned.
+        let mut terminal_ns =
+            SharedIdNamespace::new(&host_id, self.terminals.iter().map(|t| t.id.as_str()));
+        let scheduled_run_map = terminal_ns.plan_shared(
+            &self.scheduled_runs,
+            &remote.scheduled_runs,
+            |sr| &sr.id,
+            |sr| sr.project_id == GLOBAL_PROJECT_ID,
+        );
+        let config_session_map = terminal_ns.plan_shared(
+            &self.configuration_sessions,
+            &remote.configuration_sessions,
+            |cs| &cs.id,
+            |cs| cs.project_id == GLOBAL_PROJECT_ID,
+        );
+        let merge_batch_map = terminal_ns.plan_shared(
+            &self.merge_batches,
+            &remote.merge_batches,
+            |mb| &mb.id,
+            |_| false,
+        );
+        let terminal_map = terminal_ns.finish(&remote.terminals, |t| &t.id);
+        let schedule_map = ctx.plan_ids(
+            &self.schedule_states,
+            &remote.schedule_states,
+            |ss| &ss.id,
+            |ss| ss.project_id == GLOBAL_PROJECT_ID,
+        );
+        let workflow_run_map = ctx.plan_ids(
+            &self.workflow_runs,
+            &remote.workflow_runs,
+            |r| &r.id,
+            |_| false,
+        );
+        let chat_thread_map = ctx.plan_ids(
+            &self.chat_threads,
+            &remote.chat_threads,
+            |t| &t.id,
+            |_| false,
+        );
 
-        for mut r in remote.workflow_runs {
-            remap_string(&mut r.project_id, &project_map);
-            remap_opt(&mut r.card_id, &card_map);
-            remap_opt(&mut r.terminal_id, &terminal_map);
-            remap_string(&mut r.id, &workflow_run_map);
-            self.client
-                .entity_hosts
-                .entry(r.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.workflow_runs.push(r);
-        }
+        // 3. Cards (remaps project, schedule_source, and human_gate in a single pass)
+        let card_map = ctx.merge_mapped_entities(
+            &mut self.cards,
+            remote.cards,
+            |c| &mut c.id,
+            |c| {
+                project_map.remap(&mut c.project_id);
+                if let Some(ref mut ss_ref) = c.schedule_source {
+                    schedule_map.remap(&mut ss_ref.schedule_id);
+                    scheduled_run_map.remap(&mut ss_ref.run_id);
+                }
+                if let Some(ref mut gate) = c.human_gate {
+                    terminal_map.remap_opt(&mut gate.terminal_id);
+                }
+            },
+        );
 
-        for mut ss in remote.schedule_states {
-            if ss.host_id.is_empty() {
-                ss.host_id = host_id.clone();
-            }
-            remap_string(&mut ss.project_id, &project_map);
-            remap_string(&mut ss.id, &schedule_map);
-            remap_opt(&mut ss.last_run_id, &scheduled_run_map);
-            self.client
-                .entity_hosts
-                .entry(ss.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.schedule_states.push(ss);
+        // 4. Workflow runs, schedules, terminals, and terminal-backed sessions
+        ctx.apply_planned_entities(
+            &mut self.workflow_runs,
+            remote.workflow_runs,
+            &workflow_run_map,
+            |r| &mut r.id,
+            |r| {
+                project_map.remap(&mut r.project_id);
+                card_map.remap_opt(&mut r.card_id);
+                terminal_map.remap_opt(&mut r.terminal_id);
+            },
+        );
+        ctx.apply_planned_entities(
+            &mut self.schedule_states,
+            remote.schedule_states,
+            &schedule_map,
+            |ss| &mut ss.id,
+            |ss| {
+                if ss.host_id.is_empty() {
+                    ss.host_id = host_id.clone();
+                }
+                project_map.remap(&mut ss.project_id);
+                scheduled_run_map.remap_opt(&mut ss.last_run_id);
+            },
+        );
+        ctx.apply_planned_entities(
+            &mut self.scheduled_runs,
+            remote.scheduled_runs,
+            &scheduled_run_map,
+            |sr| &mut sr.id,
+            |sr| {
+                if sr.host_id.is_empty() {
+                    sr.host_id = host_id.clone();
+                }
+                project_map.remap(&mut sr.project_id);
+                schedule_map.remap(&mut sr.schedule_id);
+                card_map.remap_opt(&mut sr.card_id);
+                workflow_run_map.remap_opt(&mut sr.workflow_run_id);
+                terminal_map.remap_opt(&mut sr.terminal_id);
+            },
+        );
+        ctx.apply_planned_entities(
+            &mut self.terminals,
+            remote.terminals,
+            &terminal_map,
+            |t| &mut t.id,
+            |t| {
+                card_map.remap_opt(&mut t.origin_card_id);
+                if let Some(ref mut a) = t.agent {
+                    project_map.remap(&mut a.project_id);
+                    card_map.remap(&mut a.card_id);
+                    workflow_run_map.remap_opt(&mut a.workflow_run_id);
+                    terminal_map.remap_opt(&mut a.terminal);
+                }
+            },
+        );
+        for mut tc in remote.terminal_contexts {
+            terminal_map.remap(&mut tc.terminal_id);
+            project_map.remap_opt(&mut tc.project_id);
+            card_map.remap_opt(&mut tc.card_id);
+            worktree_map.remap_opt(&mut tc.worktree_id);
+            self.terminal_contexts.push(tc);
         }
-
-        for mut sr in remote.scheduled_runs {
-            if sr.host_id.is_empty() {
-                sr.host_id = host_id.clone();
-            }
-            remap_string(&mut sr.project_id, &project_map);
-            remap_string(&mut sr.schedule_id, &schedule_map);
-            remap_opt(&mut sr.card_id, &card_map);
-            remap_opt(&mut sr.workflow_run_id, &workflow_run_map);
-            remap_opt(&mut sr.terminal_id, &terminal_map);
-            remap_string(&mut sr.id, &scheduled_run_map);
-            self.client
-                .entity_hosts
-                .entry(sr.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.scheduled_runs.push(sr);
-        }
-
-        for mut t in remote.terminals {
-            remap_string(&mut t.id, &terminal_map);
-            remap_opt(&mut t.origin_card_id, &card_map);
-            if let Some(ref mut a) = t.agent {
-                remap_string(&mut a.project_id, &project_map);
-                remap_string(&mut a.card_id, &card_map);
-                remap_opt(&mut a.workflow_run_id, &workflow_run_map);
-                remap_opt(&mut a.terminal, &terminal_map);
-            }
-            self.client
-                .entity_hosts
-                .entry(t.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.terminals.push(t);
-        }
-
-        for mut ctx in remote.terminal_contexts {
-            remap_string(&mut ctx.terminal_id, &terminal_map);
-            remap_opt(&mut ctx.project_id, &project_map);
-            remap_opt(&mut ctx.card_id, &card_map);
-            remap_opt(&mut ctx.worktree_id, &worktree_map);
-            self.terminal_contexts.push(ctx);
-        }
-
         for mut mc in remote.merging_cards {
-            remap_string(&mut mc, &card_map);
+            card_map.remap(&mut mc);
             if !self.merging_cards.contains(&mc) {
                 self.merging_cards.push(mc);
             }
         }
+        ctx.apply_planned_entities(
+            &mut self.configuration_sessions,
+            remote.configuration_sessions,
+            &config_session_map,
+            |cs| &mut cs.id,
+            |cs| project_map.remap(&mut cs.project_id),
+        );
+        ctx.apply_planned_entities(
+            &mut self.merge_batches,
+            remote.merge_batches,
+            &merge_batch_map,
+            |mb| &mut mb.id,
+            |mb| {
+                project_map.remap(&mut mb.project_id);
+                chat_thread_map.remap_opt(&mut mb.thread_id);
+                for item in &mut mb.items {
+                    card_map.remap(&mut item.card_id);
+                    workflow_run_map.remap(&mut item.workflow_run_id);
+                }
+            },
+        );
 
-        for mut cs in remote.configuration_sessions {
-            remap_string(&mut cs.project_id, &project_map);
-            remap_string(&mut cs.id, &config_session_map);
-            self.client
-                .entity_hosts
-                .entry(cs.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.configuration_sessions.push(cs);
-        }
-
-        for mut mb in remote.merge_batches {
-            remap_string(&mut mb.project_id, &project_map);
-            remap_opt(&mut mb.thread_id, &chat_thread_map);
-            for item in &mut mb.items {
-                remap_string(&mut item.card_id, &card_map);
-                remap_string(&mut item.workflow_run_id, &workflow_run_map);
-            }
-            remap_string(&mut mb.id, &merge_batch_map);
-            self.client
-                .entity_hosts
-                .entry(mb.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.merge_batches.push(mb);
-        }
-
-        for mut cr in remote.card_reads {
-            remap_string(&mut cr.project_id, &project_map);
-            remap_string(&mut cr.card_id, &card_map);
-            if existing_card_reads.contains(&cr.id) {
-                cr.id = qualify_host_id(&host_id, &cr.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(cr.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.card_reads.push(cr);
-        }
-
-        for mut gi in remote.github_issues {
-            remap_string(&mut gi.project_id, &project_map);
-            if existing_github_issues.contains(&gi.id) {
-                gi.id = qualify_host_id(&host_id, &gi.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(gi.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.github_issues.push(gi);
-        }
-
+        // 5. Card-scoped records, notes, and auxiliary maps
+        ctx.merge_entities(
+            &mut self.card_reads,
+            remote.card_reads,
+            |cr| &mut cr.id,
+            |cr| {
+                project_map.remap(&mut cr.project_id);
+                card_map.remap(&mut cr.card_id);
+            },
+        );
+        ctx.merge_entities(
+            &mut self.github_issues,
+            remote.github_issues,
+            |gi| &mut gi.id,
+            |gi| project_map.remap(&mut gi.project_id),
+        );
         for (mut cid, summary) in remote.card_summaries {
-            remap_string(&mut cid, &card_map);
+            card_map.remap(&mut cid);
             self.card_summaries.entry(cid).or_insert(summary);
         }
-
-        for mut rem in remote.reminders {
-            remap_string(&mut rem.project_id, &project_map);
-            remap_string(&mut rem.card_id, &card_map);
-            if existing_reminders.contains(&rem.id) {
-                rem.id = qualify_host_id(&host_id, &rem.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(rem.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.reminders.push(rem);
-        }
-
+        ctx.merge_entities(
+            &mut self.reminders,
+            remote.reminders,
+            |r| &mut r.id,
+            |r| {
+                project_map.remap(&mut r.project_id);
+                card_map.remap(&mut r.card_id);
+            },
+        );
         for sid in remote.sound_event_ids {
             if !self.sound_event_ids.contains(&sid) {
                 self.sound_event_ids.push(sid);
             }
         }
-
-        for mut rep in remote.reports {
-            remap_string(&mut rep.project_id, &project_map);
-            remap_string(&mut rep.card_id, &card_map);
-            remap_opt(&mut rep.terminal_id, &terminal_map);
-            remap_opt(&mut rep.workflow_run_id, &workflow_run_map);
-            if existing_reports.contains(&rep.id) {
-                rep.id = qualify_host_id(&host_id, &rep.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(rep.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.reports.push(rep);
-        }
-
-        for mut note in remote.notes {
-            remap_string(&mut note.project_id, &project_map);
-            for cid in &mut note.card_ids {
-                remap_string(cid, &card_map);
-            }
-            if existing_notes.contains(&note.id) {
-                let q = qualify_host_id(&host_id, &note.id);
-                note_map.insert(note.id, q.clone());
-                note.id = q;
-            }
-            self.client
-                .entity_hosts
-                .entry(note.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.notes.push(note);
-        }
-
-        for mut notice in remote.notices {
-            remap_string(&mut notice.project_id, &project_map);
-            remap_string(&mut notice.card_id, &card_map);
-            if existing_notices.contains(&notice.id) {
-                notice.id = qualify_host_id(&host_id, &notice.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(notice.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.notices.push(notice);
-        }
-
-        for mut art in remote.artifacts {
-            remap_string(&mut art.project_id, &project_map);
-            remap_string(&mut art.card_id, &card_map);
-            if existing_artifacts.contains(&art.id) {
-                art.id = qualify_host_id(&host_id, &art.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(art.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.artifacts.push(art);
-        }
-
-        for mut conv in remote.conversations {
-            remap_string(&mut conv.project_id, &project_map);
-            remap_string(&mut conv.card_id, &card_map);
-            if existing_conversations.contains(&conv.id) {
-                conv.id = qualify_host_id(&host_id, &conv.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(conv.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.conversations.push(conv);
-        }
-
-        for mut q in remote.questions {
-            remap_string(&mut q.project_id, &project_map);
-            remap_string(&mut q.card_id, &card_map);
-            remap_opt(&mut q.terminal_id, &terminal_map);
-            if existing_questions.contains(&q.id) {
-                q.id = qualify_host_id(&host_id, &q.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(q.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.questions.push(q);
-        }
-
-        for mut ne in remote.note_events {
-            remap_string(&mut ne.project_id, &project_map);
-            remap_string(&mut ne.note_id, &note_map);
-            remap_opt(&mut ne.card_id, &card_map);
-            if existing_note_events.contains(&ne.id) {
-                ne.id = qualify_host_id(&host_id, &ne.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(ne.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.note_events.push(ne);
-        }
-
+        ctx.merge_entities(
+            &mut self.reports,
+            remote.reports,
+            |r| &mut r.id,
+            |r| {
+                project_map.remap(&mut r.project_id);
+                card_map.remap(&mut r.card_id);
+                terminal_map.remap_opt(&mut r.terminal_id);
+                workflow_run_map.remap_opt(&mut r.workflow_run_id);
+            },
+        );
+        let note_map = ctx.merge_mapped_entities(
+            &mut self.notes,
+            remote.notes,
+            |n| &mut n.id,
+            |n| {
+                project_map.remap(&mut n.project_id);
+                for cid in &mut n.card_ids {
+                    card_map.remap(cid);
+                }
+            },
+        );
+        ctx.merge_entities(
+            &mut self.notices,
+            remote.notices,
+            |n| &mut n.id,
+            |n| {
+                project_map.remap(&mut n.project_id);
+                card_map.remap(&mut n.card_id);
+            },
+        );
+        ctx.merge_entities(
+            &mut self.artifacts,
+            remote.artifacts,
+            |a| &mut a.id,
+            |a| {
+                project_map.remap(&mut a.project_id);
+                card_map.remap(&mut a.card_id);
+            },
+        );
+        ctx.merge_entities(
+            &mut self.conversations,
+            remote.conversations,
+            |c| &mut c.id,
+            |c| {
+                project_map.remap(&mut c.project_id);
+                card_map.remap(&mut c.card_id);
+            },
+        );
+        ctx.merge_entities(
+            &mut self.questions,
+            remote.questions,
+            |q| &mut q.id,
+            |q| {
+                project_map.remap(&mut q.project_id);
+                card_map.remap(&mut q.card_id);
+                terminal_map.remap_opt(&mut q.terminal_id);
+            },
+        );
+        ctx.merge_entities(
+            &mut self.note_events,
+            remote.note_events,
+            |ne| &mut ne.id,
+            |ne| {
+                project_map.remap(&mut ne.project_id);
+                note_map.remap(&mut ne.note_id);
+                card_map.remap_opt(&mut ne.card_id);
+            },
+        );
+        let existing_review_drafts: std::collections::HashSet<String> = self
+            .review_drafts
+            .iter()
+            .map(|d| d.card_id.clone())
+            .collect();
         for mut rd in remote.review_drafts {
-            remap_string(&mut rd.card_id, &card_map);
+            card_map.remap(&mut rd.card_id);
             if existing_review_drafts.contains(&rd.card_id) {
                 continue;
             }
-            self.client
-                .entity_hosts
-                .entry(rd.card_id.clone())
-                .or_insert_with(|| host_id.clone());
+            ctx.claim_owner(&rd.card_id);
             self.review_drafts.push(rd);
         }
-
         for mut status in remote.reclaim_status {
-            remap_string(&mut status.terminal_id, &terminal_map);
+            terminal_map.remap(&mut status.terminal_id);
             if !self
                 .reclaim_status
                 .iter()
@@ -1366,20 +1273,17 @@ impl Snapshot {
                 self.reclaim_status.push(status);
             }
         }
-
         for (mut cid, mark) in remote.client.pending_sync {
-            remap_string(&mut cid, &card_map);
+            card_map.remap(&mut cid);
             self.client.pending_sync.entry(cid).or_insert(mark);
         }
-
         for (mut k, v) in remote.github_sync {
-            remap_string(&mut k, &project_map);
+            project_map.remap(&mut k);
             self.github_sync.entry(k).or_insert(v);
         }
-
         for (key, entries) in remote.scoped_env {
             if let Some(pid) = key.strip_prefix("project:") {
-                let target_pid = project_map.get(pid).map(String::as_str).unwrap_or(pid);
+                let target_pid = project_map.get(pid).unwrap_or(pid);
                 self.scoped_env
                     .entry(Self::project_env_key(target_pid))
                     .or_insert(entries);
@@ -1389,192 +1293,142 @@ impl Snapshot {
                     .or_insert(entries);
             }
         }
+        ctx.merge_entities(
+            &mut self.event_subscriptions,
+            remote.event_subscriptions,
+            |sub| &mut sub.id,
+            |sub| {
+                project_map.remap_opt(&mut sub.selector.project_id);
+                card_map.remap_opt(&mut sub.selector.card_id);
+                if let SubscriptionTarget::Workflow { card_id, .. } = &mut sub.target {
+                    card_map.remap_opt(card_id);
+                }
+            },
+        );
 
-        for mut sub in remote.event_subscriptions {
-            remap_opt(&mut sub.selector.project_id, &project_map);
-            remap_opt(&mut sub.selector.card_id, &card_map);
-            if let SubscriptionTarget::Workflow { card_id, .. } = &mut sub.target {
-                remap_opt(card_id, &card_map);
-            }
-            if existing_event_subscriptions.contains(&sub.id) {
-                sub.id = qualify_host_id(&host_id, &sub.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(sub.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.event_subscriptions.push(sub);
-        }
-
+        // 6. Bots, chat threads, ACP sessions, pending actions, channels, and workflows
         let remap_resource_ref = |r: &mut ResourceRef| {
-            remap_opt(&mut r.scope_id, &project_map);
-            remap_string(&mut r.id, &card_map);
-            remap_string(&mut r.id, &merge_batch_map);
-            remap_string(&mut r.id, &workflow_run_map);
-            remap_string(&mut r.id, &config_session_map);
-            remap_string(&mut r.id, &project_map);
+            project_map.remap_opt(&mut r.scope_id);
+            card_map.remap(&mut r.id);
+            merge_batch_map.remap(&mut r.id);
+            workflow_run_map.remap(&mut r.id);
+            config_session_map.remap(&mut r.id);
+            project_map.remap(&mut r.id);
         };
 
-        for mut b in remote.bots {
-            if b.scope == BotScope::Project {
-                remap_opt(&mut b.scope_id, &project_map);
-            }
-            if existing_bots.contains(&b.id) {
-                let q = qualify_host_id(&host_id, &b.id);
-                bot_map.insert(b.id, q.clone());
-                b.id = q;
-            }
-            self.client
-                .entity_hosts
-                .entry(b.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.bots.push(b);
-        }
-
-        for mut t in remote.chat_threads {
-            remap_opt(&mut t.scope_id, &project_map);
-            remap_opt(&mut t.bot_id, &bot_map);
-            match &mut t.owner {
-                ThreadOwner::Bot { bot_id } => remap_string(bot_id, &bot_map),
-                ThreadOwner::Resource(r) => remap_resource_ref(r),
-            }
-            remap_string(&mut t.id, &chat_thread_map);
-            self.client
-                .entity_hosts
-                .entry(t.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.chat_threads.push(t);
-        }
-
-        for mut s in remote.acp_sessions {
-            remap_string(&mut s.thread_id, &chat_thread_map);
-            match &mut s.owner {
-                ThreadOwner::Bot { bot_id } => remap_string(bot_id, &bot_map),
-                ThreadOwner::Resource(r) => remap_resource_ref(r),
-            }
-            if existing_acp_sessions.contains(&s.id) {
-                let q = qualify_host_id(&host_id, &s.id);
-                acp_session_map.insert(s.id, q.clone());
-                s.id = q;
-            }
-            self.client
-                .entity_hosts
-                .entry(s.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.acp_sessions.push(s);
-        }
-
-        for mut pa in remote.pending_actions {
-            if pa.host_id.is_empty() || pa.host_id == "local" {
-                pa.host_id = host_id.clone();
-            }
-            pa.host_offline = host_offline;
-            remap_string(&mut pa.thread_id, &chat_thread_map);
-            remap_opt(&mut pa.bot_id, &bot_map);
-            remap_opt(&mut pa.scope_id, &project_map);
-            remap_opt(&mut pa.acp_session_id, &acp_session_map);
-            if let Some(ref mut r) = pa.resource_ref {
-                remap_resource_ref(r);
-            }
-            if existing_pending_actions.contains(&pa.id) {
-                pa.id = qualify_host_id(&host_id, &pa.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(pa.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.pending_actions.push(pa);
-        }
-
-        for mut bs in remote.bot_schedules {
-            remap_string(&mut bs.bot_id, &bot_map);
-            remap_opt(&mut bs.scope_id, &project_map);
-            if existing_bot_schedules.contains(&bs.id) {
-                bs.id = qualify_host_id(&host_id, &bs.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(bs.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.bot_schedules.push(bs);
-        }
-
-        let mut channel_account_map: HashMap<String, String> = HashMap::new();
-        for mut ca in remote.channel_accounts {
-            remap_string(&mut ca.default_bot_id, &bot_map);
-            let orig_id = ca.id.clone();
-            if existing_channel_accounts.contains(&ca.id) {
-                ca.id = qualify_host_id(&host_id, &ca.id);
-                channel_account_map.insert(orig_id, ca.id.clone());
-            }
-            self.client
-                .entity_hosts
-                .entry(ca.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.channel_accounts.push(ca);
-        }
-
-        for mut cb in remote.channel_bindings {
-            remap_string(&mut cb.account_id, &channel_account_map);
-            remap_string(&mut cb.bot_id, &bot_map);
-            if existing_channel_bindings.contains(&cb.id) {
-                cb.id = qualify_host_id(&host_id, &cb.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(cb.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.channel_bindings.push(cb);
-        }
-
-        for mut cp in remote.channel_pairings {
-            remap_string(&mut cp.account_id, &channel_account_map);
-            if existing_channel_pairings.contains(&cp.id) {
-                cp.id = qualify_host_id(&host_id, &cp.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(cp.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.channel_pairings.push(cp);
-        }
-
-        for mut ps in remote.prompt_snippets {
-            if ps.scope == PromptSnippetScope::Project {
-                remap_opt(&mut ps.project_id, &project_map);
-            }
-            if existing_prompt_snippets.contains(&ps.id) {
-                ps.id = qualify_host_id(&host_id, &ps.id);
-            }
-            self.client
-                .entity_hosts
-                .entry(ps.id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.prompt_snippets.push(ps);
-        }
-
-        for mut qw in remote.queued_workflows {
-            remap_string(&mut qw.project_id, &project_map);
-            remap_opt(&mut qw.card_id, &card_map);
-            if let Some(mapped_tid) = chat_thread_map.get(&qw.thread_id) {
-                qw.thread_id = mapped_tid.clone();
-            } else if let Some(raw_cid) = qw.thread_id.strip_prefix("thread:card:")
-                && let Some(mapped_cid) = card_map.get(raw_cid)
-            {
-                qw.thread_id = format!("thread:card:{mapped_cid}");
-            } else if existing_queued_workflows.contains(&qw.thread_id) {
-                qw.thread_id = qualify_host_id(&host_id, &qw.thread_id);
-            }
-            self.client
-                .entity_hosts
-                .entry(qw.thread_id.clone())
-                .or_insert_with(|| host_id.clone());
-            self.queued_workflows.push(qw);
-        }
-
+        let bot_map = ctx.merge_mapped_entities(
+            &mut self.bots,
+            remote.bots,
+            |b| &mut b.id,
+            |b| {
+                if b.scope == BotScope::Project {
+                    project_map.remap_opt(&mut b.scope_id);
+                }
+            },
+        );
+        ctx.apply_planned_entities(
+            &mut self.chat_threads,
+            remote.chat_threads,
+            &chat_thread_map,
+            |t| &mut t.id,
+            |t| {
+                project_map.remap_opt(&mut t.scope_id);
+                bot_map.remap_opt(&mut t.bot_id);
+                match &mut t.owner {
+                    ThreadOwner::Bot { bot_id } => bot_map.remap(bot_id),
+                    ThreadOwner::Resource(r) => remap_resource_ref(r),
+                }
+            },
+        );
+        let acp_session_map = ctx.merge_mapped_entities(
+            &mut self.acp_sessions,
+            remote.acp_sessions,
+            |s| &mut s.id,
+            |s| {
+                chat_thread_map.remap(&mut s.thread_id);
+                match &mut s.owner {
+                    ThreadOwner::Bot { bot_id } => bot_map.remap(bot_id),
+                    ThreadOwner::Resource(r) => remap_resource_ref(r),
+                }
+            },
+        );
+        ctx.merge_entities(
+            &mut self.pending_actions,
+            remote.pending_actions,
+            |pa| &mut pa.id,
+            |pa| {
+                if pa.host_id.is_empty() || pa.host_id == "local" {
+                    pa.host_id = host_id.clone();
+                }
+                pa.host_offline = host_offline;
+                chat_thread_map.remap(&mut pa.thread_id);
+                bot_map.remap_opt(&mut pa.bot_id);
+                project_map.remap_opt(&mut pa.scope_id);
+                acp_session_map.remap_opt(&mut pa.acp_session_id);
+                if let Some(ref mut r) = pa.resource_ref {
+                    remap_resource_ref(r);
+                }
+            },
+        );
+        ctx.merge_entities(
+            &mut self.bot_schedules,
+            remote.bot_schedules,
+            |bs| &mut bs.id,
+            |bs| {
+                bot_map.remap(&mut bs.bot_id);
+                project_map.remap_opt(&mut bs.scope_id);
+            },
+        );
+        let channel_account_map = ctx.merge_mapped_entities(
+            &mut self.channel_accounts,
+            remote.channel_accounts,
+            |ca| &mut ca.id,
+            |ca| bot_map.remap(&mut ca.default_bot_id),
+        );
+        ctx.merge_entities(
+            &mut self.channel_bindings,
+            remote.channel_bindings,
+            |cb| &mut cb.id,
+            |cb| {
+                channel_account_map.remap(&mut cb.account_id);
+                bot_map.remap(&mut cb.bot_id);
+            },
+        );
+        ctx.merge_entities(
+            &mut self.channel_pairings,
+            remote.channel_pairings,
+            |cp| &mut cp.id,
+            |cp| channel_account_map.remap(&mut cp.account_id),
+        );
+        ctx.merge_entities(
+            &mut self.prompt_snippets,
+            remote.prompt_snippets,
+            |ps| &mut ps.id,
+            |ps| {
+                if ps.scope == PromptSnippetScope::Project {
+                    project_map.remap_opt(&mut ps.project_id);
+                }
+            },
+        );
+        ctx.merge_entities(
+            &mut self.queued_workflows,
+            remote.queued_workflows,
+            |qw| &mut qw.thread_id,
+            |qw| {
+                project_map.remap(&mut qw.project_id);
+                card_map.remap_opt(&mut qw.card_id);
+                if let Some(mapped_tid) = chat_thread_map.get(&qw.thread_id) {
+                    qw.thread_id = mapped_tid.to_owned();
+                } else if let Some(raw_cid) = qw.thread_id.strip_prefix("thread:card:")
+                    && let Some(mapped_cid) = card_map.get(raw_cid)
+                {
+                    qw.thread_id = format!("thread:card:{mapped_cid}");
+                }
+            },
+        );
         for mut mw in remote.manual_workflows {
             if mw.project_id != GLOBAL_PROJECT_ID {
-                remap_string(&mut mw.project_id, &project_map);
+                project_map.remap(&mut mw.project_id);
             }
             let dup = self.manual_workflows.iter().any(|existing| {
                 existing.project_id == mw.project_id
@@ -1585,22 +1439,18 @@ impl Snapshot {
                 self.manual_workflows.push(mw);
             }
         }
-
         for mut ap in remote.project_autopilots {
-            remap_string(&mut ap.project_id, &project_map);
-            remap_string(&mut ap.bot_id, &bot_map);
+            project_map.remap(&mut ap.project_id);
+            bot_map.remap(&mut ap.bot_id);
             if let Some(mapped_tid) = chat_thread_map.get(&ap.thread_id) {
-                ap.thread_id = mapped_tid.clone();
+                ap.thread_id = mapped_tid.to_owned();
             } else {
                 ap.thread_id = autopilot_thread_id(&ap.project_id);
             }
             for cid in &mut ap.active_card_ids {
-                remap_string(cid, &card_map);
+                card_map.remap(cid);
             }
-            self.client
-                .entity_hosts
-                .entry(ap.thread_id.clone())
-                .or_insert_with(|| host_id.clone());
+            ctx.claim_owner(&ap.thread_id);
             if let Some(existing) = self
                 .project_autopilots
                 .iter_mut()
