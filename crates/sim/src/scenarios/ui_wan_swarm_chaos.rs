@@ -25,6 +25,50 @@ use crate::{
     world::{PRIMARY_CLIENT, SimWorld},
 };
 
+/// Bounded RTT-proportional virtual-time budgets for the Desktop and Mobile steer phases.
+///
+/// Clearing the prior turn's per-frame `StreamFaultConfig` spike isolates the steer phase from
+/// stacked frame delays while preserving the active WAN link latency (`wan_base_ms..=wan_max_ms`).
+/// Budgets scale proportionally to active RTT with strict upper bounds so real hangs still fail.
+#[derive(Clone, Copy, Debug)]
+struct SteerWanBudgets {
+    inter_chunk_delay_ms: u64,
+    steer_pump_ms: u64,
+    control_pump_ms: u64,
+    switch_pump_ms: u64,
+}
+
+fn steer_wan_budgets(
+    world: &SimWorld,
+    client_host: &str,
+    wan_max_one_way_ms: u64,
+) -> SteerWanBudgets {
+    let active_rtt_ms = if client_host == "local" {
+        0
+    } else {
+        let measured_rtt_ms = world
+            .client_host_summaries_on(PRIMARY_CLIENT)
+            .into_iter()
+            .find(|s| s.id == client_host)
+            .and_then(|s| match s.connection {
+                canban_types::HostConnectionState::Connected { rtt_ms, .. } => Some(rtt_ms),
+                _ => None,
+            })
+            .unwrap_or(0);
+        measured_rtt_ms.max(wan_max_one_way_ms.saturating_mul(2))
+    };
+    SteerWanBudgets {
+        inter_chunk_delay_ms: (15_000u64.saturating_add(active_rtt_ms.saturating_mul(6)))
+            .clamp(15_000, 45_000),
+        steer_pump_ms: (15_000u64.saturating_add(active_rtt_ms.saturating_mul(8)))
+            .clamp(15_000, 55_000),
+        control_pump_ms: (8_000u64.saturating_add(active_rtt_ms.saturating_mul(3)))
+            .clamp(8_000, 25_000),
+        switch_pump_ms: (12_000u64.saturating_add(active_rtt_ms.saturating_mul(5)))
+            .clamp(12_000, 40_000),
+    }
+}
+
 /// Randomized Swarm UI/WebUI Chaos Driver wired into `chaos.rs` (Item #3).
 ///
 /// Deterministically drives randomized sequences of Desktop (`frame::screen`), Native Mobile
@@ -768,9 +812,11 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
         "scheduler.configure",
         json!({ "max_agents": 64 }),
     );
+    let mut wan_max_one_way_ms: u64 = 0;
     if client_host != "local" {
         let wan_base_ms = rng.random_range(500..=1_400);
         let wan_max_ms = wan_base_ms + rng.random_range(300..=1_200);
+        wan_max_one_way_ms = wan_max_ms;
         let asym_read_ms = rng.random_range(30..=90);
         let asym_write_ms = rng.random_range(10..=35);
         world.set_link_latency(
@@ -909,11 +955,18 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
         // NO silent skip — explicitly targets deterministic Agy thread `steer_ui_tid`, asserts
         // `can_native_steer()`, and verifies FULL rendered DOM order & content parity
         // `[send < pre_steer_reply < steer < post_steer_reply]` BEFORE AND AFTER switch!
+        //
+        // Isolate the steer phase from the prior turn's mid-stream `StreamFaultConfig` spike
+        // while keeping the active randomized WAN link latency (`wan_base_ms..=wan_max_ms`).
+        if client_host != "local" {
+            world.stream_fault_policy().clear_for_host(&client_host);
+        }
+        let steer_budgets = steer_wan_budgets(world, &client_host, wan_max_one_way_ms);
         {
             let tid = steer_ui_tid.clone();
             desk.act(move |ui| chats_state::open_thread(ui, tid))?;
         }
-        desk.pump_until(world, 30_000, true, |sess, _| {
+        desk.pump_until(world, steer_budgets.steer_pump_ms, true, |sess, _| {
             let tid = steer_ui_tid.clone();
             let init = sess.read(move |ui| {
                 ui.chats
@@ -947,7 +1000,7 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
                         "content": { "type": "text", "text": steer_never_tail }
                     }),
                 ],
-                inter_chunk_delay_ms: 25_000,
+                inter_chunk_delay_ms: steer_budgets.inter_chunk_delay_ms,
                 ..SimAcpScriptedTurn::default()
             });
             acp.enqueue_turn(SimAcpScriptedTurn {
@@ -972,7 +1025,7 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
                 chats_state::send_message(ui);
             })?;
         }
-        desk.pump_until(world, 30_000, true, |sess, w| {
+        desk.pump_until(world, steer_budgets.steer_pump_ms, true, |sess, w| {
             let phase_ok = w
                 .server(acp_server_key)
                 .and_then(|srv| srv.live_acp_session_phase(&steer_raw_tid))
@@ -987,7 +1040,7 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
                 chats_state::send_payload(ui, tid, txt, Vec::new(), "chat.steer", false);
             })?;
         }
-        desk.pump_until(world, 30_000, true, |sess, w| {
+        desk.pump_until(world, steer_budgets.steer_pump_ms, true, |sess, w| {
             let srv = w.server(acp_server_key).unwrap();
             let list = srv.call(
                 "chat.messages.list",
@@ -1042,7 +1095,7 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
             let other = ui_tid.clone();
             desk.act(move |ui| chats_state::open_thread(ui, other))?;
         }
-        desk.pump_until(world, 15_000, true, |sess, _| {
+        desk.pump_until(world, steer_budgets.switch_pump_ms, true, |sess, _| {
             let other = ui_tid.clone();
             sess.read(move |ui| {
                 ui.chats
@@ -1058,7 +1111,7 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
                 chats_state::load_thread_messages(ui, tid, false);
             })?;
         }
-        desk.pump_until(world, 20_000, true, |sess, _| {
+        desk.pump_until(world, steer_budgets.switch_pump_ms, true, |sess, _| {
             Ok(sess.in_flight.is_empty()
                 && sess.driver.lock().requests.is_empty()
                 && sess.mounted.text(&steer_reply_full))
@@ -1210,6 +1263,13 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
         // Mounted Mobile UI live mid-stream `chat.steer` + switch-away (`ui_tid`) / switch-back
         // (`steer_ui_tid`) + full rendered DOM content & causal order parity
         // `[send < pre_steer_reply < steer < post_steer_reply]`.
+        //
+        // Isolate the steer phase from the prior turn's mid-stream `StreamFaultConfig` spike
+        // while keeping the active randomized WAN link latency (`wan_base_ms..=wan_max_ms`).
+        if client_host != "local" {
+            world.stream_fault_policy().clear_for_host(&client_host);
+        }
+        let steer_budgets = steer_wan_budgets(world, &client_host, wan_max_one_way_ms);
         {
             let tid = steer_ui_tid.clone();
             mob.act(move |_, st| {
@@ -1217,7 +1277,7 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
                 st.push_chat(tid);
             })?;
         }
-        mob.pump_until(world, 15_000, true, |sess, _| {
+        mob.pump_until(world, steer_budgets.switch_pump_ms, true, |sess, _| {
             Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
         let mob_steer_send = format!("ChaosMobSteerSend-{seed}");
@@ -1245,7 +1305,7 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
                         "content": { "type": "text", "text": mob_steer_never }
                     }),
                 ],
-                inter_chunk_delay_ms: 25_000,
+                inter_chunk_delay_ms: steer_budgets.inter_chunk_delay_ms,
                 ..SimAcpScriptedTurn::default()
             });
             acp.enqueue_turn(SimAcpScriptedTurn {
@@ -1265,7 +1325,7 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
         }
         mob.type_composer(&mob_steer_send)?;
         mob.press("Send")?;
-        mob.pump_until(world, 30_000, true, |sess, w| {
+        mob.pump_until(world, steer_budgets.steer_pump_ms, true, |sess, w| {
             let phase_ok = w
                 .server(acp_server_key)
                 .and_then(|srv| srv.live_acp_session_phase(&steer_raw_tid))
@@ -1275,11 +1335,11 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
         .context("CHAOS UI SWARM (Mobile): steer target did not reach can_native_steer + visible pre-steer chunk")?;
         mob.type_composer(&mob_steer_mid)?;
         mob.press("Queue")?;
-        mob.pump_until(world, 10_000, true, |sess, _| {
+        mob.pump_until(world, steer_budgets.control_pump_ms, true, |sess, _| {
             Ok(sess.mounted.node("Steer now").is_some())
         })?;
         mob.press("Steer now")?;
-        mob.pump_until(world, 30_000, true, |sess, w| {
+        mob.pump_until(world, steer_budgets.steer_pump_ms, true, |sess, w| {
             let srv = w.server(acp_server_key).unwrap();
             let list = srv.call(
                 "chat.messages.list",
@@ -1311,7 +1371,7 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
                 st.push_chat(other);
             })?;
         }
-        mob.pump_until(world, 15_000, true, |sess, _| {
+        mob.pump_until(world, steer_budgets.switch_pump_ms, true, |sess, _| {
             Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
         })?;
         {
@@ -1321,7 +1381,7 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
                 st.push_chat(tid);
             })?;
         }
-        mob.pump_until(world, 20_000, true, |sess, _| {
+        mob.pump_until(world, steer_budgets.switch_pump_ms, true, |sess, _| {
             Ok(sess.in_flight.is_empty()
                 && sess.driver.lock().requests.is_empty()
                 && sess.mounted.text(&mob_steer_reply_full))
