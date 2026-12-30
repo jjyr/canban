@@ -188,10 +188,10 @@ jobs:
           run_isolated "$SIM_BIN" "${SOAK_ARGS[@]}" 2>&1 | tee -a "$SOAK_LOG"
           SOAK_RC=${PIPESTATUS[0]}
 
-          echo "=== Phase 4: Vortex-Lite Real-Process Calibration ===" | tee -a "$SOAK_LOG"
+          echo "=== Phase 4: Vortex-Lite Multi-Host + Byte-Corruption Continuous Soak (45s) ===" | tee -a "$SOAK_LOG"
           run_isolated python3 scripts/vortex-lite.py \
             --bin ./target/debug/canban \
-            --ops 16 \
+            --duration 45 \
             --report-json "$VORTEX_LITE_REPORT" 2>&1 | tee -a "$SOAK_LOG"
           VORTEX_RC=${PIPESTATUS[0]}
 
