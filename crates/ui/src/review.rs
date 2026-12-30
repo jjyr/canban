@@ -1668,6 +1668,7 @@ fn load_refs_impl(ui: Ui, compare: Option<bool>) {
     st.refs_ticket.set(ticket);
     st.refs_loading.set(true);
     let initial_pair = (st.base_ref.get_untracked(), st.compare_ref.get_untracked());
+    let pid_discovery = pid.clone();
     ui.spawn(async move {
         let result = cached_read(ui, "git.refs", req, pid).await;
         if st.refs_ticket.try_get() != Some(ticket) {
@@ -1678,6 +1679,13 @@ fn load_refs_impl(ui: Ui, compare: Option<bool>) {
             match result {
                 Ok(value) => {
                     let val = &value.data;
+                    if !pid_discovery.is_empty() {
+                        crate::files::sidebar::record_project_git_discovery(
+                            ui,
+                            &pid_discovery,
+                            val,
+                        );
+                    }
                     let current = val["current_branch"]
                         .as_str()
                         .filter(|s| !s.is_empty())

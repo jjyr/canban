@@ -824,6 +824,77 @@ pub fn run(seed: u64) -> Result<u64> {
         })?;
         world.hit("chat.worktree.stale_removed_fallback");
 
+        // =========================================================================
+        // PART 6: External Git Worktree UI Discovery & Stale Self-Healing
+        // =========================================================================
+        let ext_wt_dir = std::path::Path::new(&repo_dir).join(".worktrees/ext-ui-branch");
+        exec.add_external_worktree(&repo_dir, "feat/ext-ui", &ext_wt_dir)?;
+        let refs_ext = world.client_call("git.refs", json!({ "project_id": project_id }), None)?;
+        let disc = sidebar::parse_git_discovery(&refs_ext);
+        let snap_ext = world.server("local").unwrap().snapshot()?;
+        let discovered_list =
+            sidebar::collect_project_checkouts(&snap_ext, &project_id, Some(&disc));
+        ensure!(
+            discovered_list.iter().any(|co| {
+                co.kind == canban_types::ProjectCheckoutKind::ExternalWorktree
+                    && normalize_path(&co.path) == normalize_path(&ext_wt_dir.to_string_lossy())
+                    && co.branch.as_deref() == Some("feat/ext-ui")
+            }),
+            "collect_project_checkouts must surface external git worktree from git.refs: {discovered_list:?}"
+        );
+        // Persist external worktree on Session B and verify UI target trusts it before discovery,
+        // enriches live branch from discovery, and self-heals when absent from discovery.
+        world.client_call(
+            "chat.thread.update",
+            json!({
+                "thread_id": thread_b,
+                "selected_worktree_path": ext_wt_dir.to_string_lossy(),
+            }),
+            None,
+        )?;
+        let snap_with_ext_sel = world.server("local").unwrap().snapshot()?;
+        let before_disc = sidebar::resolve_thread_checkout_target_in_snapshot_with_discovery(
+            &snap_with_ext_sel,
+            &thread_b,
+            None,
+        )
+        .context("thread_b target missing before discovery")?;
+        ensure!(
+            normalize_path(&before_disc.cwd) == normalize_path(&ext_wt_dir.to_string_lossy())
+                && before_disc.using_card_worktree
+                && before_disc.selected_worktree_label.is_none(),
+            "before git.refs discovery, external worktree must be trusted without folder-basename masking: {before_disc:?}"
+        );
+        let mut disc_map = std::collections::BTreeMap::new();
+        disc_map.insert(project_id.clone(), disc.clone());
+        let with_disc = sidebar::resolve_thread_checkout_target_in_snapshot_with_discovery(
+            &snap_with_ext_sel,
+            &thread_b,
+            Some(&disc_map),
+        )
+        .context("thread_b target missing with discovery")?;
+        ensure!(
+            normalize_path(&with_disc.cwd) == normalize_path(&ext_wt_dir.to_string_lossy())
+                && with_disc.selected_worktree_label.as_deref() == Some("feat/ext-ui"),
+            "with discovery, external worktree must surface live branch label: {with_disc:?}"
+        );
+        // Simulate external `git worktree remove` reflected in fresh discovery -> self-heals to project root.
+        let mut stale_disc = disc;
+        stale_disc
+            .checkouts
+            .retain(|co| normalize_path(&co.path) != normalize_path(&ext_wt_dir.to_string_lossy()));
+        disc_map.insert(project_id.clone(), stale_disc);
+        let healed = sidebar::resolve_thread_checkout_target_in_snapshot_with_discovery(
+            &snap_with_ext_sel,
+            &thread_b,
+            Some(&disc_map),
+        )
+        .context("thread_b target missing after stale self-heal")?;
+        ensure!(
+            normalize_path(&healed.cwd) == normalize_path(&repo_dir) && !healed.using_card_worktree,
+            "stale externally-removed worktree must self-heal back to project root: {healed:?}"
+        );
+
         world.wait_until(5_000, |w| {
             Ok(w.client_merged_snapshot()?
                 .chat_threads

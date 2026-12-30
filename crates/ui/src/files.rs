@@ -159,6 +159,16 @@ struct FilesOverlayState {
     download_seq: Signal<u64>,
 }
 
+/// Per-project Git checkouts and branch discovery cached from `git.refs` responses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectGitDiscovery {
+    pub checkouts: Vec<canban_types::ProjectCheckout>,
+    pub default_branch: Option<String>,
+    pub default_base_ref: Option<String>,
+    pub local_branches: Vec<String>,
+    pub remote_branches: Vec<String>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct State {
     pub sidebar_open: Signal<bool>,
@@ -167,6 +177,7 @@ pub(crate) struct State {
     pub workbench_project: Signal<Option<String>>,
     pub workbench_worktree: Signal<Option<WorkbenchWorktreeTarget>>,
     pub workbench_worker_worktree: Signal<Option<WorkbenchWorkerWorktree>>,
+    pub discovered_checkouts: Signal<BTreeMap<String, ProjectGitDiscovery>>,
     pub workbench_diff_file: Signal<Option<String>>,
     pub workbench_git_revision: Signal<u64>,
     pub drilled_card: Signal<Option<String>>,
@@ -208,6 +219,7 @@ impl State {
             workbench_project: signal(None),
             workbench_worktree: signal(None),
             workbench_worker_worktree: signal(None),
+            discovered_checkouts: signal(BTreeMap::new()),
             workbench_diff_file: signal(None),
             workbench_git_revision: signal(0),
             drilled_card: signal(None),

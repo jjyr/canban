@@ -455,6 +455,13 @@ fn chrome_context_branch_pill(
             && !st.branch.is_empty()
         {
             st.branch.clone()
+        } else if target.using_card_worktree {
+            target
+                .cwd
+                .rsplit('/')
+                .find(|s| !s.is_empty())
+                .unwrap_or(&target.cwd)
+                .to_owned()
         } else {
             project_target_branch
                 .get()
@@ -532,12 +539,33 @@ fn chrome_context_branch_pill(
                     let cur_norm =
                         crate::files::sidebar::normalize_dir_for_cmp(&target_pop.cwd).to_owned();
                     let host_offline = target_pop.host_offline;
-                    let opts = ui.snapshot.with_untracked(|s| {
-                        crate::files::sidebar::collect_project_worktree_options(
-                            s,
-                            &target_pop.project_id,
-                        )
-                    });
+                    let discovery = ui
+                        .files
+                        .discovered_checkouts
+                        .with(|m| m.get(&target_pop.project_id).cloned());
+                    let (project_dir, project_branch, checkouts, card_numbers) =
+                        ui.snapshot.with_untracked(|s| {
+                            let (pdir, pbr) = s
+                                .projects
+                                .iter()
+                                .find(|p| p.id == target_pop.project_id)
+                                .map(|p| (p.directory.clone(), p.target_branch.clone()))
+                                .unwrap_or_default();
+                            let list = crate::files::sidebar::collect_project_checkouts(
+                                s,
+                                &target_pop.project_id,
+                                discovery.as_ref(),
+                            );
+                            let card_nums: std::collections::BTreeMap<String, u64> = s
+                                .cards
+                                .iter()
+                                .filter(|c| {
+                                    c.project_id == target_pop.project_id && c.removed_at.is_none()
+                                })
+                                .map(|c| (c.id.clone(), c.number))
+                                .collect();
+                            (pdir, pbr, list, card_nums)
+                        });
                     let main_git = if !target_pop.using_card_worktree {
                         current_git_pop.clone()
                     } else {
@@ -545,23 +573,28 @@ fn chrome_context_branch_pill(
                             crate::files::sidebar::seed_git_status_from_terminals(
                                 s,
                                 &target_pop.host_id,
-                                &opts.project_dir,
+                                &project_dir,
                             )
                         })
                     };
+                    let main_checkout_branch = checkouts
+                        .iter()
+                        .find(|co| co.kind == canban_types::ProjectCheckoutKind::Project)
+                        .and_then(|co| co.branch.clone())
+                        .filter(|b| !b.trim().is_empty());
                     let main_branch = main_git
                         .as_ref()
                         .map(|g| g.branch.clone())
                         .filter(|b| !b.is_empty())
-                        .or_else(|| opts.project_branch.clone().filter(|b| !b.trim().is_empty()))
+                        .or(main_checkout_branch)
+                        .or_else(|| project_branch.clone().filter(|b| !b.trim().is_empty()))
                         .unwrap_or_else(|| target_pop.project_name.clone());
                     let is_main_active = !target_pop.using_card_worktree
-                        || crate::files::sidebar::normalize_dir_for_cmp(&opts.project_dir)
-                            == cur_norm;
+                        || crate::files::sidebar::normalize_dir_for_cmp(&project_dir) == cur_norm;
                     let main_next_path = target_pop
                         .card_worktree
                         .is_some()
-                        .then(|| opts.project_dir.clone())
+                        .then(|| project_dir.clone())
                         .filter(|p| !p.trim().is_empty());
                     let main_counts = main_git.as_ref().and_then(|st| {
                         let mut counts = String::new();
@@ -647,126 +680,102 @@ fn chrome_context_branch_pill(
                         .shadow_lg()
                         .child(main_row);
 
-                    let has_worktrees =
-                        !opts.card_worktrees.is_empty() || !opts.managed_worktrees.is_empty();
-                    if has_worktrees {
+                    let worktree_checkouts: Vec<_> = checkouts
+                        .into_iter()
+                        .filter(|co| co.kind != canban_types::ProjectCheckoutKind::Project)
+                        .take(30)
+                        .collect();
+
+                    if !worktree_checkouts.is_empty() {
                         list = list.child(view().my_0p5().border_t_1().border_color(BORDER));
-                    }
-
-                    for (num, path, branch) in opts.card_worktrees.into_iter().take(15) {
-                        let is_active =
-                            crate::files::sidebar::normalize_dir_for_cmp(&path) == cur_norm;
-                        let tid_row = thread_id.clone();
-                        let path_row = path.clone();
-                        let mut row = press_target()
-                            .w_full()
-                            .px_2()
-                            .py_1p5()
-                            .rounded(px(RADIUS_SM))
-                            .hover(|s| s.bg(INSET))
-                            .disabled_style(|s| s.opacity(0.45))
-                            .disabled(move || host_offline)
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .overflow_hidden()
-                            .on_press(move |_: &()| {
-                                open.set(false);
-                                crate::files::sidebar::select_thread_checkout(
-                                    ui,
-                                    tid_row.clone(),
-                                    host_offline,
-                                    Some(path_row.clone()),
+                        let mut wt_rows = view().w_full().flex_col().gap_0p5();
+                        for co in worktree_checkouts {
+                            let is_active =
+                                crate::files::sidebar::normalize_dir_for_cmp(&co.path) == cur_norm;
+                            let tid_row = thread_id.clone();
+                            let path_row = co.path.clone();
+                            let branch = co.branch.unwrap_or_default();
+                            let mut row = press_target()
+                                .w_full()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(RADIUS_SM))
+                                .hover(|s| s.bg(INSET))
+                                .disabled_style(|s| s.opacity(0.45))
+                                .disabled(move || host_offline)
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .overflow_hidden()
+                                .on_press(move |_: &()| {
+                                    open.set(false);
+                                    crate::files::sidebar::select_thread_checkout(
+                                        ui,
+                                        tid_row.clone(),
+                                        host_offline,
+                                        Some(path_row.clone()),
+                                    );
+                                });
+                            if let Some(num) = co
+                                .card_id
+                                .as_deref()
+                                .and_then(|cid| card_numbers.get(cid).copied())
+                            {
+                                row = row.child(
+                                    text(format!("#{num}"))
+                                        .font_family(MONO_FONT)
+                                        .tabular_nums()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ACCENT)
+                                        .flex_shrink_0(),
                                 );
-                            })
-                            .child(
-                                text(format!("#{num}"))
-                                    .font_family(MONO_FONT)
-                                    .tabular_nums()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ACCENT)
-                                    .flex_shrink_0(),
-                            );
-                        if !branch.is_empty() {
-                            row = row.child(
-                                text(branch)
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(12.))
-                                    .text_color(TEXT)
-                                    .flex_shrink(1.0)
-                                    .min_w(px(0.))
-                                    .truncate(),
-                            );
-                        }
-                        row = row.child(view().flex_1().min_w(px(0.)));
-                        if is_active {
-                            row = row.child(
-                                icon_tinted(Icon::Check, ACCENT)
-                                    .w(px(12.))
-                                    .h(px(12.))
-                                    .flex_shrink_0(),
-                            );
-                        }
-                        list = list.child(row);
-                    }
-
-                    for (path, branch) in opts.managed_worktrees.into_iter().take(15) {
-                        let is_active =
-                            crate::files::sidebar::normalize_dir_for_cmp(&path) == cur_norm;
-                        let display_lbl = if branch.trim().is_empty() {
-                            path.rsplit('/').next().unwrap_or(&path).to_owned()
-                        } else {
-                            branch
-                        };
-                        let tid_row = thread_id.clone();
-                        let path_row = path.clone();
-                        let mut row = press_target()
-                            .w_full()
-                            .px_2()
-                            .py_1p5()
-                            .rounded(px(RADIUS_SM))
-                            .hover(|s| s.bg(INSET))
-                            .disabled_style(|s| s.opacity(0.45))
-                            .disabled(move || host_offline)
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .overflow_hidden()
-                            .on_press(move |_: &()| {
-                                open.set(false);
-                                crate::files::sidebar::select_thread_checkout(
-                                    ui,
-                                    tid_row.clone(),
-                                    host_offline,
-                                    Some(path_row.clone()),
+                                if !branch.trim().is_empty() {
+                                    row = row.child(
+                                        text(branch.trim().to_owned())
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.))
+                                            .text_color(TEXT)
+                                            .flex_shrink(1.0)
+                                            .min_w(px(0.))
+                                            .truncate(),
+                                    );
+                                }
+                            } else {
+                                let display_lbl = if branch.trim().is_empty() {
+                                    co.path.rsplit('/').next().unwrap_or(&co.path).to_owned()
+                                } else {
+                                    branch.trim().to_owned()
+                                };
+                                row = row
+                                    .child(
+                                        icon_tinted(Icon::Branch, MUTED)
+                                            .w(px(12.))
+                                            .h(px(12.))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        text(display_lbl)
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.))
+                                            .text_color(TEXT)
+                                            .flex_shrink(1.0)
+                                            .min_w(px(0.))
+                                            .truncate(),
+                                    );
+                            }
+                            row = row.child(view().flex_1().min_w(px(0.)));
+                            if is_active {
+                                row = row.child(
+                                    icon_tinted(Icon::Check, ACCENT)
+                                        .w(px(12.))
+                                        .h(px(12.))
+                                        .flex_shrink_0(),
                                 );
-                            })
-                            .child(
-                                icon_tinted(Icon::Branch, MUTED)
-                                    .w(px(12.))
-                                    .h(px(12.))
-                                    .flex_shrink_0(),
-                            )
-                            .child(
-                                text(display_lbl)
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(12.))
-                                    .text_color(TEXT)
-                                    .flex_shrink(1.0)
-                                    .min_w(px(0.))
-                                    .truncate(),
-                            )
-                            .child(view().flex_1().min_w(px(0.)));
-                        if is_active {
-                            row = row.child(
-                                icon_tinted(Icon::Check, ACCENT)
-                                    .w(px(12.))
-                                    .h(px(12.))
-                                    .flex_shrink_0(),
-                            );
+                            }
+                            wt_rows = wt_rows.child(row);
                         }
-                        list = list.child(row);
+                        list = list.child(scroll().w_full().max_h(px(320.)).child(wt_rows));
                     }
 
                     list
