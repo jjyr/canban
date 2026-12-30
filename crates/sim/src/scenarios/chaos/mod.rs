@@ -3386,21 +3386,7 @@ impl<'a> ChaosRunner<'a> {
                 target_remote,
             )?;
             world.heal_and_quiesce(20_000)?;
-            // `run_ui_wan_swarm_chaos_slice` executes real `card.create` + `card.move`, which may
-            // trigger card-workflow ACP turns on workflow-enabled hosts. Resolve any newly opened
-            // permissions and wait bounded virtual time for legitimate post-slice turns to settle
-            // naturally (without weakening `SimWorld::assert_zero_active_turns()`).
-            self.resolve_open_permissions_before_quiesce(world)?;
-            let _ = world.wait_until(15_000, |w| {
-                Ok(w.servers.values().all(|handle| {
-                    handle.server().is_none_or(|srv| {
-                        srv.live_acp_session_snapshots()
-                            .into_iter()
-                            .all(|(_, _, _, phase)| !phase.has_active_turn())
-                    })
-                }))
-            });
-            world.heal_and_quiesce(15_000)?;
+            self.settle_post_ui_swarm_turns(world)?;
         }
 
         web_client.verify_quiescence(world)?;
@@ -3791,6 +3777,35 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
 
         Ok(finalize_digest(world))
     })
+}
+
+#[inline(never)]
+fn all_servers_zero_active_turns(world: &SimWorld) -> Result<bool> {
+    for handle in world.servers.values() {
+        let Some(srv) = handle.server() else {
+            continue;
+        };
+        let snaps = srv.live_acp_session_snapshots();
+        for snap in &snaps {
+            if snap.3.has_active_turn() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+impl ChaosRunner<'_> {
+    /// Settles any permissions and legitimate card-workflow ACP turns spawned by
+    /// `run_ui_wan_swarm_chaos_slice` within a bounded virtual-time window (without weakening
+    /// `SimWorld::assert_zero_active_turns()`). Kept `#[inline(never)]` so `rustc`'s SROA pass
+    /// does not inline its MIR into `verify_quiescence_and_budgets`.
+    #[inline(never)]
+    fn settle_post_ui_swarm_turns(&mut self, world: &mut SimWorld) -> Result<()> {
+        self.resolve_open_permissions_before_quiesce(world)?;
+        let _ = world.wait_until(15_000, all_servers_zero_active_turns);
+        world.heal_and_quiesce(15_000)
+    }
 }
 
 pub(super) fn archived_edit_race(world: &SimWorld, item: &canban_types::SyncItemView) -> bool {
