@@ -4089,6 +4089,32 @@ fn verify_full_stack_web_engine_resilience(
                 && on_acts.iter().any(|a| matches!(a, WsAction::Connect { .. })),
             "online transition must immediately unpause outbox and reconnect without waiting backoff: {on_acts:?}"
         );
+        let z_gen_connecting = z_eng.active_socket_gen();
+
+        // Case C.2: `offline` while `Connecting` must close the in-flight socket, bump
+        // `active_socket_gen`, and reject a stale `on_ws_open(z_gen_connecting)` while offline.
+        z_host.set_online(false);
+        let off_connecting_acts = z_eng.on_network_change(false);
+        ensure!(
+            off_connecting_acts.contains(&WsAction::CloseSocket {
+                socket_gen: z_gen_connecting,
+            }) && z_eng.active_socket_gen() != z_gen_connecting,
+            "offline while Connecting must close in-flight socket and bump active_socket_gen: {off_connecting_acts:?}"
+        );
+        z_eng.on_ws_open(z_gen_connecting);
+        ensure!(
+            z_eng.ws_state() != WsConnectionState::Connected,
+            "stale on_ws_open while offline must not transition to Connected: {:?}",
+            z_eng.ws_state()
+        );
+        z_host.set_online(true);
+        let on_after_connecting_acts = z_eng.on_network_change(true);
+        ensure!(
+            on_after_connecting_acts
+                .iter()
+                .any(|a| matches!(a, WsAction::Connect { .. })),
+            "returning online after offline-during-Connecting must spawn fresh socket: {on_after_connecting_acts:?}"
+        );
         let z_gen3 = z_eng.active_socket_gen();
         z_eng.on_ws_open(z_gen3);
 

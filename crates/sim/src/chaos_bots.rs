@@ -2559,14 +2559,19 @@ pub fn execute_bot_chaos_op(
             }
 
             // 2. Unmentioned group chatter + bot-loop message at `max_bot_hops` must NOT trigger ACP.
-            let prompts_before: usize = acp
-                .state()
-                .lock()
-                .unwrap()
-                .sessions
-                .values()
-                .map(|s| s.prompt_history.len())
-                .sum();
+            let ambient_text = format!("ambient group note {tag}");
+            let loop_text = format!("@canban_sim_bot loop guard test {tag}");
+            let count_guard_prompts = || -> usize {
+                acp.state()
+                    .lock()
+                    .unwrap()
+                    .sessions
+                    .values()
+                    .flat_map(|s| s.prompt_history.iter())
+                    .filter(|p| p.contains(&ambient_text) || p.contains(&loop_text))
+                    .count()
+            };
+            let prompts_before = count_guard_prompts();
             let Some(srv) = world.server(&host) else {
                 return Ok(());
             };
@@ -2587,7 +2592,7 @@ pub fn execute_bot_chaos_op(
                 bot_hop_count: 0,
                 mentions_bot: false,
                 reply_to_bot: false,
-                text: format!("ambient group note {tag}"),
+                text: ambient_text.clone(),
                 received_at_ms: now_ms,
             });
             channel.push_inbound(InboundEvent {
@@ -2606,7 +2611,7 @@ pub fn execute_bot_chaos_op(
                 bot_hop_count: 2,
                 mentions_bot: true,
                 reply_to_bot: true,
-                text: "@canban_sim_bot loop guard test".to_owned(),
+                text: loop_text.clone(),
                 received_at_ms: now_ms + 1,
             });
             match srv.poll_channels_once() {
@@ -2615,14 +2620,7 @@ pub fn execute_bot_chaos_op(
                 Err(err) => return Err(err),
             }
             let _ = world.advance(std::time::Duration::from_millis(100));
-            let prompts_after: usize = acp
-                .state()
-                .lock()
-                .unwrap()
-                .sessions
-                .values()
-                .map(|s| s.prompt_history.len())
-                .sum();
+            let prompts_after = count_guard_prompts();
             ensure!(
                 prompts_after == prompts_before,
                 "CHAOS CHANNELS: unmentioned group or bot-loop message must trigger 0 ACP turns"
@@ -2719,6 +2717,7 @@ pub fn execute_bot_chaos_op(
                             })],
                             ..SimAcpScriptedTurn::default()
                         });
+                        let mp_text = format!("Chaos {mp_name} ping {tag}");
                         let inbound_ev = InboundEvent {
                             update_id: 10_000 + i64::from(*tag),
                             account_id: raw_mp_acc_id.clone(),
@@ -2735,7 +2734,7 @@ pub fn execute_bot_chaos_op(
                             bot_hop_count: 0,
                             mentions_bot: false,
                             reply_to_bot: false,
-                            text: format!("Chaos {mp_name} ping {tag}"),
+                            text: mp_text.clone(),
                             received_at_ms: srv.now_ms(),
                         };
                         channel.push_inbound(inbound_ev.clone());
@@ -2769,14 +2768,17 @@ pub fn execute_bot_chaos_op(
 
                         // Duplicate inbound `message_id` replay must be deduplicated (0 extra ACP turns / outbound sends).
                         if delivered_mp && let Some(srv_dup) = world.server(&host) {
-                            let prompts_before_dup: usize = acp
-                                .state()
-                                .lock()
-                                .unwrap()
-                                .sessions
-                                .values()
-                                .map(|s| s.prompt_history.len())
-                                .sum();
+                            let count_mp_prompts = || -> usize {
+                                acp.state()
+                                    .lock()
+                                    .unwrap()
+                                    .sessions
+                                    .values()
+                                    .flat_map(|s| s.prompt_history.iter())
+                                    .filter(|p| p.contains(&mp_text))
+                                    .count()
+                            };
+                            let prompts_before_dup = count_mp_prompts();
                             let outbound_before_dup = channel.recorded_for(&raw_mp_acc_id).len();
                             channel.push_inbound(InboundEvent {
                                 received_at_ms: srv_dup.now_ms(),
@@ -2784,14 +2786,7 @@ pub fn execute_bot_chaos_op(
                             });
                             if srv_dup.poll_channels_once().is_ok() {
                                 let _ = world.advance(std::time::Duration::from_millis(500));
-                                let prompts_after_dup: usize = acp
-                                    .state()
-                                    .lock()
-                                    .unwrap()
-                                    .sessions
-                                    .values()
-                                    .map(|s| s.prompt_history.len())
-                                    .sum();
+                                let prompts_after_dup = count_mp_prompts();
                                 let outbound_after_dup = channel.recorded_for(&raw_mp_acc_id).len();
                                 ensure!(
                                     prompts_after_dup == prompts_before_dup,

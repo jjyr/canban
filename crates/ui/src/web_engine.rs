@@ -1181,12 +1181,15 @@ impl WsConnectionMachine {
                     self.active_socket_gen = self.active_socket_gen.wrapping_add(1);
                     actions.push(WsAction::CloseSocket { socket_gen });
                 }
+                WsLinkPhase::Connecting { socket_gen } => {
+                    self.phase = WsLinkPhase::Idle;
+                    self.active_socket_gen = self.active_socket_gen.wrapping_add(1);
+                    actions.push(WsAction::CloseSocket { socket_gen });
+                }
                 WsLinkPhase::BackoffScheduled { .. } => {
                     self.phase = WsLinkPhase::Idle;
                 }
-                WsLinkPhase::Idle
-                | WsLinkPhase::Connecting { .. }
-                | WsLinkPhase::ProxyAuthBlocked => {}
+                WsLinkPhase::Idle | WsLinkPhase::ProxyAuthBlocked => {}
             }
             self.banner.set_visible(self.authenticated && self.wanted);
             actions.push(WsAction::SetOutboxOffline(true));
