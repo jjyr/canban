@@ -2118,9 +2118,15 @@ impl ChaosRunner<'_> {
 
                     // Advance +16s (< 30s ApiMismatch backoff) with an explicit poll in the middle
                     // and assert zero background dials / zero reconnect increments.
+                    // Bound `poll_remotes_once_async()` so a 1-way partitioned sibling remote
+                    // cannot exceed `client_run_on`'s 10s budget while `target_remote` is checked.
                     world.advance(Duration::from_secs(8))?;
                     world.client_run_on(PRIMARY_CLIENT, 10_000, |c| async move {
-                        c.poll_remotes_once_async().await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(4),
+                            c.poll_remotes_once_async(),
+                        )
+                        .await;
                         Ok(())
                     })?;
                     world.advance(Duration::from_secs(8))?;
@@ -2422,20 +2428,33 @@ impl ChaosRunner<'_> {
                 "schedule_id": sid,
                 "enabled": false,
             });
-            if world
-                .client_call(
+            let wf_host = self.wf.wf_host.clone();
+            let mut last_err = None;
+            for attempt in 0..4usize {
+                match world.client_call(
                     "schedule.toggle",
                     toggle_params.clone(),
                     Some(&self.wf.wf_pid),
-                )
-                .is_err()
-            {
-                let wf_host = self.wf.wf_host.clone();
-                let _ = world.wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
-                    Ok(host_is_connected(w, PRIMARY_CLIENT, &wf_host))
-                });
-                let _ =
-                    world.client_call("schedule.toggle", toggle_params, Some(&self.wf.wf_pid))?;
+                ) {
+                    Ok(_) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        if attempt + 1 < 4 {
+                            if !host_is_connected(world, PRIMARY_CLIENT, &wf_host) {
+                                let _ = world.client_reconnect(Some(&wf_host));
+                            }
+                            let _ = world.wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
+                                Ok(host_is_connected(w, PRIMARY_CLIENT, &wf_host))
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
             }
         }
         if self.profile.has_feature(ChaosFeature::Schedules)
