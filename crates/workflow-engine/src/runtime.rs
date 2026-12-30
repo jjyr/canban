@@ -611,6 +611,7 @@ impl<'a> WorkflowTx<'a> {
             .into_iter()
             .filter(|r| r.card_id.as_deref() == Some(card) && r.active())
         {
+            canban_types::dst_mark!("workflow.run_stopped");
             self.stop_active_run(&mut run, state)?;
         }
         Ok(())
@@ -622,6 +623,7 @@ impl<'a> WorkflowTx<'a> {
         if !run.active() {
             return Ok(());
         }
+        canban_types::dst_mark!("workflow.run_stopped");
         self.stop_active_run(&mut run, state)
     }
 
@@ -678,6 +680,7 @@ impl<'a> WorkflowTx<'a> {
         };
         self.db.save(&run)?;
         self.record(&run, "workflow.started", spec.entry)?;
+        canban_types::dst_mark!("workflow.run_started");
         Ok(run)
     }
 
@@ -1364,6 +1367,7 @@ impl<'a> WorkflowTx<'a> {
             if !run.active() {
                 return Ok(());
             }
+            canban_types::dst_mark!("workflow.step_advanced");
             if run.state == "waiting_approval" {
                 return self.approve(card, &mut run, ApprovalDecision::Approve);
             }
@@ -2238,6 +2242,7 @@ impl<'a> WorkflowTx<'a> {
         )?;
         self.db.save(run)?;
         self.db.save(card)?;
+        canban_types::dst_mark!("workflow.conflict_rework_dispatched");
         Ok(true)
     }
 
@@ -2247,6 +2252,7 @@ impl<'a> WorkflowTx<'a> {
         run: &mut WorkflowRun,
         reason: &str,
     ) -> Result<()> {
+        canban_types::dst_mark!("workflow.delivery_held");
         self.attention(card, reason)?;
         card.human_gate = Some(HumanGate {
             reason: reason.into(),

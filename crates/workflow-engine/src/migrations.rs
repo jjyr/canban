@@ -90,12 +90,15 @@ pub fn upgrade(doc: &mut Document) -> Result<bool> {
             "Workflow migration versions must be consecutive"
         );
     }
-    ensure!(
-        (BASELINE..=CURRENT).contains(&doc.schema),
-        "Unsupported workflow schema {}; supported {BASELINE}..={CURRENT}",
-        doc.schema
-    );
+    if !(BASELINE..=CURRENT).contains(&doc.schema) {
+        canban_types::dst_mark!("workflow.migration_invalid_schema_rejected");
+        anyhow::bail!(
+            "Unsupported workflow schema {}; supported {BASELINE}..={CURRENT}",
+            doc.schema
+        );
+    }
     if doc.schema == CURRENT {
+        canban_types::dst_mark!("workflow.migration_already_current");
         return Ok(false);
     }
     let before = doc.schema;
@@ -105,6 +108,7 @@ pub fn upgrade(doc: &mut Document) -> Result<bool> {
     {
         (step.up)(doc)?;
         doc.schema = step.version;
+        canban_types::dst_mark!("workflow.migration_step_applied");
     }
     Ok(true)
 }

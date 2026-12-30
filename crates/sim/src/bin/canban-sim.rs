@@ -34,6 +34,57 @@ const TRACKED_DST_MARKS: &[&str] = &[
     "acp.live_session_evicted",
     "push_supervisor.retry_scheduled",
     "web_engine.ws_connecting_offline_close",
+    // Transport Noise_XX & framed mux client marks
+    "noise.client_handshake_start",
+    "noise.client_handshake_complete",
+    "noise.host_key_mismatch",
+    "noise.server_legacy_plaintext_rejected",
+    "noise.invalid_frame_len_rejected",
+    "noise.aead_decrypt_failed",
+    "transport.mux_connect_complete",
+    "transport.mux_rpc_roundtrip",
+    "transport.mux_rpc_eof",
+    "transport.rpc_error_decoded",
+    "transport.unix_pool_retry_on_eof",
+    // Workflow engine runtime & migration marks
+    "workflow.run_started",
+    "workflow.step_advanced",
+    "workflow.conflict_rework_dispatched",
+    "workflow.delivery_held",
+    "workflow.run_stopped",
+    "workflow.migration_already_current",
+    "workflow.migration_step_applied",
+    "workflow.migration_invalid_schema_rejected",
+    // Multi-host client routing, failover, ownership & push marks
+    "multi_host.route_resolved",
+    "multi_host.slot_disconnected",
+    "multi_host.push_lag_resync",
+    "multi_host.entity_claimed",
+    "multi_host.rpc_connection_dropped",
+    // Storage VFS & WAL fault marks
+    "storage.vfs_read_error",
+    "storage.vfs_silent_page_bitflip",
+    "storage.vfs_fsync_error",
+    "storage.vfs_torn_wal_tail",
+    "storage.wal_vfs_read_hook_armed",
+    "storage.wal_vfs_write_error_fired",
+    "storage.wal_vfs_fsync_error_fired",
+    "storage.wal_vfs_torn_tail_fired",
+    // Sync outbox & replay marks
+    "outbox.idempotent_retry_reuses_key",
+    "outbox.blocked_card_skipped_fifo",
+    "outbox.conflict_blocks_card_fifo",
+    "outbox.retry_transient_connection_error",
+    "outbox.crash_recovery_requeues_inflight",
+    "outbox.coalesce_update_into_create",
+    "outbox.queue_cap_enforced",
+    "outbox.discard_unblocks_card_fifo",
+    // WebEngine WS lifecycle & snapshot hydrate marks
+    "web_engine.ws_connect_spawned",
+    "web_engine.ws_reconnect_scheduled",
+    "web_engine.ws_reconnect_resync",
+    "web_engine.ws_ping_timeout_zombie_close",
+    "web_engine.snapshot_hydrated",
 ];
 /// Worker thread stack size for parallel simulation runners (`--jobs > 1`).
 /// Rust defaults worker threads to 2 MiB (versus 8 MiB on the main thread),
@@ -344,6 +395,7 @@ struct FailureReport {
     digest: Option<String>,
     timed_out: bool,
     shrunk: Option<ShrunkReport>,
+    hotspots: Option<trace::FailureHotspotSummary>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -707,6 +759,10 @@ impl SimReport {
                         "ops_lines": s.ops_lines,
                     })
                 });
+                let hotspots = f
+                    .hotspots
+                    .as_ref()
+                    .map(trace::FailureHotspotSummary::to_json);
                 serde_json::json!({
                     "scenario": f.scenario,
                     "seed": f.seed,
@@ -717,6 +773,7 @@ impl SimReport {
                     "digest": f.digest,
                     "timed_out": f.timed_out,
                     "shrunk": shrunk,
+                    "hotspots": hotspots,
                 })
             })
             .collect();
@@ -794,6 +851,7 @@ fn build_failure_report(
     let profile = (scenario == "chaos").then(|| scenarios::chaos::profile_name(seed));
     let fingerprint = scenarios::chaos::error_class_fingerprint(&error);
     let digest = extract_digest_from_error(&error);
+    let hotspots = trace::FailureHotspotSummary::parse_from_error(&error);
     FailureReport {
         scenario: scenario.to_owned(),
         seed,
@@ -804,6 +862,7 @@ fn build_failure_report(
         digest,
         timed_out,
         shrunk,
+        hotspots,
     }
 }
 
@@ -1360,6 +1419,47 @@ const FULL_SUITE_EXTRA_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.acp_pre_steer_boundary_checked",
     "oracle.acp_unsolicited_idle_order_checked",
     "oracle.acp_tool_call_fidelity_checked",
+    // Phase 7B: production dst_mark! coverage gates
+    "dst_mark.multi_host.entity_claimed",
+    "dst_mark.multi_host.push_lag_resync",
+    "dst_mark.multi_host.route_resolved",
+    "dst_mark.multi_host.rpc_connection_dropped",
+    "dst_mark.multi_host.slot_disconnected",
+    "dst_mark.noise.client_handshake_complete",
+    "dst_mark.noise.client_handshake_start",
+    "dst_mark.noise.host_key_mismatch",
+    "dst_mark.noise.server_legacy_plaintext_rejected",
+    "dst_mark.outbox.blocked_card_skipped_fifo",
+    "dst_mark.outbox.coalesce_update_into_create",
+    "dst_mark.outbox.conflict_blocks_card_fifo",
+    "dst_mark.outbox.crash_recovery_requeues_inflight",
+    "dst_mark.outbox.discard_unblocks_card_fifo",
+    "dst_mark.outbox.idempotent_retry_reuses_key",
+    "dst_mark.outbox.queue_cap_enforced",
+    "dst_mark.outbox.retry_transient_connection_error",
+    "dst_mark.storage.vfs_fsync_error",
+    "dst_mark.storage.vfs_read_error",
+    "dst_mark.storage.vfs_silent_page_bitflip",
+    "dst_mark.storage.vfs_torn_wal_tail",
+    "dst_mark.storage.wal_vfs_fsync_error_fired",
+    "dst_mark.storage.wal_vfs_read_hook_armed",
+    "dst_mark.storage.wal_vfs_torn_tail_fired",
+    "dst_mark.storage.wal_vfs_write_error_fired",
+    "dst_mark.transport.mux_connect_complete",
+    "dst_mark.transport.mux_rpc_eof",
+    "dst_mark.transport.mux_rpc_roundtrip",
+    "dst_mark.transport.rpc_error_decoded",
+    "dst_mark.web_engine.snapshot_hydrated",
+    "dst_mark.web_engine.ws_connect_spawned",
+    "dst_mark.web_engine.ws_ping_timeout_zombie_close",
+    "dst_mark.web_engine.ws_reconnect_resync",
+    "dst_mark.web_engine.ws_reconnect_scheduled",
+    "dst_mark.workflow.conflict_rework_dispatched",
+    "dst_mark.workflow.delivery_held",
+    "dst_mark.workflow.migration_already_current",
+    "dst_mark.workflow.migration_step_applied",
+    "dst_mark.workflow.run_started",
+    "dst_mark.workflow.run_stopped",
 ];
 
 const RECLAIM_REQUIRED_COVERAGE: &[&str] = &[
@@ -3654,7 +3754,25 @@ fn run_fuzz_cmd(args: FuzzArgs) -> Result<()> {
 fn run_canary_cmd() -> Result<()> {
     match canban_sim::fuzz::run_canary() {
         Err(err) => {
-            eprintln!("{err:#}");
+            let mut trace = trace::EventTrace::new(2026, "canary").with_ops(3);
+            trace.record_actor(1, 10, "remote-a", "server.rpc", "card.create");
+            trace.record_actor(2, 25, "remote-a", "server.rpc", "card.update");
+            trace.record_actor(
+                3,
+                40,
+                "ui-client",
+                "client.rpc",
+                "app.state has_active=true",
+            );
+            trace.record_actor(4, 55, "remote-a", "exec.shell", "git status");
+            let summary = "  server[remote-a]: UP projects=1 cards=1 wf_runs=0 terminals=0 notices=0 reminders=0 herdr_subs=0 exec_cmds=3\n";
+            let formatted = trace.format_failure_with_state(&err.to_string(), Some(summary));
+            let hotspots = trace::FailureHotspotSummary::parse_from_error(&formatted);
+            debug_assert!(
+                hotspots.is_some(),
+                "canary failure formatting must include parseable FailureHotspotSummary"
+            );
+            eprintln!("{formatted}");
             Err(err)
         }
         Ok(()) => {

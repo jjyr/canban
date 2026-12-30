@@ -1167,6 +1167,7 @@ impl MultiHostClient {
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
+                        canban_types::dst_mark!("multi_host.push_lag_resync");
                         // A lagged broadcast window may have dropped `ChatDelta(Completed)` or
                         // `StateChanged` frames; synthesize `topic: "resync"` so subscribers
                         // bump `ui.chats.epoch` and perform a full snapshot + thread reconcile.
@@ -2374,6 +2375,7 @@ impl MultiHostClient {
         params: &Value,
         active_project_id: Option<&str>,
     ) -> String {
+        canban_types::dst_mark!("multi_host.route_resolved");
         self.entity_ownership.resolve_target_host(
             method,
             params,
@@ -2777,6 +2779,7 @@ impl MultiHostClient {
             match op {
                 EntityOwnershipOp::ClaimPath(path) => {
                     if let Some(id) = json_str_at_path(res, path).map(str::to_owned) {
+                        canban_types::dst_mark!("multi_host.entity_claimed");
                         let (tracked_id, qualified) =
                             self.entity_ownership.claim_entity_id(host_id, &id);
                         assert!(
@@ -3265,6 +3268,7 @@ impl MultiHostClient {
                 RemoteRpcOutcome::AuthDisconnected(err)
             }
             Err(err) if is_connection_error(&err) => {
+                canban_types::dst_mark!("multi_host.rpc_connection_dropped");
                 let disconnected =
                     self.handle_rpc_connection_error(host_id, client_gen, &err, true);
                 RemoteRpcOutcome::ConnectionDropped { err, disconnected }
@@ -3481,6 +3485,7 @@ impl MultiHostClient {
             (was_conn, had_open_actions)
         };
         if changed.0 {
+            canban_types::dst_mark!("multi_host.slot_disconnected");
             self.emit_host(
                 host_id,
                 AppEvent::Changed {

@@ -810,6 +810,7 @@ impl WsConnectionMachine {
     }
 
     fn spawn_connect(&mut self) -> WsAction {
+        canban_types::dst_mark!("web_engine.ws_connect_spawned");
         let socket_gen = self.active_socket_gen.wrapping_add(1).max(1);
         self.active_socket_gen = socket_gen;
         self.attempt_failed_gen = None;
@@ -897,6 +898,7 @@ impl WsConnectionMachine {
                 .coalescer
                 .should_resync_on_reconnect(now_ms, seq_advanced)
         {
+            canban_types::dst_mark!("web_engine.ws_reconnect_resync");
             actions.push(WsAction::Resync);
         }
         actions
@@ -1021,6 +1023,7 @@ impl WsConnectionMachine {
             timer_gen,
             retry_at_ms: now_ms.saturating_add(delay_ms),
         };
+        canban_types::dst_mark!("web_engine.ws_reconnect_scheduled");
         Some(WsAction::ScheduleReconnect {
             timer_gen,
             delay_ms,
@@ -1156,6 +1159,7 @@ impl WsConnectionMachine {
         if probe.probe_gen != probe_gen || zombie_sock != self.active_socket_gen {
             return Vec::new();
         }
+        canban_types::dst_mark!("web_engine.ws_ping_timeout_zombie_close");
         self.record_disconnect(now_ms);
         self.reset_backoff();
 
@@ -2521,6 +2525,7 @@ impl<H: WebHost> WebClientEngine<H> {
             return Ok(None);
         }
         let (config, snapshot) = Self::decode_snapshot_envelope(val)?;
+        canban_types::dst_mark!("web_engine.snapshot_hydrated");
         let should_persist_cache = {
             let mut st = self.inner.borrow_mut();
             if let Some(cfg) = config {

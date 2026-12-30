@@ -508,6 +508,7 @@ pub async fn client_handshake_xx<S: AsyncIo>(
     expected_server_pubkey: Option<&[u8; 32]>,
     rng: &dyn NoiseRngFactory,
 ) -> Result<NoiseStream<S>> {
+    canban_types::dst_mark!("noise.client_handshake_start");
     tokio::time::timeout(NOISE_HANDSHAKE_TIMEOUT, async {
         let mut hs = snow::Builder::with_resolver(noise_params(), rng.build_resolver())
             .local_private_key(client_keypair.private_bytes())?
@@ -567,6 +568,7 @@ pub async fn client_handshake_xx<S: AsyncIo>(
         if let Some(expected) = expected_server_pubkey
             && !ct_eq_bytes(&remote_static, expected)
         {
+            canban_types::dst_mark!("noise.host_key_mismatch");
             let _ = stream.shutdown().await;
             return Err(HostKeyMismatchError {
                 expected_pubkey: encode_pubkey(expected),
@@ -588,6 +590,7 @@ pub async fn client_handshake_xx<S: AsyncIo>(
         let transport = hs
             .into_transport_mode()
             .context("Failed transitioning Noise_XX initiator to transport mode")?;
+        canban_types::dst_mark!("noise.client_handshake_complete");
         Ok(NoiseStream::new(stream, transport, remote_static))
     })
     .await
@@ -633,6 +636,7 @@ pub async fn server_handshake_xx<S: AsyncIo>(
     };
 
     if first_byte == b'{' {
+        canban_types::dst_mark!("noise.server_legacy_plaintext_rejected");
         let err_reply = serde_json::json!({
             "jsonrpc": "2.0",
             "id": serde_json::Value::Null,
@@ -872,6 +876,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for NoiseStream<S> {
                 let frame_len = u16::from_be_bytes(this.read_hdr) as usize;
                 this.read_hdr_pos = 0;
                 if !(NOISE_AEAD_TAG_LEN..=MAX_NOISE_MESSAGE_LEN).contains(&frame_len) {
+                    canban_types::dst_mark!("noise.invalid_frame_len_rejected");
                     this.poisoned = true;
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -917,6 +922,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for NoiseStream<S> {
             ) {
                 Ok(n) => n,
                 Err(e) => {
+                    canban_types::dst_mark!("noise.aead_decrypt_failed");
                     this.poisoned = true;
                     this.read_plain_buf.clear();
                     return Poll::Ready(Err(io::Error::new(

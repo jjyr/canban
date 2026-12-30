@@ -190,6 +190,7 @@ pub fn rpc_error_from_value(err: &Value, default_msg: &str) -> RpcError {
 fn decode_rpc_reply(line: &str) -> Result<Value> {
     let mut reply: Value = serde_json::from_str(line)?;
     if let Some(err) = reply.get("error") {
+        canban_types::dst_mark!("transport.rpc_error_decoded");
         return Err(rpc_error_from_value(err, "Canban RPC error").into());
     }
     reply
@@ -505,6 +506,7 @@ where
     let zstd_enabled = result["compression"].as_str() == Some("zstd");
     let leftover = reader.buffer().to_vec();
     let encrypted = reader.into_inner().unsplit(writer);
+    canban_types::dst_mark!("transport.mux_connect_complete");
     Ok(MuxConnectResult {
         mux: Arc::new(connect_mux_with_options(
             PrefixedStream::new(leftover, encrypted),
@@ -556,6 +558,7 @@ async fn mux_rpc_call_async(mux: Arc<MuxClient>, method: String, params: Value) 
         )
     })??;
     let Some((line, read_stats)) = frame_opt else {
+        canban_types::dst_mark!("transport.mux_rpc_eof");
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "Remote AppServer closed multiplexed RPC stream",
@@ -567,6 +570,7 @@ async fn mux_rpc_call_async(mux: Arc<MuxClient>, method: String, params: Value) 
         read_stats.wire_bytes,
         read_stats.compressed,
     );
+    canban_types::dst_mark!("transport.mux_rpc_roundtrip");
     decode_rpc_reply(&line)
 }
 
@@ -836,6 +840,7 @@ impl ClientTransport {
                     && (err.downcast_ref::<io::Error>().is_some()
                         || err.to_string().contains("closed")) =>
             {
+                canban_types::dst_mark!("transport.unix_pool_retry_on_eof");
                 let mut fresh = UnixRpcConn::connect(path)?;
                 let v = fresh.call(method, params)?;
                 let mut pool = self.rpc_pool.lock().unwrap();
