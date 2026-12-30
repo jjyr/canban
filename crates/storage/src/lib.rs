@@ -258,15 +258,20 @@ type CommitHook = std::sync::Arc<dyn Fn(u64, &'static str) + Send + Sync>;
 mod wal_fault;
 
 type SlowIoObserver = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+type FaultObserver = std::sync::Arc<dyn Fn(StorageFaultKind) + Send + Sync>;
 
 /// Storage fault class that [`StorageFaultInjector`] can deterministically inject
-/// into [`Store::write_topic`] / [`Store::write`] transactions.
+/// into [`Store`] SQLite operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageFaultKind {
     /// Holds a competing SQLite write transaction when the store attempts to begin.
     Busy,
-    /// Fails the SQLite WAL write during transaction commit.
+    /// Fails the SQLite WAL write (`xWrite`) during transaction commit with `SQLITE_IOERR_WRITE`.
     IoError,
+    /// Fails the SQLite WAL fsync (`xSync`) during transaction commit with `SQLITE_IOERR_FSYNC`.
+    FsyncError,
+    /// Fails a SQLite VFS read (`xRead`) with `SQLITE_IOERR_READ`.
+    ReadError,
     /// Simulates a slow disk write by invoking the configured deterministic virtual-clock
     /// observer with `delay_ms` (never wall-clock sleeping) before committing.
     SlowIo { delay_ms: u64 },
@@ -278,6 +283,12 @@ struct ScheduledStorageFault {
     kind: StorageFaultKind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScheduledReadFault {
+    skip_reads: usize,
+    remaining: usize,
+}
+
 /// Thread-safe, per-[`Store`] deterministic fault injector for storage durability testing.
 ///
 /// Uses zero process-global state so concurrent multi-worker DST runs (`--jobs N`) remain
@@ -285,18 +296,47 @@ struct ScheduledStorageFault {
 #[derive(Default)]
 pub struct StorageFaultInjector {
     queue: std::sync::Mutex<std::collections::VecDeque<ScheduledStorageFault>>,
+    read_queue: std::sync::Mutex<std::collections::VecDeque<ScheduledReadFault>>,
+    pending_reads: std::sync::atomic::AtomicUsize,
     triggered: std::sync::atomic::AtomicU64,
+    fsync_armed: std::sync::atomic::AtomicU64,
+    fsync_fired: std::sync::atomic::AtomicU64,
+    read_armed: std::sync::atomic::AtomicU64,
+    read_fired: std::sync::atomic::AtomicU64,
     total_slow_io_ms: std::sync::atomic::AtomicU64,
     slow_io_observer: std::sync::Mutex<Option<SlowIoObserver>>,
+    fault_observer: std::sync::Mutex<Option<FaultObserver>>,
 }
 
 impl std::fmt::Debug for StorageFaultInjector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StorageFaultInjector")
-            .field("pending", &self.queue.lock().unwrap().len())
+            .field("pending_writes", &self.queue.lock().unwrap().len())
+            .field(
+                "pending_reads",
+                &self
+                    .pending_reads
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )
             .field(
                 "triggered",
                 &self.triggered.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .field(
+                "fsync_armed",
+                &self.fsync_armed.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .field(
+                "fsync_fired",
+                &self.fsync_fired.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .field(
+                "read_armed",
+                &self.read_armed.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .field(
+                "read_fired",
+                &self.read_fired.load(std::sync::atomic::Ordering::SeqCst),
             )
             .field(
                 "total_slow_io_ms",
@@ -307,6 +347,10 @@ impl std::fmt::Debug for StorageFaultInjector {
             .field(
                 "has_slow_io_observer",
                 &self.slow_io_observer.lock().unwrap().is_some(),
+            )
+            .field(
+                "has_fault_observer",
+                &self.fault_observer.lock().unwrap().is_some(),
             )
             .finish()
     }
@@ -323,23 +367,85 @@ impl StorageFaultInjector {
         *self.slow_io_observer.lock().unwrap() = observer;
     }
 
-    /// Schedule `kind` to trigger on the very next write transaction.
+    /// Configures an observer invoked whenever any injected storage fault fires.
+    pub fn set_fault_observer(&self, observer: Option<FaultObserver>) {
+        *self.fault_observer.lock().unwrap() = observer;
+    }
+
+    /// Schedule `kind` to trigger on the very next matching operation (write transaction, or
+    /// SQLite VFS read for [`StorageFaultKind::ReadError`]).
     pub fn inject_next(&self, kind: StorageFaultKind) {
-        self.inject_after_writes(0, kind);
+        if kind == StorageFaultKind::ReadError {
+            self.inject_after_reads(0, 1);
+        } else {
+            self.inject_after_writes(0, kind);
+        }
     }
 
     /// Schedule `kind` to trigger after `n` write transactions have proceeded cleanly
-    /// (`n == 0` is equivalent to [`Self::inject_next`]).
+    /// (`n == 0` is equivalent to [`Self::inject_next`]). For [`StorageFaultKind::ReadError`],
+    /// delegates to [`Self::inject_after_reads`].
     pub fn inject_after_writes(&self, n: usize, kind: StorageFaultKind) {
+        if kind == StorageFaultKind::ReadError {
+            self.inject_after_reads(n, 1);
+            return;
+        }
+        if kind == StorageFaultKind::FsyncError {
+            self.fsync_armed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.queue.lock().unwrap().push_back(ScheduledStorageFault {
             skip_writes: n,
             kind,
         });
     }
 
-    /// Remove all pending scheduled faults without resetting [`Self::triggered_count`].
+    /// Arm `count` consecutive [`StorageFaultKind::FsyncError`] faults on upcoming write commits.
+    pub fn inject_fsync_errors(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.fsync_armed
+            .fetch_add(count as u64, std::sync::atomic::Ordering::SeqCst);
+        let mut guard = self.queue.lock().unwrap();
+        for _ in 0..count {
+            guard.push_back(ScheduledStorageFault {
+                skip_writes: 0,
+                kind: StorageFaultKind::FsyncError,
+            });
+        }
+    }
+
+    /// Arm `count` consecutive [`StorageFaultKind::ReadError`] faults on upcoming SQLite `xRead`
+    /// calls.
+    pub fn inject_read_errors(&self, count: usize) {
+        self.inject_after_reads(0, count);
+    }
+
+    /// Arm `count` [`StorageFaultKind::ReadError`] faults after `skip_reads` clean `xRead` calls.
+    pub fn inject_after_reads(&self, skip_reads: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.read_armed
+            .fetch_add(count as u64, std::sync::atomic::Ordering::SeqCst);
+        self.read_queue
+            .lock()
+            .unwrap()
+            .push_back(ScheduledReadFault {
+                skip_reads,
+                remaining: count,
+            });
+        self.pending_reads
+            .fetch_add(count, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Remove all pending scheduled write and read faults without resetting telemetry counters.
     pub fn clear(&self) {
         self.queue.lock().unwrap().clear();
+        self.read_queue.lock().unwrap().clear();
+        self.pending_reads
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 
     /// Total number of faults triggered by this injector instance.
@@ -347,10 +453,67 @@ impl StorageFaultInjector {
         self.triggered.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Total number of [`StorageFaultKind::FsyncError`] faults armed on this injector instance.
+    pub fn fsync_armed_count(&self) -> u64 {
+        self.fsync_armed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Total number of [`StorageFaultKind::FsyncError`] faults fired on this injector instance.
+    pub fn fsync_fired_count(&self) -> u64 {
+        self.fsync_fired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Total number of [`StorageFaultKind::ReadError`] faults armed on this injector instance.
+    pub fn read_armed_count(&self) -> u64 {
+        self.read_armed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Total number of [`StorageFaultKind::ReadError`] faults fired on this injector instance.
+    pub fn read_fired_count(&self) -> u64 {
+        self.read_fired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Cumulative virtual slow-I/O delay (in milliseconds) observed by this injector instance.
     pub fn total_slow_io_delay_ms(&self) -> u64 {
         self.total_slow_io_ms
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn has_pending_read_fault(&self) -> bool {
+        self.pending_reads
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+
+    pub(crate) fn take_read_fault(&self) -> bool {
+        if !self.has_pending_read_fault() {
+            return false;
+        }
+        let fired = {
+            let mut guard = self.read_queue.lock().unwrap();
+            let Some(front) = guard.front_mut() else {
+                return false;
+            };
+            if front.skip_reads > 0 {
+                front.skip_reads -= 1;
+                false
+            } else {
+                front.remaining -= 1;
+                if front.remaining == 0 {
+                    guard.pop_front();
+                }
+                self.pending_reads
+                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                true
+            }
+        };
+        if fired {
+            self.read_fired
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            canban_types::dst_mark!("storage.vfs_read_error");
+            self.fired_kind(StorageFaultKind::ReadError);
+        }
+        fired
     }
 
     fn take_next_fault(&self) -> Option<StorageFaultKind> {
@@ -363,15 +526,26 @@ impl StorageFaultInjector {
         guard.pop_front().map(|fault| fault.kind)
     }
 
-    fn fired(&self) {
+    fn fired_kind(&self, kind: StorageFaultKind) {
         self.triggered
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let observer = self.fault_observer.lock().unwrap().clone();
+        if let Some(cb) = observer {
+            cb(kind);
+        }
+    }
+
+    fn fired_fsync(&self) {
+        self.fsync_fired
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        canban_types::dst_mark!("storage.vfs_fsync_error");
+        self.fired_kind(StorageFaultKind::FsyncError);
     }
 
     fn observe_slow_io(&self, delay_ms: u64) {
         self.total_slow_io_ms
             .fetch_add(delay_ms, std::sync::atomic::Ordering::SeqCst);
-        self.fired();
+        self.fired_kind(StorageFaultKind::SlowIo { delay_ms });
         let observer = self.slow_io_observer.lock().unwrap().clone();
         if let Some(cb) = observer {
             cb(delay_ms);
@@ -401,6 +575,9 @@ pub struct StoreOptions {
 }
 
 pub struct Store {
+    // Declared BEFORE `conn` so VFS read hooks always restore native `pMethods` before
+    // `rusqlite::Connection` closes its SQLite file handles.
+    read_fault_hooks: wal_fault::ReadFaultHooks,
     conn: Connection,
     pub home: PathBuf,
     on_commit: Option<CommitHook>,
@@ -570,6 +747,7 @@ impl Store {
             &format!("SQLite WAL ready (schema v{})", migrations::CURRENT),
         );
         Ok(Self {
+            read_fault_hooks: wal_fault::ReadFaultHooks::new(),
             conn,
             home: home.to_owned(),
             on_commit: None,
@@ -580,6 +758,9 @@ impl Store {
         self.on_commit = Some(std::sync::Arc::new(hook));
     }
     pub fn db(&self) -> Db<'_> {
+        if let Some(injector) = &self.fault_injector {
+            self.read_fault_hooks.arm_if_pending(&self.conn, injector);
+        }
         Db { conn: &self.conn }
     }
     pub fn write<T>(&mut self, f: impl FnOnce(Db<'_>) -> Result<T>) -> Result<T> {
@@ -603,6 +784,9 @@ impl Store {
         topic: Option<&'static str>,
         f: impl FnOnce(Db<'_>) -> Result<T>,
     ) -> Result<T> {
+        if self.fault_injector.is_some() {
+            self.read_fault_hooks.restore_all();
+        }
         let injected_fault = self
             .fault_injector
             .as_deref()
@@ -621,7 +805,7 @@ impl Store {
                 err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy),
                 "Expected SQLITE_BUSY from competing write transaction, got {err}"
             );
-            injector.fired();
+            injector.fired_kind(StorageFaultKind::Busy);
             return Err(
                 anyhow::Error::new(err).context("SQLITE_BUSY from competing write transaction")
             );
@@ -649,13 +833,38 @@ impl Store {
                         if code.extended_code == rusqlite::ffi::SQLITE_IOERR_WRITE),
                     "Expected SQLITE_IOERR_WRITE from SQLite WAL commit, got {commit:?}"
                 );
-                injector.fired();
+                injector.fired_kind(StorageFaultKind::IoError);
                 return commit
                     .context("SQLITE_IOERR_WRITE from SQLite WAL commit")
                     .map(|()| value);
             }
             // A no-op can commit without reaching a WAL write.
             injector.retry_on_next_write(StorageFaultKind::IoError);
+            commit?;
+            drop(tx);
+            value
+        } else if let Some((injector, StorageFaultKind::FsyncError)) = injected_fault {
+            let value = match out {
+                Ok(value) => value,
+                Err(err) => {
+                    injector.retry_on_next_write(StorageFaultKind::FsyncError);
+                    return Err(err);
+                }
+            };
+            let (commit, fired) = wal_fault::commit_with_fsync_error(&tx)?;
+            if fired {
+                anyhow::ensure!(
+                    matches!(&commit, Err(rusqlite::Error::SqliteFailure(code, _))
+                        if code.extended_code == rusqlite::ffi::SQLITE_IOERR_FSYNC),
+                    "Expected SQLITE_IOERR_FSYNC from SQLite WAL fsync, got {commit:?}"
+                );
+                injector.fired_fsync();
+                return commit
+                    .context("SQLITE_IOERR_FSYNC from SQLite WAL commit")
+                    .map(|()| value);
+            }
+            // A no-op or `PRAGMA synchronous = OFF` commit may not reach WAL xSync.
+            injector.retry_on_next_write(StorageFaultKind::FsyncError);
             commit?;
             drop(tx);
             value

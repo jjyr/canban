@@ -225,6 +225,157 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("storage.fault_ioerror_rollback");
         oracle.check_step_invariants(world)?;
 
+        // D2a: Inject `StorageFaultKind::FsyncError` (`SQLITE_IOERR_FSYNC` from WAL `xSync`)
+        //      during a live `comment.add` RPC -> clean error surfacing, zero partial commit or
+        //      silent data loss of previously acknowledged writes, SQLite integrity passes, and
+        //      idempotent retry succeeds cleanly after the fault clears.
+        let pre_fsync_digest = SyncDurabilityOracle::storage_canonical_digest(&remote_a_db)?;
+        let fsync_key = format!("fsync-comment-{seed}");
+        let fsync_event_id = format!("fsyncev-{seed}");
+        let fsync_body = format!("Durable comment after SQLITE_IOERR_FSYNC rollback seed={seed}");
+        let fsync_params = json!({
+            "card_id": cid_d,
+            "id": fsync_event_id,
+            "body": fsync_body,
+            "request_key": fsync_key,
+        });
+        let fsync_armed_before = faults.fsync_armed_count();
+        let fsync_fired_before = faults.fsync_fired_count();
+        let triggers_before_fsync = faults.triggered_count();
+        let fsync_mark = canban_types::check_mark("storage.vfs_fsync_error");
+        world.inject_storage_fsync_error("remote-a")?;
+        let fsync_err = world
+            .client_call("comment.add", fsync_params.clone(), Some(&pid))
+            .expect_err("Expected SQLITE_IOERR_FSYNC error on live comment.add");
+        ensure!(
+            format!("{fsync_err:#}").contains("SQLITE_IOERR_FSYNC from SQLite WAL commit"),
+            "Expected SQLITE_IOERR_FSYNC error, got: {fsync_err:#}"
+        );
+        fsync_mark.expect_hit().map_err(anyhow::Error::msg)?;
+        ensure!(
+            faults.fsync_armed_count() == fsync_armed_before + 1
+                && faults.fsync_fired_count() == fsync_fired_before + 1
+                && faults.triggered_count() == triggers_before_fsync + 1,
+            "Expected non-vacuous FsyncError telemetry counters to increment"
+        );
+        ensure!(
+            count_operation_rows(&remote_a_db, &fsync_key)? == 0
+                && !world
+                    .server("remote-a")
+                    .unwrap()
+                    .events()?
+                    .iter()
+                    .any(|e| e.id == fsync_event_id
+                        || e.data["body"].as_str() == Some(fsync_body.as_str())),
+            "SQLITE_IOERR_FSYNC failed to roll back uncommitted comment or operation receipt!"
+        );
+        oracle.sync.verify_storage_canonical_digest_preserved(
+            world,
+            "remote-a",
+            pre_fsync_digest,
+            "post-fsync-error-rollback",
+        )?;
+        InvariantOracle::check_sqlite_integrity(world)?;
+
+        let fsync_retry_1 = world.client_call("comment.add", fsync_params.clone(), Some(&pid))?;
+        let fsync_retry_2 = world.client_call("comment.add", fsync_params, Some(&pid))?;
+        ensure!(
+            fsync_retry_1["id"] == fsync_retry_2["id"],
+            "Idempotent replay after SQLITE_IOERR_FSYNC recovery returned different receipt: {fsync_retry_1} vs {fsync_retry_2}"
+        );
+        let matching_fsync_comments = world
+            .server("remote-a")
+            .unwrap()
+            .events()?
+            .into_iter()
+            .filter(|e| {
+                e.card_id == raw_cid_d && e.kind == "comment.created" && e.id == fsync_event_id
+            })
+            .count();
+        ensure!(
+            matching_fsync_comments == 1 && count_operation_rows(&remote_a_db, &fsync_key)? == 1,
+            "Expected exactly 1 committed comment & 1 operations receipt after FsyncError retry+replay, got comments={matching_fsync_comments}"
+        );
+        oracle.record_committed_comment("remote-a", &raw_cid_d, fsync_body);
+        world.hit("storage.fault_fsync_error_rollback");
+        oracle.check_step_invariants(world)?;
+
+        // D2b-read: Inject `StorageFaultKind::ReadError` (`SQLITE_IOERR_READ` from VFS `xRead`)
+        //           during a live `project.list` read RPC -> clean error surfacing (never silently
+        //           ignored), zero silent data loss of previously acknowledged writes, SQLite
+        //           integrity passes, and subsequent reads + writes succeed after the fault clears.
+        let pre_read_digest = SyncDurabilityOracle::storage_canonical_digest(&remote_a_db)?;
+        let read_armed_before = faults.read_armed_count();
+        let read_fired_before = faults.read_fired_count();
+        let triggers_before_read = faults.triggered_count();
+        let read_mark = canban_types::check_mark("storage.vfs_read_error");
+        world.inject_storage_read_error("remote-a")?;
+        let read_err = match world.client_call("project.list", json!({}), Some(&pid)) {
+            Ok(val) => anyhow::bail!(
+                "Expected SQLITE_IOERR_READ error on live project.list, got Ok({val}); read_armed={} read_fired={} pending_delta={}",
+                faults.read_armed_count(),
+                faults.read_fired_count(),
+                faults.read_fired_count() - read_fired_before
+            ),
+            Err(err) => err,
+        };
+        let read_err_text = format!("{read_err:#}");
+        ensure!(
+            read_err_text
+                .to_ascii_lowercase()
+                .contains("disk i/o error")
+                || read_err_text.contains("SQLITE_IOERR_READ")
+                || read_err_text.contains("DiskIoError"),
+            "Expected SQLite disk I/O read error, got: {read_err_text}"
+        );
+        read_mark.expect_hit().map_err(anyhow::Error::msg)?;
+        ensure!(
+            faults.read_armed_count() == read_armed_before + 1
+                && faults.read_fired_count() == read_fired_before + 1
+                && faults.triggered_count() == triggers_before_read + 1,
+            "Expected non-vacuous ReadError telemetry counters to increment"
+        );
+        oracle.sync.verify_storage_canonical_digest_preserved(
+            world,
+            "remote-a",
+            pre_read_digest,
+            "post-read-error",
+        )?;
+        InvariantOracle::check_sqlite_integrity(world)?;
+
+        let recovered_projects = world.client_call("project.list", json!({}), Some(&pid))?;
+        ensure!(
+            recovered_projects
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|p| p["id"]
+                    .as_str()
+                    .is_some_and(|id| unqualified_entity_id(id) == raw_pid))),
+            "Post-ReadError project.list did not return intact committed project: {recovered_projects}"
+        );
+        let recovered_card =
+            world.client_call("card.get", json!({ "card_id": cid_d }), Some(&pid))?;
+        ensure!(
+            recovered_card["id"]
+                .as_str()
+                .is_some_and(|id| unqualified_entity_id(id) == raw_cid_d)
+                && recovered_card["title"].as_str() == Some(busy_title.as_str()),
+            "Post-ReadError card.get did not return intact committed card: {recovered_card}"
+        );
+        let post_read_comment_body = format!("Post-ReadError recovery write seed={seed}");
+        let _ = world.client_call(
+            "comment.add",
+            json!({
+                "card_id": cid_d,
+                "body": post_read_comment_body,
+                "request_key": format!("post-read-err-write-{seed}"),
+            }),
+            Some(&pid),
+        )?;
+        oracle.record_committed_comment("remote-a", &raw_cid_d, post_read_comment_body);
+        InvariantOracle::check_sqlite_integrity(world)?;
+        world.hit("storage.fault_read_error_recovery");
+        oracle.check_step_invariants(world)?;
+
         // D2b: Inject `StorageFaultKind::SlowIo` before a live `note.save` RPC ->
         //      verifies deterministic virtual-clock delay observer fires (zero wall-clock sleep)
         //      and populates `notes` + `global_env` for canonical digest verification.

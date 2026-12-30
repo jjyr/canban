@@ -2,11 +2,11 @@
 //! natural quiescence, and heal-and-quiesce recovery on [`SimWorld`].
 
 use super::{
-    AcpDiskSessionSurvival, PRIMARY_CLIENT, SimWorld,
+    AcpDiskSessionSurvival, PRIMARY_CLIENT, SimWorld, StorageFaultInjector, StorageFaultKind,
     local_driver::{ClientCommand, SimLocalHostDriver, revision_state_key},
 };
 use crate::net::StreamFaultPolicy;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use canban_types::SyncItemState;
 use serde_json::{Value, json};
 use std::{
@@ -351,6 +351,92 @@ impl SimWorld {
         }
         self.faults.clear_stream_faults();
         self.faults.clear_frozen_hosts();
+    }
+
+    fn install_storage_grey_fault_observer(injector: &Arc<StorageFaultInjector>) {
+        injector.set_fault_observer(Some(Arc::new(|kind| match kind {
+            StorageFaultKind::FsyncError => {
+                crate::trace::record_fault_fired("fault.storage_fsync_error");
+            }
+            StorageFaultKind::ReadError => {
+                crate::trace::record_fault_fired("fault.storage_read_error");
+            }
+            StorageFaultKind::Busy
+            | StorageFaultKind::IoError
+            | StorageFaultKind::SlowIo { .. } => {}
+        })));
+    }
+
+    /// Arms a one-shot SQLite WAL `xSync` (`SQLITE_IOERR_FSYNC`) fault on `host` and records
+    /// `fault.storage_fsync_error` armed/fired coverage telemetry.
+    pub fn inject_storage_fsync_error(&mut self, host: &str) -> Result<()> {
+        self.inject_storage_fsync_errors(host, 1)
+    }
+
+    /// Arms `count` consecutive SQLite WAL `xSync` (`SQLITE_IOERR_FSYNC`) faults on `host` and
+    /// records `fault.storage_fsync_error` armed/fired coverage telemetry.
+    pub fn inject_storage_fsync_errors(&mut self, host: &str, count: usize) -> Result<()> {
+        let resolved = self.resolve_server_name(host).to_owned();
+        if !self.servers.contains_key(&resolved) {
+            bail!("Unknown server host '{host}'");
+        }
+        // Record the trace actor event before arming so any diagnostic snapshot does not
+        // interact with the armed fault.
+        self.trace.record_actor(
+            self.step_count(),
+            self.elapsed_ms(),
+            &resolved,
+            "fault.fsync_err",
+            format!("count={count}"),
+        );
+        let handle = self
+            .servers
+            .get(&resolved)
+            .with_context(|| format!("Unknown server host '{host}'"))?;
+        Self::install_storage_grey_fault_observer(&handle.storage_faults);
+        for _ in 0..count {
+            crate::trace::record_fault_armed("fault.storage_fsync_error");
+        }
+        handle.storage_faults.inject_fsync_errors(count);
+        Ok(())
+    }
+
+    /// Arms a one-shot SQLite VFS `xRead` (`SQLITE_IOERR_READ`) fault on `host` and records
+    /// `fault.storage_read_error` armed/fired coverage telemetry.
+    pub fn inject_storage_read_error(&mut self, host: &str) -> Result<()> {
+        self.inject_storage_read_errors(host, 1)
+    }
+
+    /// Arms `count` consecutive SQLite VFS `xRead` (`SQLITE_IOERR_READ`) faults on `host` and
+    /// records `fault.storage_read_error` armed/fired coverage telemetry.
+    pub fn inject_storage_read_errors(&mut self, host: &str, count: usize) -> Result<()> {
+        let resolved = self.resolve_server_name(host).to_owned();
+        if !self.servers.contains_key(&resolved) {
+            bail!("Unknown server host '{host}'");
+        }
+        // Record and flush the diagnostic cluster state row BEFORE arming `ReadError`:
+        // `step_once` otherwise flushes `fault.*` tags via `server.snapshot()`, which would
+        // consume the armed read fault before the target RPC runs.
+        self.trace.record_actor(
+            self.step_count(),
+            self.elapsed_ms(),
+            &resolved,
+            "fault.read_err",
+            format!("count={count}"),
+        );
+        if let Some(tag) = self.trace.take_pending_state_row_tag() {
+            self.record_state_row(tag);
+        }
+        let handle = self
+            .servers
+            .get(&resolved)
+            .with_context(|| format!("Unknown server host '{host}'"))?;
+        Self::install_storage_grey_fault_observer(&handle.storage_faults);
+        for _ in 0..count {
+            crate::trace::record_fault_armed("fault.storage_read_error");
+        }
+        handle.storage_faults.inject_read_errors(count);
+        Ok(())
     }
 
     /// Returns `true` while `name` is under a process-level freeze.
