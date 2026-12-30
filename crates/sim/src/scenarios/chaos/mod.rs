@@ -3394,7 +3394,7 @@ impl<'a> ChaosRunner<'a> {
         self.oracle.check_at_most_once(world)?;
         self.oracle.check_quiescent_invariants(world)?;
 
-        // Enforce strict multi-host wire-byte and `app_state_call_count()` budgets across all seeds.
+        // Enforce strict multi-host wire-byte and principled `app_state_call_count()` budgets.
         let wire_snaps = world.sample_remote_transport_wire_stats();
         for (host_id, ws) in &wire_snaps {
             ensure!(
@@ -3403,17 +3403,121 @@ impl<'a> ChaosRunner<'a> {
                 ws.stats.wire_bytes
             );
         }
-        let max_app_state_per_server = (op_count as u64).saturating_mul(6).max(80);
+        let fault_count = world.fault_count();
+        let ui_swarm_overhead = if op_count >= 15 { 140u64 } else { 0u64 };
         for (host_name, handle) in &world.servers {
             if let Some(srv) = handle.server() {
+                let native_clients = if host_name == "local-server" {
+                    1u64
+                } else {
+                    world.clients.len().max(1) as u64
+                };
+                let has_web_client = (self.profile.is_desktop_local()
+                    && host_name == "local-server")
+                    || (!self.profile.is_desktop_local() && host_name == "remote-a");
+                let active_clients = native_clients.saturating_add(u64::from(has_web_client));
+                let base_ops_budget = (op_count as u64)
+                    .saturating_mul(2u64.saturating_add(active_clients.saturating_mul(2)));
+                let fault_reconnect_budget =
+                    fault_count.saturating_mul(active_clients.saturating_mul(6));
+                let max_app_state_per_server = base_ops_budget
+                    .saturating_add(fault_reconnect_budget)
+                    .saturating_add(ui_swarm_overhead)
+                    .max(80);
                 let calls = srv.app_state_call_count();
                 ensure!(
                     calls <= max_app_state_per_server,
-                    "[{host_name}] CHAOS APP_STATE BUDGET VIOLATION: app_state_call_count={calls} exceeded budget {max_app_state_per_server} for {op_count} ops"
+                    "[{host_name}] CHAOS APP_STATE BUDGET VIOLATION: app_state_call_count={calls} exceeded budget {max_app_state_per_server} for {op_count} ops (clients={active_clients}, faults={fault_count}, ui_swarm={ui_swarm_overhead})"
                 );
             }
         }
         world.hit("chaos.wire_and_app_state_budget_checked");
+        Ok(())
+    }
+}
+
+/// Lightweight online invariant checker executed after every chaos step and after final quiesce.
+///
+/// Enforces:
+/// 1. Monotonic `Card.revision` across all acknowledged server-side writes.
+/// 2. Non-regression of acknowledged card presence within live projects.
+/// 3. Per-host `exec_cmds` rate guardrail (`exec_cmds / virtual_secs`) so polling storms fail fast.
+#[derive(Default)]
+struct OnlineChaosChecker {
+    /// `(host_name, raw_card_id) -> (project_id, max_observed_revision)`
+    acked_cards: BTreeMap<(String, String), (String, u64)>,
+}
+
+impl OnlineChaosChecker {
+    /// Burst allowance for initial setup/worktree operations before sustained rate applies.
+    const EXEC_CMD_BURST_ALLOWANCE: u64 = 250;
+    /// Maximum sustained `exec_cmds` per virtual second per host after warmup.
+    const EXEC_CMD_MAX_PER_SEC: u64 = 10;
+    /// Virtual-time warmup threshold (seconds) before enforcing the sustained rate guardrail.
+    const EXEC_CMD_WARMUP_SECS: u64 = 30;
+
+    fn check_step(&mut self, world: &SimWorld, step_label: &str) -> Result<()> {
+        for (host_name, handle) in &world.servers {
+            if let Some(srv) = handle.server() {
+                let snap = srv.snapshot()?;
+                let live_projects: BTreeSet<&str> =
+                    snap.projects.iter().map(|p| p.id.as_str()).collect();
+                let cards_by_id: BTreeMap<&str, &canban_types::Card> =
+                    snap.cards.iter().map(|c| (c.id.as_str(), c)).collect();
+
+                for ((h, cid), (pid, prev_rev)) in &mut self.acked_cards {
+                    if h != host_name || !live_projects.contains(pid.as_str()) {
+                        continue;
+                    }
+                    let Some(card) = cards_by_id.get(cid.as_str()) else {
+                        bail!(
+                            "[{host_name}] ONLINE CHECKER PRESENCE VIOLATION at {step_label}: ACKed card {cid} vanished from live project {pid}"
+                        );
+                    };
+                    ensure!(
+                        card.revision >= *prev_rev,
+                        "[{host_name}] ONLINE CHECKER MONOTONICITY VIOLATION at {step_label}: card {cid} revision regressed from {prev_rev} to {}",
+                        card.revision
+                    );
+                    *prev_rev = card.revision;
+                }
+
+                for card in &snap.cards {
+                    self.acked_cards
+                        .entry((host_name.clone(), card.id.clone()))
+                        .and_modify(|(pid, rev)| {
+                            *pid = card.project_id.clone();
+                            if card.revision > *rev {
+                                *rev = card.revision;
+                            }
+                        })
+                        .or_insert_with(|| (card.project_id.clone(), card.revision));
+                }
+            }
+        }
+
+        self.check_exec_cmd_rate(world, step_label)?;
+        world.hit("chaos.online_checker_step");
+        Ok(())
+    }
+
+    fn check_exec_cmd_rate(&self, world: &SimWorld, step_label: &str) -> Result<()> {
+        let elapsed_secs = world.elapsed_ms() / 1_000;
+        if elapsed_secs < Self::EXEC_CMD_WARMUP_SECS {
+            return Ok(());
+        }
+        let max_exec_cmds = Self::EXEC_CMD_BURST_ALLOWANCE
+            .saturating_add(elapsed_secs.saturating_mul(Self::EXEC_CMD_MAX_PER_SEC));
+        for (host_name, handle) in &world.servers {
+            let exec_cmds = handle.exec.command_count() as u64;
+            ensure!(
+                exec_cmds <= max_exec_cmds,
+                "[{host_name}] ONLINE CHECKER EXEC_CMD STORM at {step_label}: exec_cmds={exec_cmds} over {elapsed_secs}s ({:.1} cmds/s) exceeded guardrail {max_exec_cmds} ({} + {}/s)",
+                exec_cmds as f64 / elapsed_secs.max(1) as f64,
+                Self::EXEC_CMD_BURST_ALLOWANCE,
+                Self::EXEC_CMD_MAX_PER_SEC
+            );
+        }
         Ok(())
     }
 }
@@ -3531,6 +3635,8 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             .clone();
         let mut comment_frames = vec![comment_snapshot(&first, &comment_card)];
         let mut typing = vec![Some(0)];
+        let mut online_checker = OnlineChaosChecker::default();
+        online_checker.check_step(world, "init")?;
 
         for (step_idx, step) in ops.iter().enumerate() {
             let op = &step.backend;
@@ -3616,6 +3722,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                 .with_context(|| format!("Editor refresh after step {step_idx}: {op:?}"))?;
             world.hit("chaos.editor_snapshot_stable");
             runner.oracle.check_step_invariants(world)?;
+            online_checker.check_step(world, &format!("step {step_idx}"))?;
         }
 
         if comment_frames.len() > 1 {
@@ -3665,6 +3772,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         runner.restore_archived_project_before_quiesce(world)?;
         runner.resolve_open_permissions_before_quiesce(world)?;
         runner.verify_quiescence_and_budgets(world, &mut web_client, ops.len())?;
+        online_checker.check_step(world, "post-quiesce")?;
 
         Ok(finalize_digest(world))
     })

@@ -664,8 +664,6 @@ impl AppServer {
             }
             return Ok((!dispatched_conflict, mutated));
         }
-        // Main checkout is clean and ready: clear any previous transient wait reason.
-        let cleared_pause = coordinator.clear_queue_pause(&card.id, &run.id)?;
         let key = format!("workflow-deliver:{}:{}", run.id, run.visit);
         let message = format!("Canban #{}: {}", card.number, card.title);
         let result = ops.review_merge_with_strategy(
@@ -684,7 +682,8 @@ impl AppServer {
         let push_outcome = PushOutcome::from_result(&plan.target_branch, push_result);
         let mut merged_and_completed = false;
         let mut advance_queue = true;
-        let mut mutated = cleared_pause;
+        let mut mutated = false;
+        let mut git_mutated = false;
         self.store.lock().unwrap().write(|db| {
             let mut current_card: Card = db.get(&card.id)?;
             let mut current_run: WorkflowRun = db.get(&run.id)?;
@@ -693,9 +692,13 @@ impl AppServer {
                 return Ok(());
             }
             let now_ms = self.now_ms();
-            mutated = true;
             match result {
                 Ok(commit) => {
+                    if let Some(obj) = current_run.inputs.as_object_mut() {
+                        obj.remove("queue_pause_reason");
+                    }
+                    mutated = true;
+                    git_mutated = true;
                     merged_and_completed = finalize_card_delivery_in_tx(
                         db,
                         &mut current_card,
@@ -717,11 +720,14 @@ impl AppServer {
                     match error.downcast_ref::<DeliveryError>() {
                         // The Project branch moved under us; retry this head Card immediately.
                         Some(DeliveryError::TargetAdvanced) => {
+                            mutated = true;
                             log(db, &current_card, crate::CardEvent { kind: "review.merge_retry", actor: "system", message: "Target branch advanced during delivery; retrying", terminal_id: None, data: json!({"target_branch":plan.target_branch,"request_key":key,"workflow_run_id":run.id}) }, now_ms)?;
                             return Ok(());
                         }
                         Some(DeliveryError::MainCheckoutBusy { reason: busy }) => {
+                            let prev_pause = current_run.queue_pause_reason().map(str::to_owned);
                             pause_queue_waiting_in_tx(db, &mut current_run, busy, now_ms)?;
+                            mutated = current_run.queue_pause_reason() != prev_pause.as_deref();
                             advance_queue = false;
                             return Ok(());
                         }
@@ -743,11 +749,21 @@ impl AppServer {
                                 enqueue,
                             )? =>
                         {
+                            if let Some(obj) = current_run.inputs.as_object_mut() {
+                                obj.remove("queue_pause_reason");
+                            }
+                            mutated = true;
+                            git_mutated = true;
                             advance_queue = false;
                             return Ok(());
                         }
                         _ => {}
                     }
+                    if let Some(obj) = current_run.inputs.as_object_mut() {
+                        obj.remove("queue_pause_reason");
+                    }
+                    mutated = true;
+                    git_mutated = true;
                     let reason = format!("Auto-merge failed: {error:#}");
                     log(db, &current_card, crate::CardEvent { kind: "review.merge_failed", actor: "system", message: &reason, terminal_id: None, data: json!({"target_branch":plan.target_branch,"request_key":key,"workflow_run_id":run.id}) }, now_ms)?;
                     canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms).hold_delivery(
@@ -759,12 +775,16 @@ impl AppServer {
             }
             Ok(())
         })?;
-        self.git_changed();
+        if git_mutated {
+            self.git_changed();
+        }
         drop(_merging);
         if merged_and_completed {
             let _ = self.try_auto_archive_resolved(&card.id);
         }
-        self.emit("review", Some(card.id));
+        if mutated {
+            self.emit("review", Some(card.id));
+        }
         Ok((advance_queue, mutated))
     }
 
