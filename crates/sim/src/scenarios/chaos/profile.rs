@@ -5,7 +5,7 @@ use super::WEB_CHAOS_THEMES;
 use crate::prng::{Prng, Ratio};
 use std::collections::BTreeMap;
 
-const NUM_CHAOS_OP_KINDS: usize = 51;
+const NUM_CHAOS_OP_KINDS: usize = 52;
 /// Op kinds whose base weight is seed-randomized; later kinds are weighted deterministically so
 /// adding a kind never shifts the profile RNG stream.
 const RANDOMIZED_OP_KINDS: usize = 46;
@@ -14,6 +14,7 @@ const PROMPT_SNIPPET_OP_KIND: usize = 47;
 const WORKFLOW_QUEUE_TRIGGER_OP_KIND: usize = 48;
 const AUTOPILOT_OP_KIND: usize = 49;
 const API_OR_SCHEMA_UPGRADE_OP_KIND: usize = 50;
+const GREY_FAULT_OP_KIND: usize = 51;
 
 /// exact determinism for `(seed, ops)` replay and `chaos::shrink`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,6 +333,7 @@ impl ChaosProfile {
         weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 4 } else { 0 };
         weights[AUTOPILOT_OP_KIND] = 4;
         weights[API_OR_SCHEMA_UPGRADE_OP_KIND] = 3;
+        weights[GREY_FAULT_OP_KIND] = 6;
 
         if !enable_env_sync {
             weights[10] = 0;
@@ -881,6 +883,7 @@ impl ChaosProfile {
         weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 4 } else { 0 };
         weights[AUTOPILOT_OP_KIND] = 4;
         weights[API_OR_SCHEMA_UPGRADE_OP_KIND] = 4;
+        weights[GREY_FAULT_OP_KIND] = 6;
 
         // Zero out weights for disabled subsystems so op selection never wastes steps.
         if !enable_env_sync {
@@ -1052,6 +1055,15 @@ pub(super) enum EditorInteraction {
     Download(u32),
 }
 
+/// Typed Phase 3 grey-failure variant exercised during randomized Chaos DST.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GreyFaultKind {
+    StorageFsyncError,
+    StorageReadError,
+    CellularBandwidthCap,
+    TransientPathClog,
+}
+
 /// Deterministic materialized operation for Chaos DST replay and shrinking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChaosOp {
@@ -1195,6 +1207,16 @@ pub enum ChaosOp {
         host_idx: usize,
         is_io_error: bool,
         mutate_kind: u8,
+        card_pick: usize,
+        tag: u32,
+    },
+    /// Phase 3 grey-failure injection (`SQLITE_IOERR_FSYNC`, `SQLITE_IOERR_READ`,
+    /// `FaultyStream` cellular `bandwidth_cap` 32–128 KB/s, and transient `path_clog`).
+    GreyFault {
+        kind: GreyFaultKind,
+        host_idx: usize,
+        bandwidth_bps: u64,
+        path_clog_ms: u64,
         card_pick: usize,
         tag: u32,
     },
@@ -1536,6 +1558,9 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
     // `ApiOrSchemaUpgrade` uses its own independent zero-float `Prng` stream so adding/tuning it
     // never shifts `prng`, `capability_prng`, `freeze_prng`, or `idle_prng`.
     let mut upgrade_prng = Prng::from_seed(seed ^ 0xA910_5C4E_BA00_2026);
+    // Phase 3 grey faults (`FsyncError`, `ReadError`, cellular `bandwidth_cap`, `path_clog`) use
+    // their own independent zero-float `Prng` stream so existing chaos streams are untouched.
+    let mut grey_fault_prng = Prng::from_seed(seed ^ 0x67E7_FA01_7000_2026);
     // Burst/idle cadence uses its own zero-float `Prng` stream (`idle_on_probability > 0` across
     // all sub-profiles).
     let mut idle_prng = Prng::from_seed(seed ^ 0x1D1E_B057_CA05_2026);
@@ -1544,6 +1569,7 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
     let mut emitted_idle_phase = false;
     let freeze_weight = profile.weights[HOST_FREEZE_OP_KIND];
     let upgrade_weight = profile.weights[API_OR_SCHEMA_UPGRADE_OP_KIND];
+    let grey_fault_weight = profile.weights[GREY_FAULT_OP_KIND];
     let capability_weights =
         &profile.weights[PROMPT_SNIPPET_OP_KIND..API_OR_SCHEMA_UPGRADE_OP_KIND];
     let capability_weight_total: u32 = capability_weights.iter().sum();
@@ -1853,6 +1879,46 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
             ChaosOp::ApiOrSchemaUpgrade {
                 kind: upgrade_prng.index(3) as u8,
                 remote_idx: upgrade_prng.index(16),
+                tag,
+            }
+        } else {
+            op
+        };
+        let op = if !matches!(
+            op,
+            ChaosOp::BotChaos(_)
+                | ChaosOp::HalfOpenBlackhole { .. }
+                | ChaosOp::PromptSnippetOp { .. }
+                | ChaosOp::WorkflowQueueTriggerOp { .. }
+                | ChaosOp::AutopilotOp { .. }
+                | ChaosOp::ApiOrSchemaUpgrade { .. }
+        ) && grey_fault_weight > 0
+            && (grey_fault_prng.index(total_weight.saturating_add(grey_fault_weight) as usize)
+                as u32)
+                < grey_fault_weight
+        {
+            // Only select `StorageFsyncError` on full-durability seeds (`PRAGMA synchronous = FULL`)
+            // so WAL `xSync` is guaranteed to execute and never produces a vacuous fault.
+            let kind = if profile.is_full_durability() {
+                match grey_fault_prng.index(5) {
+                    0 | 1 => GreyFaultKind::StorageFsyncError,
+                    2 => GreyFaultKind::StorageReadError,
+                    3 => GreyFaultKind::CellularBandwidthCap,
+                    _ => GreyFaultKind::TransientPathClog,
+                }
+            } else {
+                match grey_fault_prng.index(3) {
+                    0 => GreyFaultKind::StorageReadError,
+                    1 => GreyFaultKind::CellularBandwidthCap,
+                    _ => GreyFaultKind::TransientPathClog,
+                }
+            };
+            ChaosOp::GreyFault {
+                kind,
+                host_idx: grey_fault_prng.index(16),
+                bandwidth_bps: grey_fault_prng.range_inclusive(32 * 1024, 128 * 1024),
+                path_clog_ms: grey_fault_prng.range_inclusive(200, 800),
+                card_pick: grey_fault_prng.index(64),
                 tag,
             }
         } else {
