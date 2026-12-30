@@ -3972,23 +3972,31 @@ fn resolve_worktree_target(
                 project.name
             );
         }
-        let git_wts = ops.list_git_worktrees(Path::new(&project.directory));
-        if let Some(gw) = git_wts.iter().find(|w| w.branch.as_deref() == Some(branch)) {
+        let (git_wt_match, branch_exists) = {
+            let _permit = server.check();
+            let git_wts = ops.list_git_worktrees(Path::new(&project.directory));
+            if let Some(gw) = git_wts.iter().find(|w| w.branch.as_deref() == Some(branch)) {
+                (Some((gw.path.clone(), gw.branch.clone())), true)
+            } else {
+                let branch_ref = format!("refs/heads/{branch}");
+                let verify = run_git_with_runner(
+                    server,
+                    Path::new(&project.directory),
+                    &["rev-parse", "--verify", &branch_ref],
+                )?;
+                (None, verify.success())
+            }
+        };
+        if let Some((path, gw_branch)) = git_wt_match {
             return Ok(ResolvedWorktreeTarget {
                 worktree_id: None,
-                path: gw.path.clone(),
-                branch: gw.branch.clone(),
+                path,
+                branch: gw_branch,
                 base_branch: project.target_branch.clone(),
             });
         }
-        let branch_ref = format!("refs/heads/{branch}");
-        let verify = run_git_with_runner(
-            server,
-            Path::new(&project.directory),
-            &["rev-parse", "--verify", &branch_ref],
-        )?;
         ensure!(
-            verify.success(),
+            branch_exists,
             "Branch '{branch}' does not exist in Project '{}'",
             project.name
         );

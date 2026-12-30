@@ -237,15 +237,7 @@ pub fn candidates_with_tags_and_discovery(
             tags: Vec::new(),
         });
     }
-    let mut seen_wt_paths: BTreeSet<String> = BTreeSet::new();
-    for p in &s.projects {
-        if !p.directory.trim().is_empty() {
-            seen_wt_paths
-                .insert(crate::files::sidebar::normalize_dir_for_cmp(&p.directory).to_owned());
-        }
-    }
     for wt in &s.worktrees {
-        seen_wt_paths.insert(crate::files::sidebar::normalize_dir_for_cmp(&wt.path).to_owned());
         let owner = project(&wt.project_id);
         rows.push(Candidate {
             id: format!("worktree:{}", wt.id),
@@ -267,12 +259,8 @@ pub fn candidates_with_tags_and_discovery(
             continue;
         };
         let owner = project(&proj.id);
-        for co in &disc.checkouts {
+        for co in crate::files::sidebar::collect_project_checkouts(s, &proj.id, Some(disc)) {
             if co.kind != ProjectCheckoutKind::ExternalWorktree {
-                continue;
-            }
-            let norm = crate::files::sidebar::normalize_dir_for_cmp(&co.path).to_owned();
-            if norm.is_empty() || !seen_wt_paths.insert(norm) {
                 continue;
             }
             let branch = co.branch.clone().unwrap_or_default();

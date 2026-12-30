@@ -2856,6 +2856,75 @@ pub fn run(seed: u64) -> Result<u64> {
                     .is_some_and(|g| g.root == ext_wt_dir.to_string_lossy()),
             "terminal.create inside nested external worktree subdir must attribute to external worktree: {term_ctx:?}"
         );
+        // Phase 4: Generalized `worktree.status` and `worktree.promote` for external git worktrees.
+        let ext_status_by_path = world.client_call(
+            "worktree.status",
+            json!({ "project_id": pid_git, "path": ext_wt_dir.to_string_lossy() }),
+            Some(&pid_git),
+        )?;
+        ensure!(
+            ext_status_by_path["worktree_id"].is_null()
+                && ext_status_by_path["branch"] == "fix/external-wt"
+                && ext_status_by_path["dirty"] == true,
+            "worktree.status(project_id, path) must support external worktree: {ext_status_by_path}"
+        );
+        let ext_status_by_branch = world.client_call(
+            "worktree.status",
+            json!({ "project_id": pid_git, "branch": "fix/external-wt" }),
+            Some(&pid_git),
+        )?;
+        ensure!(
+            ext_status_by_branch["branch"] == "fix/external-wt"
+                && ext_status_by_branch["path"]
+                    .as_str()
+                    .is_some_and(|p| p == ext_wt_dir.to_string_lossy()),
+            "worktree.status(project_id, branch) must resolve external worktree: {ext_status_by_branch}"
+        );
+        ensure!(
+            world
+                .client_call(
+                    "worktree.promote",
+                    json!({
+                        "project_id": pid_git,
+                        "path": git_dir,
+                        "title": "Should refuse main repo",
+                    }),
+                    Some(&pid_git),
+                )
+                .is_err(),
+            "worktree.promote must refuse promoting main repository directory"
+        );
+        let promote_req = json!({
+            "project_id": pid_git,
+            "path": ext_wt_dir.to_string_lossy(),
+            "title": "Adopt external git worktree",
+            "request_key": format!("promote-ext-wt-{seed}"),
+        });
+        let promoted_card =
+            world.client_call("worktree.promote", promote_req.clone(), Some(&pid_git))?;
+        let promoted_replay = world.client_call("worktree.promote", promote_req, Some(&pid_git))?;
+        ensure!(
+            promoted_card["id"] == promoted_replay["id"]
+                && promoted_card["branch"] == "fix/external-wt"
+                && promoted_card["worktree"]
+                    .as_str()
+                    .is_some_and(|p| p == ext_wt_dir.to_string_lossy()),
+            "worktree.promote(external worktree) must adopt worktree idempotently: {promoted_card}"
+        );
+        ensure!(
+            world
+                .client_call(
+                    "worktree.promote",
+                    json!({
+                        "project_id": pid_git,
+                        "path": ext_wt_dir.to_string_lossy(),
+                        "title": "Duplicate promote must fail",
+                    }),
+                    Some(&pid_git),
+                )
+                .is_err(),
+            "worktree.promote must reject an external worktree already bound to an active Card"
+        );
         ensure!(
             world
                 .client_call(
