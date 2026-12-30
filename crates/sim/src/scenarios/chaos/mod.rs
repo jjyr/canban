@@ -19,8 +19,8 @@ mod workflow_delivery;
 
 pub use profile::{
     ChaosFault, ChaosFeature, ChaosOp, ChaosProfile, ChaosStep, ChaosSubProfile, DurabilityMode,
-    FaultFlags, FeatureFlags, ShrinkReport, TopologyMode, WebChaosOp, error_class_fingerprint,
-    generate_ops, profile_name, shrink_ops,
+    FaultFlags, FeatureFlags, GreyFaultKind, ShrinkReport, TopologyMode, WebChaosOp,
+    error_class_fingerprint, generate_ops, profile_name, shrink_ops,
 };
 
 use self::{
@@ -1015,6 +1015,10 @@ impl<'a> ChaosRunner<'a> {
                 | ChaosOp::RemoteHostReboot { .. }
                 | ChaosOp::BounceClient { .. }
                 | ChaosOp::StreamFault { .. }
+                | ChaosOp::GreyFault {
+                    kind: GreyFaultKind::CellularBandwidthCap | GreyFaultKind::TransientPathClog,
+                    ..
+                }
                 | ChaosOp::HalfOpenBlackhole { .. }
                 | ChaosOp::HostFreeze { .. }
                 | ChaosOp::AuthRevokeRecover { .. }
@@ -1049,6 +1053,7 @@ impl<'a> ChaosRunner<'a> {
             | ChaosOp::AuthRevokeRecover { .. }
             | ChaosOp::ProjectArchiveRestore { .. }
             | ChaosOp::StorageFault { .. }
+            | ChaosOp::GreyFault { .. }
             | ChaosOp::HalfOpenBlackhole { .. }
             | ChaosOp::HostFreeze { .. }
             | ChaosOp::ProjectBundleOp { .. }
@@ -3653,6 +3658,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         for r in &runner.core.remotes {
             let _ = world.set_desktop_api_override(r, None);
         }
+        runner.clear_grey_faults(world);
         runner.run_safety_extreme_to_liveness_core(world, ops.len())?;
         runner.repair_all_and_recover_auth(world)?;
         runner.cleanup_schedules_and_github_before_quiesce(world)?;

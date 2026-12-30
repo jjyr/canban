@@ -6,8 +6,8 @@
 
 use super::{
     ChaosActiveFaults, ChaosErrCheck, ChaosFault, ChaosFeature, ChaosOp, ChaosOpDomain,
-    ChaosProfile, ChaosRunner, GH_REPO, RPC_READ_TIMEOUT_MS, SECONDARY_CLIENT, TrackedCard,
-    host_is_connected, is_offline_queued, server_key, strip_host_id,
+    ChaosProfile, ChaosRunner, GH_REPO, GreyFaultKind, RPC_READ_TIMEOUT_MS, SECONDARY_CLIENT,
+    TrackedCard, host_is_connected, is_offline_queued, server_key, strip_host_id,
 };
 use crate::{
     fault_scope::FaultScope,
@@ -1040,6 +1040,25 @@ impl ChaosRunner<'_> {
                         world.stream_fault_policy().clear_for_host(&target);
                     }
                 }
+            }
+
+            ChaosOp::GreyFault {
+                kind,
+                host_idx,
+                bandwidth_bps,
+                path_clog_ms,
+                card_pick,
+                tag,
+            } => {
+                self.exec_grey_fault_op(
+                    world,
+                    *kind,
+                    *host_idx,
+                    *bandwidth_bps,
+                    *path_clog_ms,
+                    *card_pick,
+                    *tag,
+                )?;
             }
 
             ChaosOp::StorageFault {
@@ -3150,11 +3169,607 @@ impl ChaosRunner<'_> {
             })
     }
 
+    /// Defensively clears all active grey-failure injectors (storage faults and stream
+    /// `bandwidth_cap` / `path_clog` policies) across all hosts.
+    pub(super) fn clear_grey_faults(&self, world: &mut SimWorld) {
+        for h in world.servers.values() {
+            h.storage_faults.clear();
+        }
+        for r in &self.core.remotes {
+            world.stream_fault_policy().heal_host(r);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_grey_fault_op(
+        &mut self,
+        world: &mut SimWorld,
+        kind: GreyFaultKind,
+        host_idx: usize,
+        bandwidth_bps: u64,
+        path_clog_ms: u64,
+        card_pick: usize,
+        tag: u32,
+    ) -> Result<()> {
+        if world.client_named(PRIMARY_CLIENT).is_none() {
+            return Ok(());
+        }
+        let seed = self.seed;
+        match kind {
+            GreyFaultKind::StorageFsyncError => {
+                // WAL `xSync` only runs when `PRAGMA synchronous != OFF`; never arm vacuously.
+                if world.config.sqlite_synchronous_off {
+                    return Ok(());
+                }
+                let picked = (0..self.core.host_projects.len()).find_map(|offset| {
+                    let (h, p) = &self.core.host_projects
+                        [(host_idx + offset) % self.core.host_projects.len()];
+                    let sn = server_key(h);
+                    let reachable = world.server(sn).is_some()
+                        && (h == "local"
+                            || (!self.faults.partitioned_remotes.contains(h)
+                                && !self.faults.auth.is_host_revoked(h)
+                                && host_is_connected(world, PRIMARY_CLIENT, h)));
+                    reachable.then(|| (h.clone(), p.clone()))
+                });
+                let Some((host, pid)) = picked else {
+                    return Ok(());
+                };
+                // Verify the transport path is live right now so `FsyncError` is never armed
+                // on a stale/half-open link and left vacuous.
+                if world
+                    .client_call(
+                        "card.list",
+                        json!({ "project_id": pid, "limit": 1 }),
+                        Some(&pid),
+                    )
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                let srv_name = server_key(&host).to_owned();
+                let Some(faults) = world.storage_faults(&srv_name).map(Arc::clone) else {
+                    return Ok(());
+                };
+
+                // Retry up to 2 times in case a concurrent background server write consumes the
+                // 1-shot `FsyncError` before our `card.create` RPC acquires the store lock.
+                let mut surfaced_err = false;
+                let mut fired_any = false;
+                let mut last_req_key = String::new();
+                let mut last_title = String::new();
+                let mut last_params = json!({});
+                for attempt in 0..2u32 {
+                    let pre_fired = faults.fsync_fired_count();
+                    let req_key = format!("chaos-gf-fsync-{seed}-{tag}-{attempt}");
+                    let title = format!("GF Fsync Card #{tag}-{attempt}");
+                    let params = canban_ui::with_ui_projection(
+                        "card.create",
+                        json!({
+                            "project_id": pid,
+                            "title": title,
+                            "body": format!("gf-fsync-{seed}-{tag}-{attempt}"),
+                            "request_key": req_key,
+                        }),
+                    );
+
+                    world.inject_storage_fsync_error(&host)?;
+                    let mut res = world.client_call("card.create", params.clone(), Some(&pid));
+                    if faults.fsync_fired_count() == pre_fired && res.is_err() {
+                        world.advance(Duration::from_millis(100))?;
+                        res = world.client_call("card.create", params.clone(), Some(&pid));
+                    }
+                    faults.clear();
+
+                    if faults.fsync_fired_count() > pre_fired {
+                        fired_any = true;
+                        match res {
+                            Ok(val) => {
+                                // Record any legitimately committed card if a background write
+                                // stole the 1-shot fault on attempt 0; fail if it happens twice.
+                                let acked = !is_offline_queued(&val);
+                                if attempt == 0
+                                    && acked
+                                    && let Some(cid) = val["id"].as_str()
+                                {
+                                    self.oracle.observe_write_receipt(
+                                        PRIMARY_CLIENT,
+                                        &host,
+                                        &val,
+                                    )?;
+                                    self.oracle.record_ui_write_receipt(
+                                        PRIMARY_CLIENT,
+                                        "card.create",
+                                        &host,
+                                        &val,
+                                    );
+                                    self.oracle.record_request_key_attempt_with_marker(
+                                        &srv_name,
+                                        &req_key,
+                                        "card.create",
+                                        true,
+                                        title.clone(),
+                                    );
+                                    let raw_cid = strip_host_id(cid);
+                                    if let Some(srv_card) = world
+                                        .server(&srv_name)
+                                        .and_then(|s| s.snapshot().ok())
+                                        .and_then(|snap| {
+                                            snap.cards.into_iter().find(|c| c.id == raw_cid)
+                                        })
+                                    {
+                                        self.oracle.record_committed_card(
+                                            &srv_name,
+                                            &srv_card.id,
+                                            &srv_card.project_id,
+                                            srv_card.revision,
+                                        );
+                                        let q_cid = if host == "local" {
+                                            srv_card.id
+                                        } else {
+                                            canban_types::qualify_host_id(&host, &srv_card.id)
+                                        };
+                                        self.core.cards.push(TrackedCard {
+                                            host: host.clone(),
+                                            pid: pid.clone(),
+                                            cid: q_cid,
+                                            creator: PRIMARY_CLIENT,
+                                            shared: true,
+                                        });
+                                    }
+                                    continue;
+                                }
+                                anyhow::bail!(
+                                    "GREY-FAULT VIOLATION: SQLITE_IOERR_FSYNC fired on `{host}` but card.create returned Ok({val})"
+                                );
+                            }
+                            Err(err) => {
+                                let msg = format!("{err:#}").to_ascii_lowercase();
+                                ensure!(
+                                    msg.contains("sqlite_ioerr_fsync")
+                                        || msg.contains("sqlite_ioerr")
+                                        || msg.contains("disk i/o error"),
+                                    "GREY-FAULT VIOLATION: SQLITE_IOERR_FSYNC fired on `{host}` but error did not surface storage I/O failure: {err:#}"
+                                );
+                                surfaced_err = true;
+                                last_req_key = req_key;
+                                last_title = title;
+                                last_params = params;
+                                break;
+                            }
+                        }
+                    } else {
+                        let _ = self.check_chaos_err(
+                            res,
+                            world,
+                            ChaosErrCheck {
+                                op: "grey_fault.fsync_write",
+                                domain: ChaosOpDomain::StorageProbe,
+                                client_id: Some(PRIMARY_CLIENT),
+                                target_host: Some(&host),
+                                extra: ChaosActiveFaults::storage(),
+                            },
+                        )?;
+                        break;
+                    }
+                }
+
+                if fired_any && surfaced_err {
+                    // Verify clean rollback: uncommitted card must not exist on server.
+                    if let Some(srv) = world.server(&srv_name)
+                        && let Ok(snap) = srv.snapshot()
+                    {
+                        ensure!(
+                            !snap.cards.iter().any(|c| c.title == last_title),
+                            "GREY-FAULT VIOLATION: SQLITE_IOERR_FSYNC on `{host}` left uncommitted card `{last_title}` persisted"
+                        );
+                    }
+                    InvariantOracle::check_sqlite_integrity(world)?;
+                    world.hit("chaos.grey_fault.fsync_error");
+
+                    // Record failed attempt and verify idempotent retry succeeds cleanly.
+                    self.oracle.record_request_key_attempt_with_marker(
+                        &srv_name,
+                        &last_req_key,
+                        "card.create",
+                        false,
+                        last_title.clone(),
+                    );
+                    let retry_res = self.check_chaos_err(
+                        world.client_call("card.create", last_params, Some(&pid)),
+                        world,
+                        ChaosErrCheck {
+                            op: "grey_fault.fsync_retry",
+                            domain: ChaosOpDomain::StorageProbe,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&host),
+                            extra: ChaosActiveFaults::default(),
+                        },
+                    )?;
+                    if let Some(val) = retry_res {
+                        let acked = !is_offline_queued(&val);
+                        if let Some(cid) = val["id"].as_str() {
+                            if acked {
+                                self.oracle
+                                    .observe_write_receipt(PRIMARY_CLIENT, &host, &val)?;
+                                self.oracle.record_ui_write_receipt(
+                                    PRIMARY_CLIENT,
+                                    "card.create",
+                                    &host,
+                                    &val,
+                                );
+                            }
+                            self.oracle.record_request_key_attempt_with_marker(
+                                &srv_name,
+                                &last_req_key,
+                                "card.create",
+                                acked,
+                                last_title,
+                            );
+                            let raw_cid = strip_host_id(cid);
+                            if let Some(srv_card) = world
+                                .server(&srv_name)
+                                .and_then(|s| s.snapshot().ok())
+                                .and_then(|snap| snap.cards.into_iter().find(|c| c.id == raw_cid))
+                            {
+                                self.oracle.record_committed_card(
+                                    &srv_name,
+                                    &srv_card.id,
+                                    &srv_card.project_id,
+                                    srv_card.revision,
+                                );
+                                let q_cid = if host == "local" {
+                                    srv_card.id
+                                } else {
+                                    canban_types::qualify_host_id(&host, &srv_card.id)
+                                };
+                                self.core.cards.push(TrackedCard {
+                                    host: host.clone(),
+                                    pid: pid.clone(),
+                                    cid: q_cid,
+                                    creator: PRIMARY_CLIENT,
+                                    shared: true,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            GreyFaultKind::StorageReadError => {
+                let picked = (0..self.core.host_projects.len()).find_map(|offset| {
+                    let (h, p) = &self.core.host_projects
+                        [(host_idx + offset) % self.core.host_projects.len()];
+                    let sn = server_key(h);
+                    let reachable = world.server(sn).is_some()
+                        && (h == "local"
+                            || (!self.faults.partitioned_remotes.contains(h)
+                                && !self.faults.auth.is_host_revoked(h)
+                                && host_is_connected(world, PRIMARY_CLIENT, h)));
+                    reachable.then(|| (h.clone(), p.clone()))
+                });
+                let Some((host, pid)) = picked else {
+                    return Ok(());
+                };
+                if world
+                    .client_call(
+                        "card.list",
+                        json!({ "project_id": pid, "limit": 1 }),
+                        Some(&pid),
+                    )
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                let srv_name = server_key(&host).to_owned();
+                let Some(faults) = world.storage_faults(&srv_name).map(Arc::clone) else {
+                    return Ok(());
+                };
+                let host_cards: Vec<&TrackedCard> = self
+                    .core
+                    .cards
+                    .iter()
+                    .filter(|c| {
+                        c.shared && c.host == host && !self.core.archived_cards.contains(&c.cid)
+                    })
+                    .collect();
+                let (method, params) = if tag.is_multiple_of(2) && !host_cards.is_empty() {
+                    let cid = host_cards[card_pick % host_cards.len()].cid.clone();
+                    ("card.get", json!({ "card_id": cid }))
+                } else {
+                    ("project.list", json!({}))
+                };
+
+                // Retry up to 3 times in case a concurrent background server read (e.g. websocket
+                // or subscription tick) consumes the 1-shot `ReadError` before our RPC arrives.
+                let mut surfaced_err = false;
+                for attempt in 0..3u32 {
+                    let pre_fired = faults.read_fired_count();
+                    world.inject_storage_read_error(&host)?;
+                    let mut res = world.client_call(method, params.clone(), Some(&pid));
+                    if faults.read_fired_count() == pre_fired && res.is_err() {
+                        world.advance(Duration::from_millis(100))?;
+                        res = world.client_call(method, params.clone(), Some(&pid));
+                    }
+                    faults.clear();
+
+                    if faults.read_fired_count() > pre_fired {
+                        match res {
+                            Ok(val) => {
+                                if attempt < 2 {
+                                    continue;
+                                }
+                                anyhow::bail!(
+                                    "GREY-FAULT VIOLATION: SQLITE_IOERR_READ fired on `{host}` during `{method}` across 3 attempts but RPC returned Ok({val})"
+                                );
+                            }
+                            Err(err) => {
+                                let msg = format!("{err:#}").to_ascii_lowercase();
+                                ensure!(
+                                    msg.contains("sqlite_ioerr_read")
+                                        || msg.contains("sqlite_ioerr")
+                                        || msg.contains("disk i/o error")
+                                        || msg.contains("diskioerror"),
+                                    "GREY-FAULT VIOLATION: SQLITE_IOERR_READ fired on `{host}` during `{method}` but error did not surface storage read failure: {err:#}"
+                                );
+                                surfaced_err = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        let _ = self.check_chaos_err(
+                            res,
+                            world,
+                            ChaosErrCheck {
+                                op: "grey_fault.read_probe",
+                                domain: ChaosOpDomain::StorageProbe,
+                                client_id: Some(PRIMARY_CLIENT),
+                                target_host: Some(&host),
+                                extra: ChaosActiveFaults::storage(),
+                            },
+                        )?;
+                        break;
+                    }
+                }
+
+                if surfaced_err {
+                    InvariantOracle::check_sqlite_integrity(world)?;
+                    world.hit("chaos.grey_fault.read_error");
+
+                    // Verify clean read recovery once the fault is cleared.
+                    let _ = self.check_chaos_err(
+                        world.client_call(method, params, Some(&pid)),
+                        world,
+                        ChaosErrCheck {
+                            op: "grey_fault.read_recovery",
+                            domain: ChaosOpDomain::StorageProbe,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&host),
+                            extra: ChaosActiveFaults::default(),
+                        },
+                    )?;
+                }
+            }
+
+            GreyFaultKind::CellularBandwidthCap => {
+                if self.core.remotes.is_empty() {
+                    return Ok(());
+                }
+                let start = host_idx % self.core.remotes.len();
+                let Some(target) = (0..self.core.remotes.len()).find_map(|offset| {
+                    let cand = &self.core.remotes[(start + offset) % self.core.remotes.len()];
+                    let ok = !self.faults.partitioned_remotes.contains(cand)
+                        && !self.faults.auth.is_host_revoked(cand)
+                        && world.server(cand).is_some()
+                        && host_is_connected(world, PRIMARY_CLIENT, cand);
+                    ok.then(|| cand.clone())
+                }) else {
+                    return Ok(());
+                };
+                let target_pid = self
+                    .core
+                    .host_projects
+                    .iter()
+                    .find(|(h, _)| h == &target)
+                    .map(|(_, p)| p.clone())
+                    .unwrap();
+                if world
+                    .client_call(
+                        "card.list",
+                        json!({ "project_id": target_pid, "limit": 1 }),
+                        Some(&target_pid),
+                    )
+                    .is_err()
+                {
+                    return Ok(());
+                }
+
+                // Construct a deterministic varied payload (~3 KiB) that resists zstd collapse
+                // so a 256-byte token-bucket burst always triggers `net.bandwidth_cap`.
+                let mut body = String::with_capacity(3072);
+                for line_idx in 0u64..48 {
+                    let mix = seed
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(u64::from(tag).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                        .wrapping_add(line_idx.wrapping_mul(0x94D0_49BB_1331_11EB));
+                    body.push_str(&format!(
+                        "bw-{tag:04}-{line_idx:02}-{mix:016x}-{:016x}\n",
+                        mix.rotate_left(23) ^ (line_idx << 7)
+                    ));
+                }
+
+                let before_bw = crate::trace::coverage_hit_count("net.fault.bandwidth_cap");
+                world.stream_fault_policy().arm_bandwidth_cap(
+                    target.clone(),
+                    bandwidth_bps,
+                    Some(256),
+                    None,
+                );
+                let req_key = format!("chaos-gf-bw-{seed}-{tag}");
+                let title = format!("GF Bandwidth Card #{tag}");
+                let res = self.check_chaos_err(
+                    world.client_call(
+                        "card.create",
+                        canban_ui::with_ui_projection(
+                            "card.create",
+                            json!({
+                                "project_id": target_pid,
+                                "title": title,
+                                "body": body,
+                                "request_key": req_key,
+                            }),
+                        ),
+                        Some(&target_pid),
+                    ),
+                    world,
+                    ChaosErrCheck {
+                        op: "grey_fault.bandwidth_cap",
+                        domain: ChaosOpDomain::StreamProbe,
+                        client_id: Some(PRIMARY_CLIENT),
+                        target_host: Some(&target),
+                        extra: ChaosActiveFaults::transport(),
+                    },
+                )?;
+                if crate::trace::coverage_hit_count("net.fault.bandwidth_cap") == before_bw {
+                    let _ = self.check_chaos_err(
+                        world.client_call(
+                            "card.list",
+                            json!({ "project_id": target_pid, "limit": 20 }),
+                            Some(&target_pid),
+                        ),
+                        world,
+                        ChaosErrCheck {
+                            op: "grey_fault.bandwidth_cap.fallback",
+                            domain: ChaosOpDomain::StreamProbe,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&target),
+                            extra: ChaosActiveFaults::transport(),
+                        },
+                    )?;
+                }
+                world.stream_fault_policy().heal_host(&target);
+
+                if let Some(val) = res {
+                    let acked = !is_offline_queued(&val);
+                    let srv_name = server_key(&target).to_owned();
+                    if let Some(cid) = val["id"].as_str() {
+                        if acked {
+                            self.oracle
+                                .observe_write_receipt(PRIMARY_CLIENT, &target, &val)?;
+                            self.oracle.record_ui_write_receipt(
+                                PRIMARY_CLIENT,
+                                "card.create",
+                                &target,
+                                &val,
+                            );
+                        }
+                        self.oracle.record_request_key_attempt_with_marker(
+                            &srv_name,
+                            &req_key,
+                            "card.create",
+                            acked,
+                            title,
+                        );
+                        let raw_cid = strip_host_id(cid);
+                        if let Some(srv_card) = world
+                            .server(&srv_name)
+                            .and_then(|s| s.snapshot().ok())
+                            .and_then(|snap| snap.cards.into_iter().find(|c| c.id == raw_cid))
+                        {
+                            self.oracle.record_committed_card(
+                                &srv_name,
+                                &srv_card.id,
+                                &srv_card.project_id,
+                                srv_card.revision,
+                            );
+                            let q_cid = canban_types::qualify_host_id(&target, &srv_card.id);
+                            self.core.cards.push(TrackedCard {
+                                host: target.clone(),
+                                pid: target_pid.clone(),
+                                cid: q_cid,
+                                creator: PRIMARY_CLIENT,
+                                shared: true,
+                            });
+                        }
+                    }
+                }
+                if crate::trace::coverage_hit_count("net.fault.bandwidth_cap") > before_bw {
+                    world.hit("chaos.grey_fault.bandwidth_cap");
+                }
+            }
+
+            GreyFaultKind::TransientPathClog => {
+                if self.core.remotes.is_empty() {
+                    return Ok(());
+                }
+                let start = host_idx % self.core.remotes.len();
+                let Some(target) = (0..self.core.remotes.len()).find_map(|offset| {
+                    let cand = &self.core.remotes[(start + offset) % self.core.remotes.len()];
+                    let ok = !self.faults.partitioned_remotes.contains(cand)
+                        && !self.faults.auth.is_host_revoked(cand)
+                        && world.server(cand).is_some()
+                        && host_is_connected(world, PRIMARY_CLIENT, cand);
+                    ok.then(|| cand.clone())
+                }) else {
+                    return Ok(());
+                };
+                let target_pid = self
+                    .core
+                    .host_projects
+                    .iter()
+                    .find(|(h, _)| h == &target)
+                    .map(|(_, p)| p.clone())
+                    .unwrap();
+                if world
+                    .client_call(
+                        "card.list",
+                        json!({ "project_id": target_pid, "limit": 1 }),
+                        Some(&target_pid),
+                    )
+                    .is_err()
+                {
+                    return Ok(());
+                }
+
+                let clog_before = world.stream_fault_policy().path_clog_events();
+                let cov_before = crate::trace::coverage_hit_count("net.fault.path_clog");
+                world
+                    .stream_fault_policy()
+                    .arm_path_clog(target.clone(), path_clog_ms);
+                let h = world.client_spawn(
+                    "card.list",
+                    json!({ "project_id": target_pid, "limit": 5 }),
+                    Some(&target_pid),
+                )?;
+                let _ = self.check_chaos_err(
+                    world.await_call(h, 30_000),
+                    world,
+                    ChaosErrCheck {
+                        op: "grey_fault.path_clog",
+                        domain: ChaosOpDomain::StreamProbe,
+                        client_id: Some(PRIMARY_CLIENT),
+                        target_host: Some(&target),
+                        extra: ChaosActiveFaults::transport(),
+                    },
+                )?;
+                world.stream_fault_policy().heal_host(&target);
+
+                if world.stream_fault_policy().path_clog_events() > clog_before
+                    || crate::trace::coverage_hit_count("net.fault.path_clog") > cov_before
+                {
+                    world.hit("chaos.grey_fault.path_clog");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn repair_all_and_recover_auth(&mut self, world: &mut SimWorld) -> Result<()> {
         // 1. Repair links/stream/storage/failpoints/GitHub/Herdr/clock faults and ensure all
         //    servers/clients are running WITHOUT manually calling `reconnect` or
         //    `poll_remotes_once_async` yet!
         world.repair_all();
+        self.clear_grey_faults(world);
         world.github.clear_injected_faults();
         for h in world.servers.values() {
             h.storage_faults.clear();
