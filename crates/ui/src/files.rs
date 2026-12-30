@@ -469,42 +469,63 @@ fn default_scope(ui: Ui) -> Scope {
 }
 
 fn scopes(ui: Ui) -> Vec<Scope> {
-    ui.snapshot.with(|snapshot| {
-        let mut by_path = BTreeMap::new();
-        for project in &snapshot.projects {
-            let host = snapshot.project_host(&project.id).to_owned();
-            let path = project.directory.clone();
-            by_path.insert(
-                (host.clone(), path.clone()),
-                make_scope(host, path, project.name.clone()),
-            );
-        }
-        for tree in &snapshot.worktrees {
-            let host = snapshot.project_host(&tree.project_id).to_owned();
-            let path = tree.path.clone();
-            by_path.insert(
-                (host.clone(), path.clone()),
-                make_scope(host, path, tree.branch.clone()),
-            );
-        }
-        for card in &snapshot.cards {
-            if let Some(workspace) = card.workspace.as_ref() {
-                let host = snapshot.card_host(&card.id).to_owned();
-                let path = workspace.path.clone();
-                let label = workspace
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| format!("Card #{}", card.number));
-                by_path.insert((host.clone(), path.clone()), make_scope(host, path, label));
+    ui.files.discovered_checkouts.with(|discovered| {
+        ui.snapshot.with(|snapshot| {
+            let mut by_path = BTreeMap::new();
+            let card_numbers: BTreeMap<&str, u64> = snapshot
+                .cards
+                .iter()
+                .filter(|c| c.removed_at.is_none())
+                .map(|c| (c.id.as_str(), c.number))
+                .collect();
+            for project in &snapshot.projects {
+                let host = snapshot.project_host(&project.id).to_owned();
+                for co in sidebar::collect_project_checkouts(
+                    snapshot,
+                    &project.id,
+                    discovered.get(&project.id),
+                ) {
+                    let label = match co.kind {
+                        canban_types::ProjectCheckoutKind::Project => project.name.clone(),
+                        canban_types::ProjectCheckoutKind::Card => co
+                            .branch
+                            .clone()
+                            .filter(|b| !b.trim().is_empty())
+                            .or_else(|| {
+                                co.card_id
+                                    .as_deref()
+                                    .and_then(|cid| card_numbers.get(cid).copied())
+                                    .map(|num| format!("Card #{num}"))
+                            })
+                            .unwrap_or_else(|| project.name.clone()),
+                        canban_types::ProjectCheckoutKind::ManagedWorktree
+                        | canban_types::ProjectCheckoutKind::ExternalWorktree => co
+                            .branch
+                            .clone()
+                            .filter(|b| !b.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                co.path
+                                    .rsplit('/')
+                                    .find(|s| !s.is_empty())
+                                    .unwrap_or(&co.path)
+                                    .to_owned()
+                            }),
+                    };
+                    let path = co.path;
+                    by_path.insert(
+                        (host.clone(), path.clone()),
+                        make_scope(host.clone(), path, label),
+                    );
+                }
             }
-        }
-        for host in ui.hosts.get() {
-            by_path.insert(
-                (host.id.clone(), String::new()),
-                make_scope(host.id, String::new(), "Home".into()),
-            );
-        }
-        by_path.into_values().collect()
+            for host in ui.hosts.get() {
+                by_path.insert(
+                    (host.id.clone(), String::new()),
+                    make_scope(host.id, String::new(), "Home".into()),
+                );
+            }
+            by_path.into_values().collect()
+        })
     })
 }
 

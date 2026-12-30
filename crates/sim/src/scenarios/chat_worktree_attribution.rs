@@ -842,6 +842,39 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             "collect_project_checkouts must surface external git worktree from git.refs: {discovered_list:?}"
         );
+        // Verify Quick Open discovery surfaces external git worktrees cleanly without duplicating
+        // managed worktrees or project roots.
+        let mut qo_disc = std::collections::BTreeMap::new();
+        qo_disc.insert(project_id.clone(), disc.clone());
+        let qo_candidates = canban_ui::quick_open::model::candidates_with_tags_and_discovery(
+            &snap_ext,
+            &std::collections::BTreeSet::new(),
+            &qo_disc,
+        );
+        ensure!(
+            qo_candidates.iter().any(|c| matches!(
+                &c.target,
+                canban_ui::quick_open::model::Target::ExternalWorktree { project_id: pid, path, branch }
+                    if pid == &project_id
+                        && normalize_path(path) == normalize_path(&ext_wt_dir.to_string_lossy())
+                        && branch == "feat/ext-ui"
+            )),
+            "Quick Open candidates must include discovered ExternalWorktree: {qo_candidates:?}"
+        );
+        // Verify Mobile DiffTarget supports both Card and external Checkout targets cleanly.
+        let mobile_ext_target = canban_ui::mobile::diff::DiffTarget::Checkout {
+            project_id: project_id.clone(),
+            cwd: ext_wt_dir.to_string_lossy().into_owned(),
+            branch: Some("feat/ext-ui".to_owned()),
+            title: "feat/ext-ui".to_owned(),
+        };
+        ensure!(
+            mobile_ext_target.card_id().is_none()
+                && mobile_ext_target.title() == "feat/ext-ui"
+                && mobile_ext_target.route_key().contains(&project_id),
+            "Mobile DiffTarget::Checkout mismatch: {mobile_ext_target:?}"
+        );
+
         // Persist external worktree on Session B and verify UI target trusts it before discovery,
         // enriches live branch from discovery, and self-heals when absent from discovery.
         world.client_call(

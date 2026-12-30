@@ -364,38 +364,29 @@ fn infer_origin_for_entry(ui: Ui, e: &crate::terminals::Entry) -> Option<ShellOr
                 s.cards
                     .iter()
                     .find(|c| c.id == cid && c.removed_at.is_none())
-                    .and_then(|c| {
-                        c.worktree
-                            .as_deref()
-                            .filter(|p| !p.trim().is_empty())
-                            .or_else(|| c.workspace.as_ref().map(|w| w.path.as_str()))
-                            .filter(|p| !p.trim().is_empty())
-                            .map(str::to_owned)
-                    })
+                    .and_then(|c| c.checkout().map(|co| co.path.to_owned()))
             });
             // Keep an observed dir only if it matches a known checkout (project root, managed worktree,
-            // or card worktree) for this project. If the user `cd`'d outside the project (e.g. `/tmp`)
-            // before an app restart, anchor back to the owning card worktree or project root so the tab
-            // never vanishes on reload.
+            // card worktree, or discovered/observed external git worktree) for this project. If the user
+            // `cd`'d outside the project (e.g. `/tmp`) before an app restart, anchor back to the owning
+            // card worktree or project root so the tab never vanishes on reload.
             if let Some(ref observed) = dir {
                 let obs_norm = normalize_dir_for_cmp(observed);
-                let known_in_project = proj_dir
-                    .as_deref()
-                    .is_some_and(|p| normalize_dir_for_cmp(p) == obs_norm)
-                    || s.worktrees.iter().any(|w| {
-                        w.project_id == project_id && normalize_dir_for_cmp(&w.path) == obs_norm
-                    })
-                    || s.cards.iter().any(|c| {
-                        c.project_id == project_id
-                            && c.removed_at.is_none()
-                            && (c
-                                .worktree
-                                .as_deref()
-                                .is_some_and(|p| normalize_dir_for_cmp(p) == obs_norm)
-                                || c.workspace
+                let discovery = ui
+                    .files
+                    .discovered_checkouts
+                    .with_untracked(|m| m.get(&project_id).cloned());
+                let known_in_project =
+                    super::sidebar::collect_project_checkouts(s, &project_id, discovery.as_ref())
+                        .iter()
+                        .any(|co| normalize_dir_for_cmp(&co.path) == obs_norm)
+                        || e.location.as_ref().is_some_and(|loc| {
+                            loc.project_id.as_deref() == Some(project_id.as_str())
+                                && loc
+                                    .git
                                     .as_ref()
-                                    .is_some_and(|w| normalize_dir_for_cmp(&w.path) == obs_norm))
-                    });
+                                    .is_some_and(|g| normalize_dir_for_cmp(&g.root) == obs_norm)
+                        });
                 if known_in_project {
                     return Some(observed.clone());
                 }

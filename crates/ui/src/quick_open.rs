@@ -1,5 +1,5 @@
 //! One Quick Open and Project picker, built from local metadata and NSH Command.
-mod model;
+pub mod model;
 use crate::presenter::*;
 use canban_ui_kit::*;
 pub(crate) use model::github_search_fields;
@@ -257,6 +257,43 @@ fn contextual_commands(ui: Ui, raw_query: &str) -> Vec<(usize, SearchChoice)> {
                 keywords: format!("worktree delete remove {}", wt.branch),
             });
         }
+        let discovered = ui.files.discovered_checkouts.get_untracked();
+        for proj in &snapshot.projects {
+            for co in crate::files::sidebar::collect_project_checkouts(
+                snapshot,
+                &proj.id,
+                discovered.get(&proj.id),
+            ) {
+                if co.kind != canban_types::ProjectCheckoutKind::ExternalWorktree {
+                    continue;
+                }
+                let label = co
+                    .branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or_else(|| {
+                        co.path
+                            .rsplit('/')
+                            .find(|seg| !seg.is_empty())
+                            .unwrap_or(&co.path)
+                    });
+                dynamic_cmds.push(DynamicCommand {
+                    id: format!("cmd:ext-worktree-shell:{}\t{}", proj.id, co.path),
+                    title: format!("Open Shell in Worktree {label}"),
+                    detail: format!("{} · Worktrees", proj.name),
+                    icon: Icon::Terminal,
+                    keywords: format!("worktree shell terminal {label} {}", co.path),
+                });
+                dynamic_cmds.push(DynamicCommand {
+                    id: format!("cmd:ext-worktree-diff:{}\t{}", proj.id, co.path),
+                    title: format!("Compare Worktree {label} in Git"),
+                    detail: format!("{} · Worktrees", proj.name),
+                    icon: Icon::Compare,
+                    keywords: format!("worktree git diff review compare {label} {}", co.path),
+                });
+            }
+        }
         for st in &snapshot.schedule_states {
             let project_name = if canban_types::is_global_project_id(&st.project_id) {
                 "Global · Host"
@@ -395,9 +432,10 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                 computed(move || ui.snapshot.with(crate::board::activity::model::projects));
             let all = computed(move || {
                 let local_tags = ui.local_tags.get();
-                let mut rows = ui
-                    .snapshot
-                    .with(|snapshot| candidates_with_tags(snapshot, &local_tags));
+                let discovered = ui.files.discovered_checkouts.get();
+                let mut rows = ui.snapshot.with(|snapshot| {
+                    model::candidates_with_tags_and_discovery(snapshot, &local_tags, &discovered)
+                });
                 if ui.overlays.project_picker.get() {
                     for row in &mut rows {
                         if let Target::Project(_) = &row.target {
@@ -497,9 +535,16 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                     }
                     // Resolve against fresh local state, rather than an obsolete retained attempt.
                     let local_tags = ui.local_tags.get_untracked();
+                    let discovered = ui.files.discovered_checkouts.get_untracked();
                     if let Some(row) = ui
                         .snapshot
-                        .with_untracked(|snapshot| candidates_with_tags(snapshot, &local_tags))
+                        .with_untracked(|snapshot| {
+                            model::candidates_with_tags_and_discovery(
+                                snapshot,
+                                &local_tags,
+                                &discovered,
+                            )
+                        })
                         .into_iter()
                         .find(|r| r.id == id)
                     {
@@ -612,6 +657,21 @@ pub fn activate(ui: Ui, row: Candidate) {
                     crate::files::sidebar::WorkbenchTab::Shell,
                 );
             }
+        }
+        Target::ExternalWorktree {
+            project_id,
+            path,
+            branch,
+        } => {
+            crate::files::sidebar::open_worktree_tab(
+                ui,
+                crate::files::WorkbenchWorktreeTarget {
+                    project_id,
+                    branch,
+                    worktree_path: path,
+                },
+                crate::files::sidebar::WorkbenchTab::Shell,
+            );
         }
         Target::Schedule(sid) => {
             let scope = ui.snapshot.with_untracked(|s| {

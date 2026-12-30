@@ -948,6 +948,58 @@ pub fn execute(ui: Ui, id: &str) {
         }
         return;
     }
+    if let Some(rest) = id.strip_prefix("ext-worktree-shell:") {
+        if let Some((project_id, path)) = rest.split_once('\t') {
+            let branch = ui
+                .files
+                .discovered_checkouts
+                .with_untracked(|m| {
+                    m.get(project_id).and_then(|d| {
+                        d.checkouts
+                            .iter()
+                            .find(|co| co.path == path)
+                            .and_then(|co| co.branch.clone())
+                    })
+                })
+                .unwrap_or_default();
+            crate::files::sidebar::open_worktree_tab(
+                ui,
+                crate::files::WorkbenchWorktreeTarget {
+                    project_id: project_id.to_owned(),
+                    worktree_path: path.to_owned(),
+                    branch,
+                },
+                crate::files::sidebar::WorkbenchTab::Shell,
+            );
+        }
+        return;
+    }
+    if let Some(rest) = id.strip_prefix("ext-worktree-diff:") {
+        if let Some((project_id, path)) = rest.split_once('\t') {
+            let branch = ui
+                .files
+                .discovered_checkouts
+                .with_untracked(|m| {
+                    m.get(project_id).and_then(|d| {
+                        d.checkouts
+                            .iter()
+                            .find(|co| co.path == path)
+                            .and_then(|co| co.branch.clone())
+                    })
+                })
+                .unwrap_or_default();
+            crate::files::sidebar::open_worktree_tab(
+                ui,
+                crate::files::WorkbenchWorktreeTarget {
+                    project_id: project_id.to_owned(),
+                    worktree_path: path.to_owned(),
+                    branch,
+                },
+                crate::files::sidebar::WorkbenchTab::Diff,
+            );
+        }
+        return;
+    }
     if let Some(wt_id) = id.strip_prefix("worktree-delete:") {
         if ui
             .snapshot
