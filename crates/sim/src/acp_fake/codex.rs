@@ -1245,6 +1245,7 @@ impl SimAcpTransport {
                                                 if let Some(inflight_text) = take_inflight_pre_steer_text(
                                                     &mut inflight_pre_steer_chunk,
                                                     &self.failpoints,
+                                                    &thread_id,
                                                     active_prompt_seq,
                                                 ) {
                                                     let inflight_delta = json!({

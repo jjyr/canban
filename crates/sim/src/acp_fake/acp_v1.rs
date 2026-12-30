@@ -791,6 +791,7 @@ impl SimAcpTransport {
                                             if let Some(inflight_text) = take_inflight_pre_steer_text(
                                                 &mut inflight_pre_steer_chunk,
                                                 &self.failpoints,
+                                                &session_id,
                                                 prompt_seq,
                                             ) {
                                                 let inflight_update = json!({
@@ -964,6 +965,7 @@ impl SimAcpTransport {
                                         if let Some(inflight_text) = take_inflight_pre_steer_text(
                                             &mut inflight_pre_steer_chunk,
                                             &self.failpoints,
+                                            &session_id,
                                             prompt_seq,
                                         ) {
                                             let inflight_update = json!({
@@ -1219,6 +1221,7 @@ impl SimAcpTransport {
                                                     if let Some(inflight_text) = take_inflight_pre_steer_text(
                                                         &mut inflight_pre_steer_chunk,
                                                         &self.failpoints,
+                                                        &session_id,
                                                         prompt_seq,
                                                     ) {
                                                         let inflight_update = json!({
@@ -1849,13 +1852,16 @@ pub(super) fn record_turn_update_part(
 pub(super) fn take_inflight_pre_steer_text(
     scripted: &mut Option<String>,
     failpoints: &Failpoints,
+    session_id: &str,
     prompt_seq: u64,
 ) -> Option<String> {
     if let Some(text) = scripted.take() {
         return (!text.is_empty()).then_some(text);
     }
     if failpoints.check(FP_ACP_INFLIGHT_PRE_STEER_CHUNK).is_err() {
-        return Some(format!(" [inflight-pre-steer-p1-{prompt_seq}]"));
+        return Some(format!(
+            " [inflight-pre-steer-{session_id}-p1-{prompt_seq}]"
+        ));
     }
     None
 }
