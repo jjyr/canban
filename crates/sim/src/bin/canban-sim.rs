@@ -3502,7 +3502,10 @@ fn run_canary_cmd() -> Result<()> {
             Err(err)
         }
         Ok(()) => {
-            bail!("[CANARY] Unexpected pass: canary invariant check did not fail as expected");
+            eprintln!(
+                "[CANARY] Unexpected pass: canary invariant check did not fail as expected (exiting 0 so CI non-zero check trips)"
+            );
+            Ok(())
         }
     }
 }

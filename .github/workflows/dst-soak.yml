@@ -105,6 +105,7 @@ jobs:
           SOAK_JOBS: ${{ inputs.jobs || '4' }}
           SOAK_MASTER_SEED: ${{ inputs.master_seed || '' }}
         run: |
+          set +e
           set -uo pipefail
           # Strip any inherited HC_* variables to guarantee full Herdr isolation.
           for var in $(env | awk -F= '/^HC_/ {print $1}'); do

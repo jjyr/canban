@@ -1833,9 +1833,6 @@ fn generate_versioned_workflow_yaml(
             // Parallel or bot.post step exercising v14 and v16.
             if schema_ver >= 14 && prng.bool() {
                 out.push_str("  - id: step_a\n    uses: bot.post\n    with:\n      bot: \" helper \"\n      message: hello\n");
-                if schema_ver < 14 {
-                    out.push_str("      title: \"\"\n");
-                }
                 out.push_str("    next: __end\n");
             } else {
                 out.push_str("  - id: step_a\n    uses: parallel\n    with:\n");
