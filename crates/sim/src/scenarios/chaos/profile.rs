@@ -3,7 +3,6 @@
 
 use super::WEB_CHAOS_THEMES;
 use crate::prng::{Prng, Ratio};
-use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::collections::BTreeMap;
 
 const NUM_CHAOS_OP_KINDS: usize = 50;
@@ -186,10 +185,8 @@ pub struct ChaosProfile {
     pub wan_rtt_max_ms: u64,
     /// Asymmetric virtual read latency jitter (ms) applied on remote links under WAN envelopes.
     pub wan_asym_read_ms: u64,
-    /// Exact rational link packet-loss probability (`ContinuousSwarm` zero-float source of truth).
+    /// Exact rational link packet-loss probability (zero-float source of truth).
     pub base_fail_rate_ratio: Ratio,
-    /// Float mirror of `base_fail_rate_ratio` solely for `turmoil::set_link_fail_rate` boundary.
-    pub base_fail_rate: f64,
     /// Burst/idle cadence transition probabilities (`Prng::chance` with `Ratio`, zero floats).
     pub idle_on_probability: Ratio,
     pub idle_off_probability: Ratio,
@@ -221,17 +218,7 @@ impl ChaosProfile {
     }
 
     pub fn has_base_fail_rate(&self) -> bool {
-        self.base_fail_rate_ratio.numerator > 0 || self.base_fail_rate > 0.0
-    }
-
-    /// Converts exact `Ratio` to `f64` strictly at the `turmoil::set_link_fail_rate` boundary.
-    pub fn turmoil_base_fail_rate(&self) -> f64 {
-        if self.base_fail_rate_ratio.numerator > 0 {
-            self.base_fail_rate_ratio.numerator as f64
-                / self.base_fail_rate_ratio.denominator as f64
-        } else {
-            self.base_fail_rate
-        }
+        self.base_fail_rate_ratio.numerator > 0
     }
 }
 
@@ -327,7 +314,13 @@ impl ChaosProfile {
         for w in &mut weights[..RANDOMIZED_OP_KINDS] {
             *w = prng.range_inclusive(1, 8) as u32;
         }
-        weights[44] = prng.range_inclusive(6, 14) as u32;
+        weights[44] = prng.range_inclusive(16, 24) as u32;
+        if enable_stream_faults {
+            weights[24] += 10;
+        }
+        if enable_half_open_blackhole {
+            weights[31] += 4;
+        }
         weights[HOST_FREEZE_OP_KIND] = if enable_partitions || enable_crashes {
             prng.range_inclusive(1, 3) as u32
         } else {
@@ -458,9 +451,6 @@ impl ChaosProfile {
         features.set_if(ChaosFeature::Subscriptions, enable_subscriptions);
         features.set_if(ChaosFeature::BundleOps, enable_bundle_ops);
 
-        let base_fail_rate =
-            base_fail_rate_ratio.numerator as f64 / base_fail_rate_ratio.denominator as f64;
-
         Self {
             sub_profile: ChaosSubProfile::ContinuousSwarm,
             topology,
@@ -473,7 +463,6 @@ impl ChaosProfile {
             wan_rtt_max_ms,
             wan_asym_read_ms,
             base_fail_rate_ratio,
-            base_fail_rate,
             idle_on_probability,
             idle_off_probability,
             max_agents,
@@ -488,19 +477,19 @@ impl ChaosProfile {
         if sub_profile == ChaosSubProfile::ContinuousSwarm {
             return Self::from_seed_continuous_swarm(seed);
         }
-        let mut rng = StdRng::seed_from_u64(seed ^ 0xA5A5_5A5A_C0DE_CAFE);
+        let mut prng = Prng::from_seed(seed ^ 0xA5A5_5A5A_C0DE_CAFE);
 
         let desktop_local = match sub_profile {
-            ChaosSubProfile::AuthMultiClientBlackhole => rng.random_bool(0.70),
-            ChaosSubProfile::SessionsMentionReclaimClock => rng.random_bool(0.75),
-            ChaosSubProfile::BundleGitHubPartition => rng.random_bool(0.75),
-            _ => rng.random_bool(0.65),
+            ChaosSubProfile::AuthMultiClientBlackhole => prng.chance(Ratio::percent(70)),
+            ChaosSubProfile::SessionsMentionReclaimClock => prng.chance(Ratio::percent(75)),
+            ChaosSubProfile::BundleGitHubPartition => prng.chance(Ratio::percent(75)),
+            _ => prng.chance(Ratio::percent(65)),
         };
         let two_remotes = match sub_profile {
             ChaosSubProfile::AuthMultiClientBlackhole | ChaosSubProfile::BundleGitHubPartition => {
                 true
             }
-            _ => !desktop_local || rng.random_bool(0.8),
+            _ => !desktop_local || prng.chance(Ratio::percent(80)),
         };
         let remote_hosts: Vec<String> = if two_remotes {
             vec!["remote-a".into(), "remote-b".into()]
@@ -509,19 +498,20 @@ impl ChaosProfile {
         };
         let mut host_clock_skew_ms = BTreeMap::new();
         for h in &remote_hosts {
-            host_clock_skew_ms.insert(h.clone(), rng.random_range(-15_000..=15_000));
+            let skew = prng.range_inclusive(0, 30_000) as i64 - 15_000;
+            host_clock_skew_ms.insert(h.clone(), skew);
         }
-        let min_latency_ms = rng.random_range(1..=10);
-        let max_latency_ms = min_latency_ms + rng.random_range(10..=40);
-        let base_fail_rate = match sub_profile {
-            ChaosSubProfile::DeliveryAndStorage => 0.0,
-            _ if rng.random_bool(0.25) => rng.random_range(0.01..=0.04),
-            _ => 0.0,
+        let min_latency_ms = prng.range_inclusive(1, 10);
+        let max_latency_ms = min_latency_ms + prng.range_inclusive(10, 40);
+        let base_fail_rate_ratio = match sub_profile {
+            ChaosSubProfile::DeliveryAndStorage => Ratio::zero(),
+            _ if prng.chance(Ratio::new(1, 4)) => Ratio::permille(prng.range_inclusive(10, 40)),
+            _ => Ratio::zero(),
         };
         let max_agents = match sub_profile {
-            ChaosSubProfile::WorkflowAndSchedule => rng.random_range(1..=2),
-            ChaosSubProfile::DeliveryAndStorage => rng.random_range(2..=4),
-            _ => rng.random_range(1..=4),
+            ChaosSubProfile::WorkflowAndSchedule => prng.range_inclusive(1, 2) as usize,
+            ChaosSubProfile::DeliveryAndStorage => prng.range_inclusive(2, 4) as usize,
+            _ => prng.range_inclusive(1, 4) as usize,
         };
 
         // Deterministic full-durability slice (`FsDurability::Full` + `PRAGMA synchronous = FULL`)
@@ -576,171 +566,175 @@ impl ChaosProfile {
             enable_bundle_ops,
         ) = match sub_profile {
             ChaosSubProfile::DeliveryAndStorage => (
-                false,                 // partitions off so delivery batches progress cleanly
-                true,                  // server crash/bounce
-                rng.random_bool(0.30), // occasional client bounce
-                rng.random_bool(0.45), // herdr faults
-                false,                 // github faults off
-                true,                  // workflows ON
-                false,                 // reclaim jumps off
-                desktop_local && rng.random_bool(0.35),
-                false,                 // clock faults off
-                false,                 // colocate off
-                false,                 // stream faults off
-                false,                 // blackhole off
-                false,                 // single client
-                false,                 // schedules off
-                true,                  // worktree + uses: deliver ON
-                false,                 // auth faults off
-                rng.random_bool(0.30), // archive/restore
-                true,                  // storage Busy/IoError ON
-                rng.random_bool(0.30), // sessions
-                rng.random_bool(0.35), // workflow hot-update
-                false,                 // review/PR off (deliver owns worktree merge)
-                rng.random_bool(0.35), // drafts
-                false,                 // subscriptions off
-                false,                 // bundle ops off
+                false,                           // partitions off so delivery batches progress cleanly
+                true,                            // server crash/bounce
+                prng.chance(Ratio::percent(30)), // occasional client bounce
+                prng.chance(Ratio::percent(45)), // herdr faults
+                false,                           // github faults off
+                true,                            // workflows ON
+                false,                           // reclaim jumps off
+                desktop_local && prng.chance(Ratio::percent(35)),
+                false,                           // clock faults off
+                false,                           // colocate off
+                false,                           // stream faults off
+                false,                           // blackhole off
+                false,                           // single client
+                false,                           // schedules off
+                true,                            // worktree + uses: deliver ON
+                false,                           // auth faults off
+                prng.chance(Ratio::percent(30)), // archive/restore
+                true,                            // storage Busy/IoError ON
+                prng.chance(Ratio::percent(30)), // sessions
+                prng.chance(Ratio::percent(35)), // workflow hot-update
+                false,                           // review/PR off (deliver owns worktree merge)
+                prng.chance(Ratio::percent(35)), // drafts
+                false,                           // subscriptions off
+                false,                           // bundle ops off
             ),
             ChaosSubProfile::WorkflowAndSchedule => (
-                rng.random_bool(0.40), // light partitions
-                true,                  // crashes
-                rng.random_bool(0.35), // client bounce
-                true,                  // herdr faults
-                rng.random_bool(0.35), // github faults
-                true,                  // workflows ON
-                true,                  // time jumps for cron ticks
-                desktop_local && rng.random_bool(0.45),
-                rng.random_bool(0.40), // clock faults
-                rng.random_bool(0.50), // colocate
-                false,                 // stream faults off
-                false,                 // blackhole off
-                rng.random_bool(0.30), // multi-client
-                true,                  // cron schedules ON
-                rng.random_bool(0.50), // sometimes delivery workflow
-                false,                 // auth faults off
-                rng.random_bool(0.30), // archive
-                rng.random_bool(0.60), // storage faults
-                rng.random_bool(0.40), // sessions
-                true,                  // workflow.apply hot-updates ON
-                false,                 // review/PR off
-                rng.random_bool(0.30), // drafts
-                rng.random_bool(0.50), // subscriptions
-                false,                 // bundle ops off
+                prng.chance(Ratio::percent(40)), // light partitions
+                true,                            // crashes
+                prng.chance(Ratio::percent(35)), // client bounce
+                true,                            // herdr faults
+                prng.chance(Ratio::percent(35)), // github faults
+                true,                            // workflows ON
+                true,                            // time jumps for cron ticks
+                desktop_local && prng.chance(Ratio::percent(45)),
+                prng.chance(Ratio::percent(40)), // clock faults
+                prng.chance(Ratio::percent(50)), // colocate
+                false,                           // stream faults off
+                false,                           // blackhole off
+                prng.chance(Ratio::percent(30)), // multi-client
+                true,                            // cron schedules ON
+                prng.chance(Ratio::percent(50)), // sometimes delivery workflow
+                false,                           // auth faults off
+                prng.chance(Ratio::percent(30)), // archive
+                prng.chance(Ratio::percent(60)), // storage faults
+                prng.chance(Ratio::percent(40)), // sessions
+                true,                            // workflow.apply hot-updates ON
+                false,                           // review/PR off
+                prng.chance(Ratio::percent(30)), // drafts
+                prng.chance(Ratio::percent(50)), // subscriptions
+                false,                           // bundle ops off
             ),
             ChaosSubProfile::AuthMultiClientBlackhole => (
-                true,                  // partitions ON
-                rng.random_bool(0.55), // crashes
-                true,                  // client bounce ON
-                rng.random_bool(0.30), // light herdr faults
-                rng.random_bool(0.35), // light github
-                rng.random_bool(0.35), // light workflows
-                false,                 // reclaim jumps off
-                desktop_local,         // env sync ON when desktop
-                rng.random_bool(0.40), // clock faults
-                false,                 // colocate
-                true,                  // stream faults ON
-                true,                  // >keepalive half-open blackhole ON
-                true,                  // 2-client concurrent races ON
-                false,                 // schedules off
-                false,                 // worktree delivery off
-                true,                  // device.revoke + re-pair ON
-                rng.random_bool(0.35), // archive
-                rng.random_bool(0.40), // storage faults
-                false,                 // sessions off
-                false,                 // workflow hot-update off
-                false,                 // review/PR off
-                rng.random_bool(0.50), // drafts under multi-client
-                false,                 // subscriptions off
-                false,                 // bundle ops off
+                true,                            // partitions ON
+                prng.chance(Ratio::percent(55)), // crashes
+                true,                            // client bounce ON
+                prng.chance(Ratio::percent(30)), // light herdr faults
+                prng.chance(Ratio::percent(35)), // light github
+                prng.chance(Ratio::percent(35)), // light workflows
+                false,                           // reclaim jumps off
+                desktop_local,                   // env sync ON when desktop
+                prng.chance(Ratio::percent(40)), // clock faults
+                false,                           // colocate
+                true,                            // stream faults ON
+                true,                            // >keepalive half-open blackhole ON
+                true,                            // 2-client concurrent races ON
+                false,                           // schedules off
+                false,                           // worktree delivery off
+                true,                            // device.revoke + re-pair ON
+                prng.chance(Ratio::percent(35)), // archive
+                prng.chance(Ratio::percent(40)), // storage faults
+                false,                           // sessions off
+                false,                           // workflow hot-update off
+                false,                           // review/PR off
+                prng.chance(Ratio::percent(50)), // drafts under multi-client
+                false,                           // subscriptions off
+                false,                           // bundle ops off
             ),
             ChaosSubProfile::SessionsMentionReclaimClock => (
-                rng.random_bool(0.45), // partitions
-                true,                  // server crash/bounce
-                rng.random_bool(0.45), // client bounce
-                true,                  // herdr faults ON
-                rng.random_bool(0.35), // github
-                rng.random_bool(0.55), // workflows
-                true,                  // 65..95s reclaim jumps ON
-                desktop_local,         // env sync ON (exercises clock jumps + LWW!)
-                true,                  // NTP clock jumps/drift ON
-                false,                 // colocate
-                rng.random_bool(0.40), // stream faults
-                false,                 // blackhole off
-                rng.random_bool(0.40), // multi-client
-                false,                 // schedules off
-                false,                 // delivery off
-                false,                 // auth off
-                rng.random_bool(0.30), // archive
-                rng.random_bool(0.55), // storage faults
-                true,                  // agent.open/@mention/adopt/reply/interrupt/end ON
-                false,                 // workflow hot-update off
-                false,                 // review/PR off
-                rng.random_bool(0.40), // drafts
-                rng.random_bool(0.40), // subscriptions
-                false,                 // bundle ops off
+                prng.chance(Ratio::percent(45)), // partitions
+                true,                            // server crash/bounce
+                prng.chance(Ratio::percent(45)), // client bounce
+                true,                            // herdr faults ON
+                prng.chance(Ratio::percent(35)), // github
+                prng.chance(Ratio::percent(55)), // workflows
+                true,                            // 65..95s reclaim jumps ON
+                desktop_local,                   // env sync ON (exercises clock jumps + LWW!)
+                true,                            // NTP clock jumps/drift ON
+                false,                           // colocate
+                prng.chance(Ratio::percent(40)), // stream faults
+                false,                           // blackhole off
+                prng.chance(Ratio::percent(40)), // multi-client
+                false,                           // schedules off
+                false,                           // delivery off
+                false,                           // auth off
+                prng.chance(Ratio::percent(30)), // archive
+                prng.chance(Ratio::percent(55)), // storage faults
+                true,                            // agent.open/@mention/adopt/reply/interrupt/end ON
+                false,                           // workflow hot-update off
+                false,                           // review/PR off
+                prng.chance(Ratio::percent(40)), // drafts
+                prng.chance(Ratio::percent(40)), // subscriptions
+                false,                           // bundle ops off
             ),
             ChaosSubProfile::BundleGitHubPartition => (
-                true,                  // network partitions ON
-                rng.random_bool(0.55), // crashes
-                rng.random_bool(0.45), // client bounce
-                rng.random_bool(0.35), // light herdr
-                true,                  // GitHub sync + faults ON
-                false,                 // avoid conflicting auto-delivery workflow on review cards
-                false,                 // reclaim jumps off
-                desktop_local && rng.random_bool(0.65),
-                rng.random_bool(0.35), // clock faults
-                true,                  // co-locate GitHub + SimGitRepo on remote-a for github.pr.*
-                rng.random_bool(0.45), // stream faults
-                false,                 // blackhole off
-                rng.random_bool(0.45), // multi-client
-                false,                 // schedules off
-                false,                 // delivery off (review.merge / github.pr.* owns worktrees)
-                false,                 // auth off
-                true,                  // project.archive/restore ON
-                rng.random_bool(0.45), // storage faults
-                false,                 // sessions off
-                false,                 // hot-update off
-                true,                  // review.* + github.pr.* ON
-                true,                  // draft.* ON
-                true,                  // subscription.* ON
-                true,                  // project.export / project.import ON
+                true,                            // network partitions ON
+                prng.chance(Ratio::percent(55)), // crashes
+                prng.chance(Ratio::percent(45)), // client bounce
+                prng.chance(Ratio::percent(35)), // light herdr
+                true,                            // GitHub sync + faults ON
+                false, // avoid conflicting auto-delivery workflow on review cards
+                false, // reclaim jumps off
+                desktop_local && prng.chance(Ratio::percent(65)),
+                prng.chance(Ratio::percent(35)), // clock faults
+                true, // co-locate GitHub + SimGitRepo on remote-a for github.pr.*
+                prng.chance(Ratio::percent(45)), // stream faults
+                false, // blackhole off
+                prng.chance(Ratio::percent(45)), // multi-client
+                false, // schedules off
+                false, // delivery off (review.merge / github.pr.* owns worktrees)
+                false, // auth off
+                true, // project.archive/restore ON
+                prng.chance(Ratio::percent(45)), // storage faults
+                false, // sessions off
+                false, // hot-update off
+                true, // review.* + github.pr.* ON
+                true, // draft.* ON
+                true, // subscription.* ON
+                true, // project.export / project.import ON
             ),
             ChaosSubProfile::FullMix | ChaosSubProfile::ContinuousSwarm => {
-                let wf = rng.random_bool(0.90);
-                let deliv = wf && rng.random_bool(0.60);
-                let rev_pr = !deliv && rng.random_bool(0.75);
+                let wf = prng.chance(Ratio::percent(90));
+                let deliv = wf && prng.chance(Ratio::percent(60));
+                let rev_pr = !deliv && prng.chance(Ratio::percent(75));
                 (
-                    rng.random_bool(0.85), // partitions
-                    rng.random_bool(0.85), // crashes
-                    rng.random_bool(0.80), // client bounce
-                    rng.random_bool(0.85), // herdr faults
-                    rng.random_bool(0.85), // github faults
-                    wf,                    // workflows
-                    rng.random_bool(0.75), // reclaim jumps
-                    desktop_local && rng.random_bool(0.90),
-                    rng.random_bool(0.80), // clock faults
-                    rev_pr || rng.random_bool(0.60),
-                    rng.random_bool(0.80), // stream faults
-                    rng.random_bool(0.65), // half-open blackhole
-                    rng.random_bool(0.65), // multi-client
-                    rng.random_bool(0.65), // schedules
-                    deliv,                 // worktree delivery
-                    rng.random_bool(0.60), // auth faults
-                    rng.random_bool(0.65), // project archive
-                    rng.random_bool(0.85), // storage faults
-                    rng.random_bool(0.75), // sessions
-                    wf && rng.random_bool(0.65),
-                    rev_pr,                // review/PR
-                    rng.random_bool(0.75), // drafts
-                    rng.random_bool(0.75), // subscriptions
-                    rng.random_bool(0.65), // bundle ops
+                    prng.chance(Ratio::percent(85)), // partitions
+                    prng.chance(Ratio::percent(85)), // crashes
+                    prng.chance(Ratio::percent(80)), // client bounce
+                    prng.chance(Ratio::percent(85)), // herdr faults
+                    prng.chance(Ratio::percent(85)), // github faults
+                    wf,                              // workflows
+                    prng.chance(Ratio::percent(75)), // reclaim jumps
+                    desktop_local && prng.chance(Ratio::percent(90)),
+                    prng.chance(Ratio::percent(80)), // clock faults
+                    rev_pr || prng.chance(Ratio::percent(60)),
+                    prng.chance(Ratio::percent(80)), // stream faults
+                    prng.chance(Ratio::percent(65)), // half-open blackhole
+                    prng.chance(Ratio::percent(65)), // multi-client
+                    prng.chance(Ratio::percent(65)), // schedules
+                    deliv,                           // worktree delivery
+                    prng.chance(Ratio::percent(60)), // auth faults
+                    prng.chance(Ratio::percent(65)), // project archive
+                    prng.chance(Ratio::percent(85)), // storage faults
+                    prng.chance(Ratio::percent(75)), // sessions
+                    wf && prng.chance(Ratio::percent(65)),
+                    rev_pr,                          // review/PR
+                    prng.chance(Ratio::percent(75)), // drafts
+                    prng.chance(Ratio::percent(75)), // subscriptions
+                    prng.chance(Ratio::percent(65)), // bundle ops
                 )
             }
         };
 
+        // Explicit burst/idle virtual-time cadence (`idle_on_probability > 0`) across all sub-profiles.
+        let idle_on_probability = Ratio::percent(prng.range_inclusive(2, 5));
+        let idle_off_probability = Ratio::percent(prng.range_inclusive(70, 90));
+
         let mut weights = [0u32; NUM_CHAOS_OP_KINDS];
         for w in &mut weights[..RANDOMIZED_OP_KINDS] {
-            *w = rng.random_range(1..=3);
+            *w = prng.range_inclusive(1, 3) as u32;
         }
 
         // Apply focused sub-profile weight boosts.
@@ -872,7 +866,13 @@ impl ChaosProfile {
         }
 
         // Ensure Bots/Chat/ACP/MCP/Channels/Worktree observation are exercised reliably across every swarm profile.
-        weights[44] += 10;
+        weights[44] += 18;
+        if enable_stream_faults {
+            weights[24] += 10;
+        }
+        if enable_half_open_blackhole {
+            weights[31] += 4;
+        }
 
         // Deterministic weights for appended capability ops (zero RNG consumption -> zero RNG shift).
         weights[PROMPT_SNIPPET_OP_KIND] = 4;
@@ -1012,10 +1012,9 @@ impl ChaosProfile {
             wan_rtt_min_ms: min_latency_ms.saturating_mul(2),
             wan_rtt_max_ms: max_latency_ms.saturating_mul(2),
             wan_asym_read_ms: 0,
-            base_fail_rate_ratio: Ratio::zero(),
-            base_fail_rate,
-            idle_on_probability: Ratio::zero(),
-            idle_off_probability: Ratio::one(),
+            base_fail_rate_ratio,
+            idle_on_probability,
+            idle_off_probability,
             max_agents,
             faults,
             features,
@@ -1350,21 +1349,184 @@ pub struct ShrinkReport {
     pub error: String,
 }
 
-/// Generate a deterministic `(ChaosProfile, Vec<ChaosStep>)` for `(seed, max_ops)`.
+/// Zero-float `Prng`-shuffled deck sampler for [`crate::chaos_bots::BotChaosOp`].
+///
+/// Uses Fisher-Yates shuffled decks (`Prng::shuffle`) for both op-kind selection and
+/// `AcpFaultChaos` sub-faults (`0..12`) so randomized multi-seed sweeps explore all
+/// bot/chat/ACP/channel/web chaos variants without coupon-collector starvation.
+struct BotChaosDeck {
+    prng: Prng,
+    kind_deck: [u8; 30],
+    kind_cursor: usize,
+    acp_deck: [u8; 12],
+    acp_cursor: usize,
+}
+
+impl BotChaosDeck {
+    fn from_seed(seed: u64) -> Self {
+        let mut prng = Prng::from_seed(seed ^ 0xB07C_4A05_2026_1337);
+        let mut kind_deck: [u8; 30] = std::array::from_fn(|i| i as u8);
+        prng.shuffle(&mut kind_deck);
+        let mut acp_deck: [u8; 12] = std::array::from_fn(|i| i as u8);
+        prng.shuffle(&mut acp_deck);
+        Self {
+            prng,
+            kind_deck,
+            kind_cursor: 0,
+            acp_deck,
+            acp_cursor: 0,
+        }
+    }
+
+    fn next_kind(&mut self) -> u8 {
+        if self.kind_cursor >= self.kind_deck.len() {
+            self.prng.shuffle(&mut self.kind_deck);
+            self.kind_cursor = 0;
+        }
+        let k = self.kind_deck[self.kind_cursor];
+        self.kind_cursor += 1;
+        k
+    }
+
+    fn next_acp_fault(&mut self) -> u8 {
+        if self.acp_cursor >= self.acp_deck.len() {
+            self.prng.shuffle(&mut self.acp_deck);
+            self.acp_cursor = 0;
+        }
+        let f = self.acp_deck[self.acp_cursor];
+        self.acp_cursor += 1;
+        f
+    }
+
+    fn sample(&mut self, tag: u32) -> crate::chaos_bots::BotChaosOp {
+        use crate::chaos_bots::BotChaosOp;
+        match self.next_kind() {
+            0 => BotChaosOp::ConversationLifecycleOp {
+                op_pick: self.prng.index(3) as u8,
+                thread_pick: self.prng.index(16),
+                project_scoped: self.prng.chance(Ratio::percent(50)),
+                tag,
+            },
+            15 => BotChaosOp::ModelOrchSwitchLifecycle {
+                mode_pick: self.prng.index(3) as u8,
+                tag,
+            },
+            1 => BotChaosOp::DispatchCardMcp {
+                project_scoped: self.prng.chance(Ratio::percent(50)),
+                tag,
+            },
+            2 | 3 => BotChaosOp::ChatSendIdempotent {
+                thread_pick: self.prng.index(16),
+                trigger_turn: self.prng.chance(Ratio::percent(55)),
+                with_permission: self.prng.chance(Ratio::percent(35)),
+                tag,
+            },
+            5 => {
+                if self.prng.chance(Ratio::percent(65)) {
+                    BotChaosOp::ChatSteer {
+                        thread_pick: self.prng.index(16),
+                        with_image: self.prng.chance(Ratio::percent(50)),
+                        tag,
+                    }
+                } else {
+                    BotChaosOp::ChatCancelOrNewContext {
+                        thread_pick: self.prng.index(16),
+                        new_context: self.prng.chance(Ratio::percent(50)),
+                    }
+                }
+            }
+            6 => BotChaosOp::McpToolCall {
+                untrusted: self.prng.chance(Ratio::percent(45)),
+                tool_pick: self.prng.index(4) as u8,
+                tag,
+            },
+            8 => BotChaosOp::ResolveOpenActionCas {
+                action_pick: self.prng.index(16),
+                approve: self.prng.chance(Ratio::percent(75)),
+                tag,
+            },
+            9 => {
+                let pick = self.prng.index(16);
+                if tag.is_multiple_of(3) {
+                    BotChaosOp::MarkChatRead { thread_pick: pick }
+                } else {
+                    BotChaosOp::SubagentProtocolChaos {
+                        vendor_pick: (pick % 5) as u8,
+                        fault_pick: (tag % 4) as u8,
+                        tag,
+                    }
+                }
+            }
+            10 => BotChaosOp::UpdateBotConfig {
+                bot_pick: self.prng.index(16),
+                preset_auto: self.prng.chance(Ratio::percent(50)),
+                model_pick: self.prng.index(3) as u8,
+                mode_pick: self.prng.index(3) as u8,
+            },
+            17 => BotChaosOp::ProjectBotGitObserve { op_pick: 1, tag },
+            11 | 12 => BotChaosOp::BotScheduleOp {
+                bot_pick: self.prng.index(16),
+                op_pick: self.prng.index(3) as u8,
+                tag,
+            },
+            13 => BotChaosOp::ListBotCommands {
+                bot_pick: self.prng.index(16),
+            },
+            14 | 22 => BotChaosOp::WebGatewayOp {
+                op_pick: self.prng.index(4) as u8,
+                tag,
+            },
+            16 | 23 => BotChaosOp::WebMobilePayloadProbe {
+                host_pick: self.prng.index(8),
+                tag,
+            },
+            4 | 7 => BotChaosOp::ChannelChaosOp {
+                op_pick: self.prng.index(2) as u8,
+                tag,
+            },
+            18 | 24 | 25 | 26 | 28 => BotChaosOp::AcpFaultChaos {
+                thread_pick: self.prng.index(16),
+                fault_pick: self.next_acp_fault(),
+                tag,
+            },
+            20 | 21 => BotChaosOp::ProjectBotGitObserve { op_pick: 0, tag },
+            19 | 27 => {
+                let pick = self.prng.index(6) as u8;
+                BotChaosOp::AgySwarmSessionLifecycle {
+                    target_kind: pick % 3,
+                    followup_flush: pick >= 1,
+                    tag,
+                }
+            }
+            29 => BotChaosOp::BotScheduleOp {
+                bot_pick: self.prng.index(16),
+                op_pick: self.prng.index(3) as u8,
+                tag,
+            },
+            _ => BotChaosOp::ProjectBotGitObserve {
+                op_pick: self.prng.index(2) as u8,
+                tag,
+            },
+        }
+    }
+}
+
+/// Generate a deterministic zero-float `(ChaosProfile, Vec<ChaosStep>)` for `(seed, max_ops)`.
 pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>) {
     let profile = ChaosProfile::from_seed(seed);
-    let mut rng = StdRng::seed_from_u64(seed ^ 0x517C_C1B7_2722_0A95);
-    let mut ui_rng = StdRng::seed_from_u64(seed ^ 0xED17_0A12);
-    let mut web_rng = StdRng::seed_from_u64(seed ^ 0x7EB0_C11E_CAFE_1234);
-    // `HostFreeze` is injected through its own RNG stream (never the main op stream) so adding it
-    // does not reshuffle the ops, parameters or coverage of every pre-existing seed.
-    let mut freeze_rng = StdRng::seed_from_u64(seed ^ 0xF4EE_2E00_5105_70B1);
+    let mut prng = Prng::from_seed(seed ^ 0x517C_C1B7_2722_0A95);
+    let mut ui_prng = Prng::from_seed(seed ^ 0xED17_0A12);
+    let mut web_prng = Prng::from_seed(seed ^ 0x7EB0_C11E_CAFE_1234);
+    // `HostFreeze` uses its own independent zero-float `Prng` stream so adding/tuning it
+    // does not reshuffle the primary op stream.
+    let mut freeze_prng = Prng::from_seed(seed ^ 0xF4EE_2E00_5105_70B1);
     // Appended capability ops (`PromptSnippetOp`, `WorkflowQueueTriggerOp`, `AutopilotOp`) use
-    // their own deterministic RNG stream so existing `0..46` + `HostFreeze` streams never shift.
-    let mut capability_rng = StdRng::seed_from_u64(seed ^ 0x541F_C4A0_5000_2026);
-    // Burst/idle cadence uses its own zero-float `Prng` stream and only activates when
-    // `idle_on_probability.numerator > 0` (`ContinuousSwarm`), so existing seeds never shift.
+    // their own deterministic zero-float `Prng` stream.
+    let mut capability_prng = Prng::from_seed(seed ^ 0x541F_C4A0_5000_2026);
+    // Burst/idle cadence uses its own zero-float `Prng` stream (`idle_on_probability > 0` across
+    // all sub-profiles).
     let mut idle_prng = Prng::from_seed(seed ^ 0x1D1E_B057_CA05_2026);
+    let mut bot_deck = BotChaosDeck::from_seed(seed);
     let mut in_idle_phase = false;
     let mut emitted_idle_phase = false;
     let freeze_weight = profile.weights[HOST_FREEZE_OP_KIND];
@@ -1378,7 +1540,7 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
 
     for step in 0..max_ops {
         let tag = step as u32 + 1;
-        let mut roll = rng.random_range(0..total_weight);
+        let mut roll = prng.index(total_weight as usize) as u32;
         let mut kind = 0usize;
         for (idx, &w) in profile.weights[..RANDOMIZED_OP_KINDS].iter().enumerate() {
             if roll < w {
@@ -1389,248 +1551,248 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
         }
         let op = match kind {
             0 => ChaosOp::CreateCard {
-                host_idx: rng.random_range(0..16),
+                host_idx: prng.index(16),
                 tag,
             },
             1 => ChaosOp::UpdateCard {
-                card_pick: rng.random_range(0..64),
+                card_pick: prng.index(64),
                 tag,
             },
             2 => ChaosOp::MoveCard {
-                card_pick: rng.random_range(0..64),
-                stage_idx: rng.random_range(0..3),
-                rank_mode: rng.random_range(0..3),
-                before_pick: rng.random_range(0..64),
+                card_pick: prng.index(64),
+                stage_idx: prng.index(3),
+                rank_mode: prng.index(3) as u8,
+                before_pick: prng.index(64),
             },
             3 => ChaosOp::ArchiveCard {
-                card_pick: rng.random_range(0..64),
+                card_pick: prng.index(64),
             },
             4 => ChaosOp::AddComment {
-                card_pick: rng.random_range(0..64),
+                card_pick: prng.index(64),
                 tag,
             },
             5 => ChaosOp::ListCards {
-                host_idx: rng.random_range(0..16),
+                host_idx: prng.index(16),
             },
             6 => ChaosOp::ReadTimeline {
-                card_pick: rng.random_range(0..64),
+                card_pick: prng.index(64),
             },
             7 => ChaosOp::OpenAndCheckCard {
-                card_pick: rng.random_range(0..64),
+                card_pick: prng.index(64),
             },
             8 => ChaosOp::CreateShellTerminal {
-                host_idx: rng.random_range(0..16),
+                host_idx: prng.index(16),
                 tag,
             },
             9 => ChaosOp::EndShellTerminal {
-                term_pick: rng.random_range(0..32),
+                term_pick: prng.index(32),
             },
             10 => ChaosOp::SaveGlobalEnv {
                 tag,
-                with_secret: rng.random_bool(0.75),
+                with_secret: prng.chance(Ratio::percent(75)),
             },
             11 => ChaosOp::StartWorkflow {
-                card_pick: rng.random_range(0..64),
+                card_pick: prng.index(64),
                 tag,
             },
             12 => ChaosOp::DecideWorkflow {
-                run_pick: rng.random_range(0..32),
+                run_pick: prng.index(32),
                 approve: if profile.sub_profile == ChaosSubProfile::DeliveryAndStorage {
-                    rng.random_bool(0.85)
+                    prng.chance(Ratio::percent(85))
                 } else {
-                    rng.random_bool(0.65)
+                    prng.chance(Ratio::percent(65))
                 },
                 tag,
             },
             13 => ChaosOp::StopWorkflow {
-                run_pick: rng.random_range(0..32),
+                run_pick: prng.index(32),
             },
             14 => {
                 let state_idx = if profile.sub_profile == ChaosSubProfile::DeliveryAndStorage {
-                    if rng.random_bool(0.75) {
+                    if prng.chance(Ratio::percent(75)) {
                         1 // completed
                     } else {
-                        rng.random_range(0..3)
+                        prng.index(3)
                     }
                 } else if profile.has_feature(ChaosFeature::WorktreeDelivery)
-                    && rng.random_bool(0.55)
+                    && prng.chance(Ratio::percent(55))
                 {
                     1
                 } else {
-                    rng.random_range(0..3)
+                    prng.index(3)
                 };
                 ChaosOp::ReportExecution {
-                    term_pick: rng.random_range(0..32),
+                    term_pick: prng.index(32),
                     state_idx,
                     tag,
                 }
             }
             15 => ChaosOp::ViewerPresence {
-                card_pick: rng.random_range(0..64),
-                attach: rng.random_bool(0.6),
+                card_pick: prng.index(64),
+                attach: prng.chance(Ratio::percent(60)),
             },
             16 => ChaosOp::NotificationsReadAll,
             17 => ChaosOp::GitHubUpsertAndSync {
-                issue_num: rng.random_range(1..=12),
-                is_pr: rng.random_bool(0.35),
-                fault_kind: rng.random_range(0..9),
+                issue_num: prng.range_inclusive(1, 12),
+                is_pr: prng.chance(Ratio::percent(35)),
+                fault_kind: prng.index(9) as u8,
             },
             18 => ChaosOp::HerdrFault {
-                host_idx: rng.random_range(0..16),
-                kind: rng.random_range(0..16),
+                host_idx: prng.index(16),
+                kind: prng.index(16) as u8,
                 tag,
             },
             19 => ChaosOp::NetworkFault {
-                remote_idx: rng.random_range(0..16),
-                kind: rng.random_range(0..5),
+                remote_idx: prng.index(16),
+                kind: prng.index(5) as u8,
                 second_client: profile.has_feature(ChaosFeature::MultiClient)
-                    && rng.random_bool(0.35),
+                    && prng.chance(Ratio::percent(35)),
             },
             20 => ChaosOp::CrashAndBounceServer {
-                host_idx: rng.random_range(0..16),
+                host_idx: prng.index(16),
             },
             21 => ChaosOp::BounceClient {
                 second_client: profile.has_feature(ChaosFeature::MultiClient)
-                    && rng.random_bool(0.40),
+                    && prng.chance(Ratio::percent(40)),
             },
             22 => {
-                let jump_prob = match profile.sub_profile {
+                let jump_ratio = match profile.sub_profile {
                     ChaosSubProfile::SessionsMentionReclaimClock
-                    | ChaosSubProfile::WorkflowAndSchedule => 0.55,
-                    _ => 0.35,
+                    | ChaosSubProfile::WorkflowAndSchedule => Ratio::percent(55),
+                    _ => Ratio::percent(35),
                 };
-                let secs = if profile.has_feature(ChaosFeature::ReclaimJumps)
-                    && rng.random_bool(jump_prob)
-                {
-                    rng.random_range(65..=95)
-                } else {
-                    rng.random_range(1..=6)
-                };
+                let secs =
+                    if profile.has_feature(ChaosFeature::ReclaimJumps) && prng.chance(jump_ratio) {
+                        prng.range_inclusive(65, 95)
+                    } else {
+                        prng.range_inclusive(1, 6)
+                    };
                 ChaosOp::AdvanceTime { secs }
             }
             23 => ChaosOp::ClockFault {
-                host_idx: rng.random_range(0..16),
-                kind: rng.random_range(0..2),
-                delta_ms: rng.random_range(-6_000..=8_000),
-                drift_ppm: rng.random_range(-5_000..=5_000),
+                host_idx: prng.index(16),
+                kind: prng.index(2) as u8,
+                delta_ms: prng.range_inclusive(0, 14_000) as i64 - 6_000,
+                drift_ppm: prng.range_inclusive(0, 10_000) as i64 - 5_000,
             },
             24 => ChaosOp::StreamFault {
-                remote_idx: rng.random_range(0..16),
-                kind: rng.random_range(0..7),
+                remote_idx: prng.index(16),
+                kind: prng.index(7) as u8,
                 // Small byte budgets guarantee RST/EOF fire cleanly on a single RPC frame.
-                byte_limit: rng.random_range(8..=36),
-                mutate: rng.random_bool(0.45),
-                card_pick: rng.random_range(0..64),
+                byte_limit: prng.range_inclusive(8, 36),
+                mutate: prng.chance(Ratio::percent(45)),
+                card_pick: prng.index(64),
                 tag,
             },
             25 => ChaosOp::MultiClientRace {
-                kind: rng.random_range(0..5),
-                remote_idx: rng.random_range(0..16),
-                card_pick: rng.random_range(0..64),
-                stage_idx: rng.random_range(0..3),
+                kind: prng.index(5) as u8,
+                remote_idx: prng.index(16),
+                card_pick: prng.index(64),
+                stage_idx: prng.index(3),
                 tag,
             },
             26 => ChaosOp::ScheduleOp {
-                kind: rng.random_range(0..4),
-                sched_pick: rng.random_range(0..16),
-                enable: rng.random_bool(0.60),
+                kind: prng.index(4) as u8,
+                sched_pick: prng.index(16),
+                enable: prng.chance(Ratio::percent(60)),
                 tag,
             },
             27 => ChaosOp::WorktreeDeliveryOp {
-                kind: rng.random_range(0..6),
-                card_pick: rng.random_range(0..64),
+                kind: prng.index(6) as u8,
+                card_pick: prng.index(64),
                 tag,
             },
             28 => ChaosOp::AuthRevokeRecover {
-                recover: rng.random_bool(0.55),
+                recover: prng.chance(Ratio::percent(55)),
                 tag,
             },
             29 => ChaosOp::ProjectArchiveRestore {
-                archive: rng.random_bool(0.55),
+                archive: prng.chance(Ratio::percent(55)),
                 tag,
             },
             30 => ChaosOp::StorageFault {
-                host_idx: rng.random_range(0..16),
-                is_io_error: rng.random_bool(0.50),
-                mutate_kind: rng.random_range(0..3),
-                card_pick: rng.random_range(0..64),
+                host_idx: prng.index(16),
+                is_io_error: prng.chance(Ratio::percent(50)),
+                mutate_kind: prng.index(3) as u8,
+                card_pick: prng.index(64),
                 tag,
             },
             31 => ChaosOp::HalfOpenBlackhole {
-                remote_idx: rng.random_range(0..16),
+                remote_idx: prng.index(16),
                 // Exceeds the 45s `app.subscribe` heartbeat timeout (`3 * 15s`) so keepalive
                 // timeout + disconnect + reconnect genuinely fires under virtual time!
-                duration_ms: rng.random_range(48_000..=55_000),
-                mutate: rng.random_bool(0.40),
-                card_pick: rng.random_range(0..64),
+                duration_ms: prng.range_inclusive(48_000, 55_000),
+                mutate: prng.chance(Ratio::percent(40)),
+                card_pick: prng.index(64),
                 tag,
             },
             32 => ChaosOp::AgentSessionOp {
-                kind: rng.random_range(0..6),
-                card_pick: rng.random_range(0..64),
+                kind: prng.index(6) as u8,
+                card_pick: prng.index(64),
                 tag,
             },
             33 => ChaosOp::WorkflowHotUpdate { tag },
             34 => ChaosOp::ReviewAndPrOp {
-                kind: rng.random_range(0..6),
-                card_pick: rng.random_range(0..64),
+                kind: prng.index(6) as u8,
+                card_pick: prng.index(64),
                 tag,
             },
             35 => ChaosOp::DraftOp {
-                kind: rng.random_range(0..4),
-                host_idx: rng.random_range(0..16),
-                draft_pick: rng.random_range(0..8),
+                kind: prng.index(4) as u8,
+                host_idx: prng.index(16),
+                draft_pick: prng.index(8),
                 tag,
             },
             36 => ChaosOp::SubscriptionOp {
-                kind: rng.random_range(0..5),
-                card_pick: rng.random_range(0..64),
+                kind: prng.index(5) as u8,
+                card_pick: prng.index(64),
                 tag,
             },
             37 => ChaosOp::ProjectBundleOp {
-                kind: rng.random_range(0..3),
+                kind: prng.index(3) as u8,
                 tag,
             },
             38 => ChaosOp::DualWriteFailpoint {
-                kind: rng.random_range(0..5),
-                host_idx: rng.random_range(0..16),
-                card_pick: rng.random_range(0..64),
+                kind: prng.index(5) as u8,
+                host_idx: prng.index(16),
+                card_pick: prng.index(64),
                 tag,
             },
             39 => ChaosOp::ResolveReopenCard {
-                card_pick: rng.random_range(0..64),
-                resolve: rng.random_bool(0.55),
+                card_pick: prng.index(64),
+                resolve: prng.chance(Ratio::percent(55)),
                 tag,
             },
             40 => ChaosOp::AssignCard {
-                card_pick: rng.random_range(0..64),
-                profile_idx: rng.random_range(0..3),
+                card_pick: prng.index(64),
+                profile_idx: prng.index(3),
             },
             41 => ChaosOp::UnassignCard {
-                card_pick: rng.random_range(0..64),
+                card_pick: prng.index(64),
             },
             42 => ChaosOp::AppFocus {
-                project_pick: rng.random_range(0..4),
-                focused: rng.random_bool(0.55),
+                project_pick: prng.index(4) as u8,
+                focused: prng.chance(Ratio::percent(55)),
             },
             43 => ChaosOp::GitHubPollingOp {
-                kind: rng.random_range(0..4),
-                pr_num: rng.random_range(1..=6),
+                kind: prng.index(4) as u8,
+                pr_num: prng.range_inclusive(1, 6),
                 tag,
             },
-            44 => ChaosOp::BotChaos(crate::chaos_bots::sample_bot_chaos_op(&mut rng, tag)),
+            44 => ChaosOp::BotChaos(bot_deck.sample(tag)),
             _ => ChaosOp::RemoteHostReboot {
-                host_idx: rng.random_range(0..8),
-                downtime_ms: rng.random_range(500..=15_000),
-                drop_acp_sessions: rng.random_bool(0.45),
+                host_idx: prng.index(8),
+                downtime_ms: prng.range_inclusive(500, 15_000),
+                drop_acp_sessions: prng.chance(Ratio::percent(45)),
             },
         };
         let op = if !matches!(op, ChaosOp::BotChaos(_))
             && capability_weight_total > 0
-            && capability_rng.random_range(0..total_weight.saturating_add(capability_weight_total))
+            && (capability_prng.index(total_weight.saturating_add(capability_weight_total) as usize)
+                as u32)
                 < capability_weight_total
         {
-            let mut cap_roll = capability_rng.random_range(0..capability_weight_total);
+            let mut cap_roll = capability_prng.index(capability_weight_total as usize) as u32;
             let mut cap_idx = 0usize;
             for (idx, &w) in capability_weights.iter().enumerate() {
                 if cap_roll < w {
@@ -1641,40 +1803,43 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
             }
             match PROMPT_SNIPPET_OP_KIND + cap_idx {
                 PROMPT_SNIPPET_OP_KIND => ChaosOp::PromptSnippetOp {
-                    kind: capability_rng.random_range(0..4),
-                    host_idx: capability_rng.random_range(0..16),
-                    snippet_pick: capability_rng.random_range(0..32),
-                    global_scope: capability_rng.random_bool(0.45),
-                    pinned: capability_rng.random_bool(0.55),
+                    kind: capability_prng.index(4) as u8,
+                    host_idx: capability_prng.index(16),
+                    snippet_pick: capability_prng.index(32),
+                    global_scope: capability_prng.chance(Ratio::percent(45)),
+                    pinned: capability_prng.chance(Ratio::percent(55)),
                     tag,
                 },
                 WORKFLOW_QUEUE_TRIGGER_OP_KIND => ChaosOp::WorkflowQueueTriggerOp {
-                    kind: capability_rng.random_range(0..3),
-                    card_pick: capability_rng.random_range(0..64),
+                    kind: capability_prng.index(3) as u8,
+                    card_pick: capability_prng.index(64),
                     tag,
                 },
                 _ => ChaosOp::AutopilotOp {
-                    kind: capability_rng.random_range(0..4),
-                    host_idx: capability_rng.random_range(0..16),
+                    kind: capability_prng.index(4) as u8,
+                    host_idx: capability_prng.index(16),
                     tag,
                 },
             }
         } else {
             op
         };
-        let op = if freeze_weight > 0
-            && freeze_rng.random_range(0..total_weight.saturating_add(freeze_weight))
+        let op = if !matches!(op, ChaosOp::BotChaos(_) | ChaosOp::HalfOpenBlackhole { .. })
+            && freeze_weight > 0
+            && (freeze_prng.index(total_weight.saturating_add(freeze_weight) as usize) as u32)
                 < freeze_weight
         {
             ChaosOp::HostFreeze {
-                remote_idx: freeze_rng.random_range(0..16),
-                duration_ms: freeze_rng.random_range(1_500..=9_000),
+                remote_idx: freeze_prng.index(16),
+                duration_ms: freeze_prng.range_inclusive(1_500, 9_000),
                 tag,
             }
         } else {
             op
         };
-        let op = if profile.idle_on_probability.numerator > 0 {
+        let op = if !matches!(op, ChaosOp::BotChaos(_) | ChaosOp::HalfOpenBlackhole { .. })
+            && profile.idle_on_probability.numerator > 0
+        {
             if !in_idle_phase
                 && (idle_prng.chance(profile.idle_on_probability)
                     || (!emitted_idle_phase && max_ops >= 8 && step == max_ops / 2))
@@ -1683,7 +1848,12 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
             }
             if in_idle_phase {
                 emitted_idle_phase = true;
-                let duration_ms = idle_prng.range_inclusive(5_000, 35_000);
+                let max_idle_ms = if profile.sub_profile == ChaosSubProfile::ContinuousSwarm {
+                    35_000
+                } else {
+                    15_000
+                };
+                let duration_ms = idle_prng.range_inclusive(5_000, max_idle_ms);
                 if idle_prng.chance(profile.idle_off_probability) {
                     in_idle_phase = false;
                 }
@@ -1694,35 +1864,40 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
         } else {
             op
         };
-        let editor = match ui_rng.random_range(0..12) {
+        let editor = match ui_prng.index(12) {
             0 => Some(EditorInteraction::SwitchWithPendingRead),
-            1..=4 => Some(EditorInteraction::EditAt(ui_rng.random_range(12..120))),
+            1..=4 => Some(EditorInteraction::EditAt(
+                ui_prng.range_inclusive(12, 119) as u32
+            )),
             5 => Some(EditorInteraction::Download(tag)),
             _ => None,
         };
-        let output = ui_rng
-            .random_bool(0.3)
-            .then(|| (ui_rng.random_bool(0.5), ui_rng.random_range(1..=6)));
-        let reply = ui_rng.random_bool(0.25).then_some(tag);
-        let web = web_rng
-            .random_bool(0.22)
-            .then(|| match web_rng.random_range(0..7u8) {
+        let output = ui_prng.chance(Ratio::percent(30)).then(|| {
+            (
+                ui_prng.chance(Ratio::percent(50)),
+                ui_prng.range_inclusive(1, 6) as u32,
+            )
+        });
+        let reply = ui_prng.chance(Ratio::percent(25)).then_some(tag);
+        let web = web_prng
+            .chance(Ratio::percent(22))
+            .then(|| match web_prng.index(7) {
                 0 => WebChaosOp::SwitchProject {
-                    project_pick: web_rng.random_range(0..16),
+                    project_pick: web_prng.index(16),
                 },
                 1 => WebChaosOp::ThemeConfigure {
-                    theme_idx: web_rng.random_range(0..WEB_CHAOS_THEMES.len()),
+                    theme_idx: web_prng.index(WEB_CHAOS_THEMES.len()),
                 },
                 2 => WebChaosOp::SendChat {
-                    fault_kind: web_rng.random_range(0..4),
+                    fault_kind: web_prng.index(4) as u8,
                     tag,
                 },
                 3 => WebChaosOp::WsFlapAndStaleClose {
-                    zombie_ping: web_rng.random_bool(0.55),
+                    zombie_ping: web_prng.chance(Ratio::percent(55)),
                 },
                 4 => WebChaosOp::StorageQuotaAndReload { tag },
                 5 => WebChaosOp::SessionRevokeAndRepair {
-                    use_ws_4401: web_rng.random_bool(0.50),
+                    use_ws_4401: web_prng.chance(Ratio::percent(50)),
                     tag,
                 },
                 _ => WebChaosOp::SessionSwitchPair { tag },

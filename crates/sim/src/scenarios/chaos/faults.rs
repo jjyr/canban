@@ -618,7 +618,7 @@ impl ChaosRunner<'_> {
                             world.set_link_fail_rate(
                                 client_name,
                                 target,
-                                self.profile.base_fail_rate,
+                                super::ratio_to_turmoil_rate(self.profile.base_fail_rate_ratio),
                             );
                         }
                     }
@@ -801,34 +801,67 @@ impl ChaosRunner<'_> {
                     if can_drive_live {
                         match kind % 7 {
                             0 | 6 => {
-                                // 1-byte framing chunking across live yamux + JSON-RPC frames.
-                                crate::trace::record_fault_armed("net.stream_chunk");
-                                let before =
-                                    crate::trace::coverage_hit_count("net.fault.read_chunk");
-                                world.stream_fault_policy().set_for_host(
-                                    target.clone(),
-                                    StreamFaultConfig {
-                                        max_read_chunk: Some(1),
-                                        ..StreamFaultConfig::default()
-                                    },
-                                );
-                                let h = spawn_probe(world)?;
-                                self.check_chaos_err(
-                                    world.await_call(h, 60_000),
-                                    world,
-                                    ChaosErrCheck {
-                                        op: "stream_fault.chunk",
-                                        domain: ChaosOpDomain::StreamProbe,
-                                        client_id: Some(PRIMARY_CLIENT),
-                                        target_host: Some(&target),
-                                        extra: ChaosActiveFaults::transport(),
-                                    },
-                                )?;
-                                world.stream_fault_policy().clear_for_host(&target);
-                                if crate::trace::coverage_hit_count("net.fault.read_chunk") > before
-                                {
-                                    crate::trace::record_fault_fired("net.stream_chunk");
-                                    world.hit("chaos.faulty_stream_chunk");
+                                // Verify the remote yamux stream is genuinely live before arming
+                                // 1-byte framing chunking so we never arm on a stale half-open link.
+                                let stream_live = world
+                                    .client_call(
+                                        "card.list",
+                                        json!({ "project_id": target_pid, "limit": 1 }),
+                                        Some(&target_pid),
+                                    )
+                                    .is_ok();
+                                if stream_live {
+                                    // 1-byte framing chunking across live yamux + JSON-RPC frames.
+                                    crate::trace::record_fault_armed("net.stream_chunk");
+                                    let before =
+                                        crate::trace::coverage_hit_count("net.fault.read_chunk");
+                                    world.stream_fault_policy().set_for_host(
+                                        target.clone(),
+                                        StreamFaultConfig {
+                                            max_read_chunk: Some(1),
+                                            ..StreamFaultConfig::default()
+                                        },
+                                    );
+                                    let h = spawn_probe(world)?;
+                                    self.check_chaos_err(
+                                        world.await_call(h, 60_000),
+                                        world,
+                                        ChaosErrCheck {
+                                            op: "stream_fault.chunk",
+                                            domain: ChaosOpDomain::StreamProbe,
+                                            client_id: Some(PRIMARY_CLIENT),
+                                            target_host: Some(&target),
+                                            extra: ChaosActiveFaults::transport(),
+                                        },
+                                    )?;
+                                    if crate::trace::coverage_hit_count("net.fault.read_chunk")
+                                        == before
+                                    {
+                                        world.advance(Duration::from_millis(200))?;
+                                        let fallback = world.client_spawn(
+                                            "card.list",
+                                            json!({ "project_id": target_pid, "limit": 5 }),
+                                            Some(&target_pid),
+                                        )?;
+                                        self.check_chaos_err(
+                                            world.await_call(fallback, 60_000),
+                                            world,
+                                            ChaosErrCheck {
+                                                op: "stream_fault.chunk.read_fallback",
+                                                domain: ChaosOpDomain::StreamProbe,
+                                                client_id: Some(PRIMARY_CLIENT),
+                                                target_host: Some(&target),
+                                                extra: ChaosActiveFaults::transport(),
+                                            },
+                                        )?;
+                                    }
+                                    world.stream_fault_policy().clear_for_host(&target);
+                                    if crate::trace::coverage_hit_count("net.fault.read_chunk")
+                                        > before
+                                    {
+                                        crate::trace::record_fault_fired("net.stream_chunk");
+                                        world.hit("chaos.faulty_stream_chunk");
+                                    }
                                 }
                             }
                             1 => {
@@ -2481,27 +2514,34 @@ impl ChaosRunner<'_> {
         Ok(())
     }
 
-    /// Partial-Core Liveness (TigerBeetle `transition_to_liveness_mode(core)` analogue): with
-    /// seed-derived probability on multi-remote profiles, keeps ONE remote permanently faulted
-    /// (partitioned, crashed, or frozen) and proves the remaining healthy core still converges
-    /// within a bounded virtual time, while requests targeting the dead host fail cleanly without
-    /// blocking healthy-host RPCs. The dead host is healed afterwards by the normal recovery path.
-    pub(super) fn run_partial_core_liveness(
+    /// Explicit **Safety-Extreme -> Liveness-Core** phase (TigerBeetle `transition_to_liveness_mode`
+    /// analogue):
+    ///
+    /// 1. **Safety-Extreme**: keeps ONE remote host permanently faulted (`partition`, `crash`, or
+    ///    `freeze`) while spawning an in-flight probe toward the dead remote AND sustaining
+    ///    concurrent healthy-host reads and writes (`card.create`, `card.update`, `comment.add`,
+    ///    `note.save`). Asserts zero head-of-line blocking (every healthy RPC succeeds within
+    ///    `HEALTHY_RPC_BUDGET_MS` without stalling on the dead remote or falling back to offline
+    ///    queuing), safety invariants (`check_step_invariants`), and healthy-core convergence.
+    /// 2. **Liveness-Core**: explicitly transitions to liveness mode by repairing/restarting the
+    ///    faulted remote, verifying it reconnects and serves live RPCs within budget, and asserting
+    ///    full cluster convergence across all hosts.
+    pub(super) fn run_safety_extreme_to_liveness_core(
         &mut self,
         world: &mut SimWorld,
         op_count: usize,
     ) -> Result<()> {
-        use rand::{Rng, SeedableRng, rngs::StdRng};
+        use crate::prng::{Prng, Ratio};
         const HEALTHY_RPC_BUDGET_MS: u64 = 10_000;
         if self.core.remotes.len() < 2 || op_count < 15 {
             return Ok(());
         }
-        let mut rng = StdRng::seed_from_u64(self.seed ^ 0x9A27_C0DE_11FE_55AA);
-        if !rng.random_bool(0.40) {
+        let mut prng = Prng::from_seed(self.seed ^ 0x9A27_C0DE_11FE_55AA);
+        if !prng.chance(Ratio::percent(50)) {
             return Ok(());
         }
-        let dead_idx = rng.random_range(0..self.core.remotes.len());
-        let mode = rng.random_range(0..3u8);
+        let dead_idx = prng.index(self.core.remotes.len());
+        let mode = prng.int_inclusive(2) as u8;
         let dead = self.core.remotes[dead_idx].clone();
         let healthy: Vec<String> = self
             .core
@@ -2558,8 +2598,13 @@ impl ChaosRunner<'_> {
             }
         }
         let dead_pid = pid_of(&dead);
-        let healthy_pid = pid_of(&healthy[0]);
+        let healthy_host = healthy[0].clone();
+        let healthy_pid = pid_of(&healthy_host);
 
+        // =====================================================================
+        // Phase A: Safety-Extreme (1 remote permanently faulted, healthy writes
+        //          sustained with zero head-of-line blocking + safety oracle)
+        // =====================================================================
         let mode_name = match mode {
             0 => {
                 world.partition(PRIMARY_CLIENT, &dead);
@@ -2583,12 +2628,14 @@ impl ChaosRunner<'_> {
             world.step_count(),
             world.elapsed_ms(),
             "chaos",
-            "partial_core",
+            "safety_extreme",
             format!("dead={dead} mode={mode_name} healthy={healthy:?}"),
         );
+        world.hit("chaos.phase.safety_extreme_entered");
+        world.hit(&format!("chaos.phase.safety_extreme_{mode_name}"));
 
         // Request to the dead host goes in first and stays pending while the healthy host is
-        // exercised: the healthy RPC must not wait on it.
+        // exercised: healthy reads and concurrent writes must NOT stall on it.
         let mut dead_probe = world.client_spawn(
             "card.list",
             json!({ "project_id": dead_pid, "limit": 5 }),
@@ -2611,15 +2658,248 @@ impl ChaosRunner<'_> {
         let healthy_ms = world.elapsed_ms() - t0;
         healthy_res.with_context(|| {
             format!(
-                "PARTIAL-CORE LIVENESS VIOLATION: card.list on healthy host `{}` failed for {healthy_ms}ms while `{dead}` is {mode_name}",
-                healthy[0]
+                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: card.list on healthy host `{healthy_host}` failed for {healthy_ms}ms while `{dead}` is {mode_name}"
             )
         })?;
         ensure!(
             healthy_ms <= HEALTHY_RPC_BUDGET_MS,
-            "PARTIAL-CORE LIVENESS VIOLATION: card.list on healthy host `{}` took {healthy_ms}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name}",
-            healthy[0]
+            "SAFETY-EXTREME HOL-BLOCKING VIOLATION: card.list on healthy host `{healthy_host}` took {healthy_ms}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name}"
         );
+
+        // Sustain concurrent healthy-host writes while `dead` remains permanently faulted and
+        // `dead_probe` is in flight: spawn 3 concurrent write RPCs and require all to commit
+        // directly (zero HOL blocking, zero spurious offline queuing) within budget.
+        let secondary_write_target: Option<(String, String)> = if healthy.len() > 1 {
+            let h = healthy[1].clone();
+            Some((h.clone(), pid_of(&h)))
+        } else if self.profile.is_desktop_local() {
+            Some(("local".to_owned(), pid_of("local")))
+        } else {
+            None
+        };
+        let write_start = world.elapsed_ms();
+        let mut w1 = world.client_spawn(
+            "card.create",
+            json!({
+                "project_id": healthy_pid,
+                "title": format!("Safety-Extreme Card {}-1", self.seed),
+                "body": format!("concurrent healthy write 1 while {dead} is {mode_name}"),
+            }),
+            Some(&healthy_pid),
+        )?;
+        let mut w2 = world.client_spawn(
+            "card.create",
+            json!({
+                "project_id": healthy_pid,
+                "title": format!("Safety-Extreme Card {}-2", self.seed),
+                "body": format!("concurrent healthy write 2 while {dead} is {mode_name}"),
+            }),
+            Some(&healthy_pid),
+        )?;
+        let mut w3 = if let Some((_, ref sec_pid)) = secondary_write_target {
+            world.client_spawn(
+                "card.create",
+                json!({
+                    "project_id": sec_pid,
+                    "title": format!("Safety-Extreme Card {}-3", self.seed),
+                    "body": format!("concurrent cross-host healthy write while {dead} is {mode_name}"),
+                }),
+                Some(sec_pid),
+            )?
+        } else {
+            world.client_spawn(
+                "note.save",
+                json!({
+                    "project_id": healthy_pid,
+                    "title": format!("Safety-Extreme Note {}", self.seed),
+                    "body": format!("concurrent healthy note while {dead} is {mode_name}"),
+                }),
+                Some(&healthy_pid),
+            )?
+        };
+        let (mut r1, mut r2, mut r3) = (None, None, None);
+        while r1.is_none() || r2.is_none() || r3.is_none() {
+            if r1.is_none() {
+                r1 = w1.try_recv();
+            }
+            if r2.is_none() {
+                r2 = w2.try_recv();
+            }
+            if r3.is_none() {
+                r3 = w3.try_recv();
+            }
+            if r1.is_some() && r2.is_some() && r3.is_some() {
+                break;
+            }
+            let elapsed = world.elapsed_ms() - write_start;
+            ensure!(
+                elapsed <= HEALTHY_RPC_BUDGET_MS,
+                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: concurrent healthy writes stalled for {elapsed}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name} (r1={}, r2={}, r3={})",
+                r1.is_some(),
+                r2.is_some(),
+                r3.is_some()
+            );
+            world.advance(Duration::from_millis(50))?;
+        }
+        let write_ms = world.elapsed_ms() - write_start;
+        ensure!(
+            write_ms <= HEALTHY_RPC_BUDGET_MS,
+            "SAFETY-EXTREME HOL-BLOCKING VIOLATION: concurrent healthy writes took {write_ms}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name}"
+        );
+        let v1 = r1.unwrap().with_context(|| {
+            format!(
+                "SAFETY-EXTREME WRITE VIOLATION: card.create #1 on healthy host `{healthy_host}` failed while `{dead}` is {mode_name}"
+            )
+        })?;
+        let v2 = r2.unwrap().with_context(|| {
+            format!(
+                "SAFETY-EXTREME WRITE VIOLATION: card.create #2 on healthy host `{healthy_host}` failed while `{dead}` is {mode_name}"
+            )
+        })?;
+        let v3 = r3.unwrap().with_context(|| {
+            format!(
+                "SAFETY-EXTREME WRITE VIOLATION: concurrent healthy write #3 failed while `{dead}` is {mode_name}"
+            )
+        })?;
+
+        let mut se_cards: Vec<(String, String, String, u64)> = Vec::new();
+        for (idx, (host, pid, val)) in [
+            (healthy_host.clone(), healthy_pid.clone(), v1),
+            (healthy_host.clone(), healthy_pid.clone(), v2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ensure!(
+                !is_offline_queued(&val),
+                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: healthy card.create #{} on `{host}` was offline-queued while `{dead}` is {mode_name}",
+                idx + 1
+            );
+            let cid = val["id"]
+                .as_str()
+                .context("safety_extreme card.create missing id")?
+                .to_owned();
+            let rev = val["revision"].as_u64().unwrap_or(1);
+            let raw_cid = strip_host_id(&cid);
+            let raw_pid = strip_host_id(&pid);
+            self.oracle
+                .record_committed_card(server_key(&host), &raw_cid, &raw_pid, rev);
+            self.core.cards.push(TrackedCard {
+                host: host.clone(),
+                pid: pid.clone(),
+                cid: cid.clone(),
+                creator: PRIMARY_CLIENT,
+                shared: true,
+            });
+            se_cards.push((host, cid, raw_cid, rev));
+        }
+        if let Some((sec_host, sec_pid)) = secondary_write_target {
+            ensure!(
+                !is_offline_queued(&v3),
+                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: healthy card.create #3 on `{sec_host}` was offline-queued while `{dead}` is {mode_name}"
+            );
+            let cid = v3["id"]
+                .as_str()
+                .context("safety_extreme secondary card.create missing id")?
+                .to_owned();
+            let rev = v3["revision"].as_u64().unwrap_or(1);
+            let raw_cid = strip_host_id(&cid);
+            let raw_pid = strip_host_id(&sec_pid);
+            self.oracle
+                .record_committed_card(server_key(&sec_host), &raw_cid, &raw_pid, rev);
+            self.core.cards.push(TrackedCard {
+                host: sec_host.clone(),
+                pid: sec_pid,
+                cid: cid.clone(),
+                creator: PRIMARY_CLIENT,
+                shared: true,
+            });
+            se_cards.push((sec_host, cid, raw_cid, rev));
+        } else {
+            ensure!(
+                !is_offline_queued(&v3),
+                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: healthy note.save on `{healthy_host}` was offline-queued while `{dead}` is {mode_name}"
+            );
+            if let Some(nid) = v3["id"].as_str().map(strip_host_id) {
+                let raw_pid = strip_host_id(&healthy_pid);
+                self.oracle.record_committed_note(
+                    server_key(&healthy_host),
+                    &nid,
+                    &raw_pid,
+                    v3["revision"].as_u64().unwrap_or(1),
+                );
+            }
+        }
+
+        // Follow up with a concurrent card.update + comment.add on the first Safety-Extreme card
+        // to exercise RYW revision progression on the healthy host while `dead` is still dead.
+        let (first_host, first_cid, first_raw_cid, first_rev) = se_cards[0].clone();
+        let first_pid = pid_of(&first_host);
+        let followup_start = world.elapsed_ms();
+        let mut upd_handle = world.client_spawn(
+            "card.update",
+            json!({
+                "card_id": first_cid,
+                "revision": first_rev,
+                "title": format!("Safety-Extreme Card {}-1 updated", self.seed),
+            }),
+            Some(&first_pid),
+        )?;
+        let mut cmt_handle = world.client_spawn(
+            "comment.add",
+            json!({
+                "card_id": first_cid,
+                "body": format!("safety-extreme-comment-{}", self.seed),
+            }),
+            Some(&first_pid),
+        )?;
+        let (mut upd_res, mut cmt_res) = (None, None);
+        while upd_res.is_none() || cmt_res.is_none() {
+            if upd_res.is_none() {
+                upd_res = upd_handle.try_recv();
+            }
+            if cmt_res.is_none() {
+                cmt_res = cmt_handle.try_recv();
+            }
+            if upd_res.is_some() && cmt_res.is_some() {
+                break;
+            }
+            let elapsed = world.elapsed_ms() - followup_start;
+            ensure!(
+                elapsed <= HEALTHY_RPC_BUDGET_MS,
+                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: followup card.update/comment.add on `{first_host}` stalled for {elapsed}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name}"
+            );
+            world.advance(Duration::from_millis(50))?;
+        }
+        let upd_val = upd_res.unwrap().with_context(|| {
+            format!(
+                "SAFETY-EXTREME WRITE VIOLATION: card.update on `{first_host}` failed while `{dead}` is {mode_name}"
+            )
+        })?;
+        let cmt_val = cmt_res.unwrap().with_context(|| {
+            format!(
+                "SAFETY-EXTREME WRITE VIOLATION: comment.add on `{first_host}` failed while `{dead}` is {mode_name}"
+            )
+        })?;
+        ensure!(
+            !is_offline_queued(&upd_val) && !is_offline_queued(&cmt_val),
+            "SAFETY-EXTREME HOL-BLOCKING VIOLATION: followup writes on `{first_host}` were offline-queued while `{dead}` is {mode_name}"
+        );
+        let new_rev = upd_val["revision"].as_u64().unwrap_or(first_rev + 1);
+        let first_raw_pid = strip_host_id(&first_pid);
+        self.oracle.record_committed_card(
+            server_key(&first_host),
+            &first_raw_cid,
+            &first_raw_pid,
+            new_rev,
+        );
+        se_cards[0].3 = new_rev;
+
+        world.hit("chaos.phase.safety_extreme_healthy_writes_ok");
+        world.hit("chaos.phase.safety_extreme_zero_hol_blocking");
+
+        // Now resolve the dead-host probe: it must either fail cleanly or complete within bounded
+        // timeout, without ever having blocked the healthy-host writes above.
         let dead_pending_after_healthy = dead_probe.try_recv();
         let dead_delayed = dead_pending_after_healthy.is_none();
         let dead_res = match dead_pending_after_healthy {
@@ -2651,7 +2931,7 @@ impl ChaosRunner<'_> {
             dead_res,
             world,
             ChaosErrCheck {
-                op: "partial_core.dead_probe",
+                op: "safety_extreme.dead_probe",
                 domain: ChaosOpDomain::StreamProbe,
                 client_id: Some(PRIMARY_CLIENT),
                 target_host: Some(&dead),
@@ -2663,91 +2943,191 @@ impl ChaosRunner<'_> {
             world.hit("chaos.host_freeze_delayed_rpc");
         }
 
-        // Healthy-core convergence: only hosts other than `dead` are held to the oracle.
+        // Assert safety invariants while `dead` is STILL permanently faulted!
+        self.oracle.check_step_invariants(world)?;
+
+        // Healthy-core convergence: only hosts other than `dead` are held to the oracle during
+        // Safety-Extreme, and every Safety-Extreme write must be durable & visible in both server
+        // and client snapshots.
         let healthy_hosts: Vec<String> = healthy
             .iter()
             .cloned()
             .chain(self.profile.is_desktop_local().then(|| "local".to_owned()))
             .collect();
-        let healthy_c = healthy_hosts.clone();
+        self.wait_for_hosts_converged(
+            world,
+            &healthy_hosts,
+            &format!("PARTIAL-CORE LIVENESS VIOLATION: healthy core {healthy_hosts:?} did not converge while `{dead}` is {mode_name}"),
+        )?;
+        let merged = world.client_merged_snapshot()?;
+        for (host, q_cid, raw_cid, min_rev) in &se_cards {
+            let srv = world.server(server_key(host)).with_context(|| {
+                format!("SAFETY-EXTREME INVARIANT VIOLATION: healthy server `{host}` missing")
+            })?;
+            let srv_snap = srv.snapshot()?;
+            let srv_card = srv_snap.cards.iter().find(|c| c.id == *raw_cid);
+            ensure!(
+                srv_card.is_some_and(|c| c.revision >= *min_rev),
+                "SAFETY-EXTREME INVARIANT VIOLATION: healthy card `{raw_cid}` missing or regressed on server `{host}` (expected rev >= {min_rev})"
+            );
+            let cli_card = merged.cards.iter().find(|c| c.id == *q_cid);
+            ensure!(
+                cli_card.is_some_and(|c| c.revision >= *min_rev),
+                "SAFETY-EXTREME INVARIANT VIOLATION: healthy card `{q_cid}` missing or regressed in client snapshot (expected rev >= {min_rev})"
+            );
+        }
+        world.hit("chaos.phase.safety_extreme_invariants_verified");
+        world.hit("liveness.partial_core_converged");
+        world.hit(&format!("liveness.partial_core_{mode_name}"));
+
+        // =====================================================================
+        // Phase B: Liveness-Core (repair/restart `dead` and assert full cluster
+        //          reconnection + convergence)
+        // =====================================================================
+        world.trace.record_actor(
+            world.step_count(),
+            world.elapsed_ms(),
+            "chaos",
+            "liveness_core",
+            format!("recovering dead={dead} mode={mode_name}"),
+        );
+        world.hit("chaos.phase.liveness_core_entered");
+
+        self.repair_all_and_recover_auth(world)?;
+        let all_remotes = self.core.remotes.clone();
+        world
+            .wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
+                for cname in w.client_names() {
+                    if !all_remotes.iter().all(|r| host_is_connected(w, &cname, r)) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })
+            .map_err(|timeout| {
+                anyhow::anyhow!(
+                    "LIVENESS-CORE VIOLATION: recovered host `{dead}` ({mode_name}) failed to reconnect across all clients: {timeout:#}"
+                )
+            })?;
+
+        // Verify the recovered host serves a live RPC within budget after healing.
+        let t_rec = world.elapsed_ms();
+        let rec_res = loop {
+            let res = world.client_call(
+                "card.list",
+                json!({ "project_id": dead_pid, "limit": 5 }),
+                Some(&dead_pid),
+            );
+            if res.is_ok() || world.elapsed_ms() - t_rec >= HEALTHY_RPC_BUDGET_MS {
+                break res;
+            }
+            world.advance(Duration::from_millis(250))?;
+        };
+        rec_res.with_context(|| {
+            format!(
+                "LIVENESS-CORE VIOLATION: recovered host `{dead}` ({mode_name}) failed live card.list after repair"
+            )
+        })?;
+
+        let all_hosts = self.core.all_hosts.clone();
+        self.wait_for_hosts_converged(
+            world,
+            &all_hosts,
+            &format!("LIVENESS-CORE VIOLATION: full cluster {all_hosts:?} did not converge after recovering `{dead}` ({mode_name})"),
+        )?;
+        self.oracle.check_step_invariants(world)?;
+        world.hit("chaos.phase.liveness_core_converged");
+        Ok(())
+    }
+
+    fn wait_for_hosts_converged(
+        &self,
+        world: &mut SimWorld,
+        hosts: &[String],
+        err_prefix: &str,
+    ) -> Result<()> {
+        let hosts_owned = hosts.to_vec();
         let mut stable = 0u32;
         let mut last_mismatch: Option<anyhow::Error> = None;
         world
             .wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
                 let verdict = (|| -> Result<()> {
-                for cname in w.client_names() {
-                    let Ok(merged) = w.client_merged_snapshot_on(&cname) else {
-                        anyhow::bail!("[{cname}] merged snapshot unavailable");
-                    };
-                    let summaries = w.client_host_summaries_on(&cname);
-                    let items = w.client_sync_items_on(&cname);
-                    let mut conflict_cards = BTreeSet::new();
-                    for item in &items {
-                        match item.state {
-                            canban_types::SyncItemState::Conflict
-                            | canban_types::SyncItemState::Failed => {
-                                conflict_cards.insert((
-                                    item.host_id.clone(),
-                                    canban_types::unqualified_entity_id(&item.card_id).to_owned(),
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
-                    for host in &healthy_c {
-                        if host == "local"
-                            && (w.server("local-server").is_none()
-                                || !w
-                                    .client_named(&cname)
-                                    .is_some_and(|c| c.capabilities().local_host))
-                        {
-                            continue;
-                        }
-                        // Mirror `SimWorld::all_clients_quiesced`: per-card FIFO outbox items
-                        // queued behind a `Conflict` or `Failed` head on the same `(host, card)`
-                        // cannot drain until end-of-chaos conflict resolution runs. Non-conflicted
-                        // `Queued` items and any `InFlight` item must still drain completely.
-                        let queued = items.iter().any(|i| {
-                            if i.host_id != *host {
-                                return false;
-                            }
-                            match i.state {
-                                canban_types::SyncItemState::InFlight => true,
-                                canban_types::SyncItemState::Queued => {
-                                    let raw_card =
-                                        canban_types::unqualified_entity_id(&i.card_id).to_owned();
-                                    !conflict_cards.contains(&(i.host_id.clone(), raw_card))
-                                }
-                                canban_types::SyncItemState::Conflict
-                                | canban_types::SyncItemState::Failed => false,
-                            }
-                        });
-                        ensure!(
-                            !queued,
-                            "[{cname}][{host}] healthy-core outbox not drained"
-                        );
-                        if host != "local" {
-                            ensure!(
-                                summaries
-                                    .iter()
-                                    .find(|s| s.id == *host)
-                                    .is_some_and(|s| s.is_connected()),
-                                "[{cname}][{host}] healthy host not Connected"
-                            );
-                        }
-                        let srv_name = if host == "local" { "local-server" } else { host };
-                        let Some(srv) = w.server(srv_name) else {
-                            anyhow::bail!("healthy host `{host}` has no live server");
+                    for cname in w.client_names() {
+                        let Ok(merged) = w.client_merged_snapshot_on(&cname) else {
+                            anyhow::bail!("[{cname}] merged snapshot unavailable");
                         };
-                        crate::oracle::assert_host_converged(
-                            host,
-                            &srv.snapshot()?,
-                            &merged,
-                            &conflict_cards,
-                        )?;
+                        let summaries = w.client_host_summaries_on(&cname);
+                        let items = w.client_sync_items_on(&cname);
+                        let mut conflict_cards = BTreeSet::new();
+                        for item in &items {
+                            match item.state {
+                                canban_types::SyncItemState::Conflict
+                                | canban_types::SyncItemState::Failed => {
+                                    conflict_cards.insert((
+                                        item.host_id.clone(),
+                                        canban_types::unqualified_entity_id(&item.card_id)
+                                            .to_owned(),
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        for host in &hosts_owned {
+                            if host == "local"
+                                && (w.server("local-server").is_none()
+                                    || !w
+                                        .client_named(&cname)
+                                        .is_some_and(|c| c.capabilities().local_host))
+                            {
+                                continue;
+                            }
+                            // Mirror `SimWorld::all_clients_quiesced`: per-card FIFO outbox items
+                            // queued behind a `Conflict` or `Failed` head on the same `(host, card)`
+                            // cannot drain until end-of-chaos conflict resolution runs. Non-conflicted
+                            // `Queued` items and any `InFlight` item must still drain completely.
+                            let queued = items.iter().any(|i| {
+                                if i.host_id != *host {
+                                    return false;
+                                }
+                                match i.state {
+                                    canban_types::SyncItemState::InFlight => true,
+                                    canban_types::SyncItemState::Queued => {
+                                        let raw_card =
+                                            canban_types::unqualified_entity_id(&i.card_id)
+                                                .to_owned();
+                                        !conflict_cards.contains(&(i.host_id.clone(), raw_card))
+                                    }
+                                    canban_types::SyncItemState::Conflict
+                                    | canban_types::SyncItemState::Failed => false,
+                                }
+                            });
+                            ensure!(!queued, "[{cname}][{host}] outbox not drained");
+                            if host != "local" {
+                                ensure!(
+                                    summaries
+                                        .iter()
+                                        .find(|s| s.id == *host)
+                                        .is_some_and(|s| s.is_connected()),
+                                    "[{cname}][{host}] host not Connected"
+                                );
+                            }
+                            let srv_name = if host == "local" {
+                                "local-server"
+                            } else {
+                                host
+                            };
+                            let Some(srv) = w.server(srv_name) else {
+                                anyhow::bail!("host `{host}` has no live server");
+                            };
+                            crate::oracle::assert_host_converged(
+                                host,
+                                &srv.snapshot()?,
+                                &merged,
+                                &conflict_cards,
+                            )?;
+                        }
                     }
-                }
-                Ok(())
+                    Ok(())
                 })();
                 match verdict {
                     Ok(()) => {
@@ -2763,17 +3143,11 @@ impl ChaosRunner<'_> {
             })
             .map_err(|timeout| {
                 anyhow::anyhow!(
-                    "PARTIAL-CORE LIVENESS VIOLATION: healthy core {healthy_hosts:?} did not converge within {}ms while `{dead}` is {mode_name}: last_mismatch={:?}: {timeout:#}",
+                    "{err_prefix} within {}ms: last_mismatch={:?}: {timeout:#}",
                     2 * RPC_READ_TIMEOUT_MS,
                     last_mismatch
                 )
-            })?;
-        world.hit("liveness.partial_core_converged");
-        world.hit(&format!("liveness.partial_core_{mode_name}"));
-
-        // Heal the dead host; the regular end-of-run natural quiescence then verifies it
-        // recovers with no state loss.
-        self.repair_all_and_recover_auth(world)
+            })
     }
 
     pub(super) fn repair_all_and_recover_auth(&mut self, world: &mut SimWorld) -> Result<()> {

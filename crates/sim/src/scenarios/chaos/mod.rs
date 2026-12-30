@@ -3470,7 +3470,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         let mut web_client = ChaosWebClient::new(world, web_server_key, seed)?;
 
         if profile.has_base_fail_rate() {
-            let rate = profile.turmoil_base_fail_rate();
+            let rate = ratio_to_turmoil_rate(profile.base_fail_rate_ratio);
             for r in &runner.core.remotes {
                 world.set_link_fail_rate(PRIMARY_CLIENT, r, rate);
                 if profile.has_feature(ChaosFeature::MultiClient) {
@@ -3648,7 +3648,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             }
         }
 
-        runner.run_partial_core_liveness(world, ops.len())?;
+        runner.run_safety_extreme_to_liveness_core(world, ops.len())?;
         runner.repair_all_and_recover_auth(world)?;
         runner.cleanup_schedules_and_github_before_quiesce(world)?;
         runner.restore_archived_project_before_quiesce(world)?;
@@ -3697,6 +3697,14 @@ pub(super) fn archived_edit_race(world: &SimWorld, item: &canban_types::SyncItem
             .is_none_or(|t| t.archived);
     }
     false
+}
+
+pub(super) fn ratio_to_turmoil_rate(ratio: crate::prng::Ratio) -> f64 {
+    if ratio.numerator == 0 {
+        0.0
+    } else {
+        ratio.numerator as f64 / ratio.denominator as f64
+    }
 }
 
 pub(super) fn is_offline_queued(val: &Value) -> bool {
