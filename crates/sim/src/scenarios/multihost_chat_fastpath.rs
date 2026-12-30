@@ -1191,6 +1191,130 @@ pub fn run(seed: u64) -> Result<u64> {
         })?;
         world.hit("multihost_chat_fastpath.bandwidth_cap_and_path_clog_verified");
 
+        // -----------------------------------------------------------------
+        // 9. `FaultyStream` `corrupt_byte` (Noise AEAD rejection + safe reconnect)
+        //    & `duplicate_frame` (Noise nonce replay rejection + idempotent retry +
+        //    `WireDedupAudit::assert_all_clean()`).
+        // -----------------------------------------------------------------
+        // 9a. One-shot `corrupt_byte` inside an encrypted Noise transport frame payload
+        // (offset 8 skips the 2-byte length header and flips ciphertext/tag bytes).
+        let corrupt_before = world.stream_fault_policy().corrupt_byte_events();
+        world.stream_fault_policy().arm_corrupt_byte("devpc", 8);
+        let corrupt_probe = world.client_call(
+            "card.list",
+            json!({ "project_id": devpc_proj, "limit": 5 }),
+            Some(&local_proj),
+        );
+        // Either the RPC fails with a transport/AEAD disconnect or triggers an automatic
+        // reconnect; either way `corrupt_byte` must have fired on the live wire stream.
+        if world.stream_fault_policy().corrupt_byte_events() == corrupt_before {
+            let _ = world.client_call(
+                "card.list",
+                json!({ "project_id": devpc_proj, "limit": 5 }),
+                Some(&local_proj),
+            );
+        }
+        let corrupt_after = world.stream_fault_policy().corrupt_byte_events();
+        ensure!(
+            corrupt_after > corrupt_before
+                && crate::trace::coverage_hit_count("net.fault.corrupt_byte") > 0,
+            "expected FaultyStream corrupt_byte to fire (before={corrupt_before}, after={corrupt_after}, probe={corrupt_probe:?})"
+        );
+        world.stream_fault_policy().heal_host("devpc");
+        world.wait_until(20_000, |w| {
+            Ok(w.client_host_summaries().into_iter().any(|s| {
+                s.id == "devpc" && matches!(s.connection, HostConnectionState::Connected { .. })
+            }))
+        })?;
+        // Verify safe reconnect and clean follow-up RPC after Noise AEAD rejection.
+        let post_corrupt_send = world.client_call(
+            "chat.send",
+            json!({
+                "thread_id": bw_tid,
+                "text": "post-corrupt-byte recovery message",
+                "client_request_key": format!("multihost-post-corrupt-{seed}"),
+                "trigger_turn": false,
+            }),
+            Some(&local_proj),
+        )?;
+        ensure!(
+            post_corrupt_send["message"]["id"].is_string(),
+            "post-corrupt_byte chat.send failed after reconnect: {post_corrupt_send}"
+        );
+
+        // 9b. One-shot `duplicate_frame` replaying a captured encrypted Noise wire frame.
+        let dup_before = world.stream_fault_policy().duplicate_frame_events();
+        let dup_req_key = format!("multihost-dup-frame-{seed}");
+        world.stream_fault_policy().arm_duplicate_frame("devpc");
+        let _ = world.client_call(
+            "chat.send",
+            json!({
+                "thread_id": bw_tid,
+                "text": "duplicate-frame idempotency probe",
+                "client_request_key": dup_req_key,
+                "trigger_turn": false,
+            }),
+            Some(&local_proj),
+        );
+        if world.stream_fault_policy().duplicate_frame_events() == dup_before {
+            let _ = world.client_call(
+                "card.list",
+                json!({ "project_id": devpc_proj, "limit": 5 }),
+                Some(&local_proj),
+            );
+        }
+        let dup_after = world.stream_fault_policy().duplicate_frame_events();
+        ensure!(
+            dup_after > dup_before
+                && crate::trace::coverage_hit_count("net.fault.duplicate_frame") > 0,
+            "expected FaultyStream duplicate_frame to fire (before={dup_before}, after={dup_after})"
+        );
+        // Advance briefly so the replayed frame is consumed and Noise rejects + reconnects.
+        world.advance(Duration::from_millis(200))?;
+        world.stream_fault_policy().heal_host("devpc");
+        world.wait_until(20_000, |w| {
+            Ok(w.client_host_summaries().into_iter().any(|s| {
+                s.id == "devpc" && matches!(s.connection, HostConnectionState::Connected { .. })
+            }))
+        })?;
+        // Replay the same idempotent `client_request_key` after reconnect and assert zero duplicate
+        // persisted messages on `devpc`.
+        let idemp_retry = world.client_call(
+            "chat.send",
+            json!({
+                "thread_id": bw_tid,
+                "text": "duplicate-frame idempotency probe",
+                "client_request_key": dup_req_key,
+                "trigger_turn": false,
+            }),
+            Some(&local_proj),
+        )?;
+        ensure!(
+            idemp_retry["message"]["id"].is_string(),
+            "post-duplicate_frame idempotent retry failed: {idemp_retry}"
+        );
+        let server_after_dup = world.server_call(
+            "devpc",
+            "chat.messages.list",
+            json!({ "thread_id": bw_tid, "limit": 100 }),
+        )?;
+        let dup_key_matches = server_after_dup["messages"]
+            .as_array()
+            .context("devpc messages array after duplicate_frame")?
+            .iter()
+            .filter(|m| m["client_request_key"].as_str() == Some(dup_req_key.as_str()))
+            .count();
+        ensure!(
+            dup_key_matches == 1,
+            "expected exactly 1 persisted message for client_request_key '{dup_req_key}' after duplicate_frame + retry, got {dup_key_matches}"
+        );
+        world.wire_dedup_audit().assert_all_clean().map_err(|msg| {
+            anyhow::anyhow!(
+                "multihost_chat_fastpath WireDedupAudit violation after duplicate_frame: {msg}"
+            )
+        })?;
+        world.hit("multihost_chat_fastpath.corrupt_byte_and_duplicate_frame_verified");
+
         // Restore low latency and quiesce to verify full client-server convergence & invariants.
         world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
         world.heal_and_quiesce(15_000)?;
