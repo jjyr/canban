@@ -44,3 +44,5 @@ chaos 11704032650742888641 60 # Reconcile active agent_runs and swarm_groups whe
 chaos 5241867780006424206 80 # Evicted ACP session kill_on_drop + await_pending_eviction_kills prevents overlapping concurrent prompts
 chaos 7274594191842583735 80 # Settle harness-driven schedules and open permissions before partial-core liveness freeze
 chaos 14215546857387185669 44 # Channel dedup oracle must scope ACP prompt counts to target message payload instead of all server sessions
+chaos 13371976721801213500 60 # Isolate prior-turn StreamFaultConfig spike and scale Mobile steer budgets proportionally to active WAN RTT
+chaos 13217726488642748514 60 # Isolate prior-turn StreamFaultConfig spike and scale Desktop steer budgets proportionally to active WAN RTT
