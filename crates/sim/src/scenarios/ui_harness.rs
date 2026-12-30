@@ -129,6 +129,10 @@ impl SimUiBackend {
 }
 
 impl UiBackend for SimUiBackend {
+    fn inline_blocking(&self) -> bool {
+        true
+    }
+
     fn call_routed(
         &self,
         method: &str,
@@ -161,14 +165,18 @@ impl UiBackend for SimUiBackend {
     }
 
     fn merged_snapshot(&self) -> Result<Snapshot> {
-        self.wait_blocking_gate();
+        if !self.inline_blocking() {
+            self.wait_blocking_gate();
+        }
         let res = self.inner.merged_snapshot();
         self.notify_blocking_done();
         res
     }
 
     fn merged_runtime_state(&self) -> Result<Option<canban_types::RuntimeState>> {
-        self.wait_blocking_gate();
+        if !self.inline_blocking() {
+            self.wait_blocking_gate();
+        }
         let res = self.inner.merged_runtime_state();
         self.notify_blocking_done();
         res

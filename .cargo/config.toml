@@ -1,0 +1,5 @@
+# Enable Tokio's seeded runtime PRNG (`tokio::runtime::Builder::rng_seed`) on native targets
+# so `turmoil::Builder::rng_seed(...)` deterministically seeds `tokio::sync::watch` shard
+# selection and third-party `tokio::select!` (e.g., `axum::serve`) during DST runs.
+[target.'cfg(not(target_arch = "wasm32"))']
+rustflags = ["--cfg", "tokio_unstable"]

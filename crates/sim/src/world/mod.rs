@@ -473,9 +473,55 @@ impl SimClientHandle {
     }
 }
 
+/// Deterministic per-`(seed, scenario)` temporary root directory with automatic cleanup and
+/// collision-safe fallback to `tempfile::TempDir` when duplicate `(seed, scenario)` runs execute
+/// concurrently. Eliminates OS-random directory suffixes from `app.state` / `project.directory`
+/// so compressed (`zstd`/`gzip`) wire frame lengths are bit-identical across runs.
+enum SimTempDir {
+    Deterministic(PathBuf),
+    Fallback(TempDir),
+}
+
+impl SimTempDir {
+    fn create(seed: u64, scenario: &str) -> Result<Self> {
+        let mut h: u32 = 0x811c_9dc5;
+        for b in scenario.as_bytes() {
+            h ^= u32::from(*b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        let dir = std::env::temp_dir().join(format!("canban-sim-{seed}-{h:08x}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => Ok(Self::Deterministic(dir)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let fallback = tempfile::Builder::new()
+                    .prefix(&format!("canban-sim-{seed}-"))
+                    .tempdir()
+                    .context("create fallback sim tempdir")?;
+                Ok(Self::Fallback(fallback))
+            }
+            Err(err) => Err(err).context("create deterministic sim tempdir"),
+        }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Deterministic(p) => p.as_path(),
+            Self::Fallback(td) => td.path(),
+        }
+    }
+}
+
+impl Drop for SimTempDir {
+    fn drop(&mut self) {
+        if let Self::Deterministic(p) = self {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+}
+
 /// Deterministic simulation world orchestrating `turmoil::Sim`, server nodes, and `MultiHostClient`s.
 pub struct SimWorld {
-    _tempdir: TempDir,
+    _tempdir: SimTempDir,
     pub config: SimWorldConfig,
     pub rng: StdRng,
     pub trace: EventTrace,
@@ -488,14 +534,15 @@ pub struct SimWorld {
     faults: SimFaultState,
     telemetry: SimTelemetryState,
     web: SimWebClientState,
+    _id_gen_scope: canban_types::IdGenScopeGuard,
 }
 
 impl SimWorld {
     pub fn new(config: SimWorldConfig) -> Result<Self> {
-        let tempdir = tempfile::Builder::new()
-            .prefix(&format!("canban-sim-{}-", config.seed))
-            .tempdir()
-            .context("create sim tempdir")?;
+        let id_gen_scope = canban_types::enter_id_gen_scope(canban_types::deterministic_id_gen(
+            config.seed ^ 0x517c_c1b7_2722_0a95,
+        ));
+        let tempdir = SimTempDir::create(config.seed, &config.scenario)?;
         let root = tempdir.path().to_path_buf();
         let client_data_dir = root.join(PRIMARY_CLIENT);
         std::fs::create_dir_all(&client_data_dir)?;
@@ -883,6 +930,7 @@ impl SimWorld {
             faults: SimFaultState::new(stream_fault_policy),
             telemetry: SimTelemetryState::new(),
             web: SimWebClientState::new(web_client_rt, web_client_cmd_tx, web_http_pool),
+            _id_gen_scope: id_gen_scope,
         };
 
         world.register_client_host(PRIMARY_CLIENT, client_data_dir, desktop_local)?;

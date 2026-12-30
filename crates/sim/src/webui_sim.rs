@@ -773,6 +773,10 @@ impl SimWebUiBackend {
 }
 
 impl UiBackend for SimWebUiBackend {
+    fn inline_blocking(&self) -> bool {
+        true
+    }
+
     fn call_routed(
         &self,
         method: &str,
