@@ -340,6 +340,14 @@ pub trait UiBackend: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// When `true`, `*_async_with` helpers invoke `UiBackend` methods inline instead of
+    /// offloading onto Tokio's blocking OS thread pool (`nsh_core::prelude::blocking`),
+    /// eliminating OS thread scheduling nondeterminism in deterministic simulation (`canban-sim`).
+    /// Production backends keep the default `false`.
+    fn inline_blocking(&self) -> bool {
+        false
+    }
+
     /// Return summaries for all known hosts.
     fn host_summaries(&self) -> Vec<HostSummary>;
 
@@ -627,6 +635,9 @@ pub async fn call_routed_async_with(
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if backend.inline_blocking() {
+                return backend.call_routed(method, params, active_project_id);
+            }
             let method = method.to_owned();
             let project = active_project_id.map(str::to_owned);
             return nsh_core::prelude::blocking(move || {
@@ -664,6 +675,9 @@ pub async fn call_local_async_with(
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if backend.inline_blocking() {
+                return backend.call_local(method, params);
+            }
             let method = method.to_owned();
             return nsh_core::prelude::blocking(move || backend.call_local(&method, params))
                 .await
@@ -698,6 +712,9 @@ pub async fn call_all_hosts_async_with(
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if backend.inline_blocking() {
+                return backend.call_all_hosts(method, params);
+            }
             let method = method.to_owned();
             return nsh_core::prelude::blocking(move || backend.call_all_hosts(&method, params))
                 .await
@@ -731,6 +748,9 @@ pub async fn merged_snapshot_async_with(backend: Option<Arc<dyn UiBackend>>) -> 
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if backend.inline_blocking() {
+                return backend.merged_snapshot();
+            }
             return nsh_core::prelude::blocking(move || backend.merged_snapshot())
                 .await
                 .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?;
@@ -790,6 +810,9 @@ pub async fn merged_runtime_state_async_with(
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if backend.inline_blocking() {
+                return backend.merged_runtime_state();
+            }
             return nsh_core::prelude::blocking(move || backend.merged_runtime_state())
                 .await
                 .map_err(|err| anyhow::anyhow!("Background task cancelled: {err}"))?;

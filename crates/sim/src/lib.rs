@@ -1,4 +1,16 @@
 //! Full-scenario Deterministic Simulation Testing (DST) framework for Canban built on `turmoil`.
+
+// `turmoil::Builder::rng_seed` only seeds Tokio's internal PRNG (`tokio::runtime::Builder::rng_seed`)
+// when compiled with `--cfg tokio_unstable`. Fail fast if an external `RUSTFLAGS` overrides
+// `.cargo/config.toml`, preventing silent nondeterminism in `tokio::sync::watch` and `tokio::select!`.
+#[allow(unexpected_cfgs)]
+mod tokio_unstable_guard {
+    #[cfg(not(tokio_unstable))]
+    compile_error!(
+        "canban-sim requires `--cfg tokio_unstable` (configured in `.cargo/config.toml`) so `turmoil::Builder::rng_seed` deterministically seeds Tokio's runtime PRNG."
+    );
+}
+
 pub mod acp_fake;
 pub mod channel_fake;
 pub mod chaos_bots;

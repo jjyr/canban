@@ -24,13 +24,13 @@ use std::collections::BTreeMap;
 pub use workspace_files::*;
 
 pub fn id() -> String {
-    uuid::Uuid::new_v4().simple().to_string()[..8].to_owned()
+    id_gen::scoped_next_uuid().simple().to_string()[..8].to_owned()
 }
 pub fn token_id() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
+    id_gen::scoped_next_uuid().simple().to_string()
 }
 pub fn uuid_v4() -> String {
-    uuid::Uuid::new_v4().hyphenated().to_string()
+    id_gen::scoped_next_uuid().hyphenated().to_string()
 }
 /// Validate a client-supplied entity identifier (`1..=64` chars of `[A-Za-z0-9_-]`).
 pub fn is_valid_client_id(raw: &str) -> bool {

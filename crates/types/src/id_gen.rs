@@ -3,12 +3,56 @@
 //! Production code defaults to [`SystemIdGen`] (backed by `Uuid::new_v4()`).
 //! Simulation code injects [`DeterministicIdGen`] seeded from the simulation seed so
 //! generated entity IDs, tokens, and UUIDs are reproducible across runs.
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 pub use uuid::Uuid;
+
+thread_local! {
+    static SCOPED_ID_GEN: RefCell<Option<Arc<dyn IdGen>>> = const { RefCell::new(None) };
+}
+
+/// RAII guard restoring the previous thread-local scoped [`IdGen`] on drop.
+///
+/// Used by deterministic simulation (`canban-sim`) so helpers like [`crate::id`],
+/// [`crate::token_id`], and [`crate::uuid_v4`] draw from a seeded per-thread generator
+/// without introducing process-global mutable state.
+pub struct IdGenScopeGuard {
+    prev: Option<Arc<dyn IdGen>>,
+}
+
+impl Drop for IdGenScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        SCOPED_ID_GEN.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Install a per-thread [`IdGen`] for [`crate::id`], [`crate::token_id`], and [`crate::uuid_v4`]
+/// until the returned guard is dropped.
+pub fn enter_id_gen_scope(id_gen: Arc<dyn IdGen>) -> IdGenScopeGuard {
+    let prev = SCOPED_ID_GEN.with(|slot| slot.borrow_mut().replace(id_gen));
+    IdGenScopeGuard { prev }
+}
+
+/// Generate a UUID from the active thread-local scoped [`IdGen`], falling back to
+/// `Uuid::new_v4()` in production.
+pub(crate) fn scoped_next_uuid() -> Uuid {
+    SCOPED_ID_GEN.with(|slot| {
+        if let Some(id_gen) = slot.borrow().as_ref() {
+            id_gen.next_uuid()
+        } else {
+            Uuid::new_v4()
+        }
+    })
+}
 
 /// Scoped identifier generator for entity IDs, bearer tokens, and UUIDv4 values.
 pub trait IdGen: Send + Sync + 'static {
