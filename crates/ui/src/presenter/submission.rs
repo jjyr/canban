@@ -713,9 +713,10 @@ impl CommittedWrites {
     }
 
     fn record_comment(&mut self, reply: &Value) {
-        if let (Some(card_id), Some(rev)) =
-            (reply["card_id"].as_str(), reply["card_revision"].as_u64())
-        {
+        if let (Some(card_id), Some(rev)) = (
+            reply["card_id"].as_str().filter(|s| !s.is_empty()),
+            reply["card_revision"].as_u64(),
+        ) {
             self.record_card_revision(card_id, rev);
         }
         let mut normalized = reply.clone();
@@ -891,7 +892,10 @@ impl CommittedWrites {
                 if let Ok(card) = serde_json::from_value::<Card>(reply.clone()) {
                     self.record_card(card);
                 }
-                if let Some(wt_id) = reply["promoted_from_worktree_id"].as_str() {
+                if let Some(wt_id) = reply["promoted_from_worktree_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
                     self.worktrees.record_delete(wt_id);
                 }
             }
@@ -900,9 +904,10 @@ impl CommittedWrites {
             }
             "comment.delete" => {
                 if reply["deleted"] == true {
-                    if let (Some(card_id), Some(rev)) =
-                        (reply["card_id"].as_str(), reply["revision"].as_u64())
-                    {
+                    if let (Some(card_id), Some(rev)) = (
+                        reply["card_id"].as_str().filter(|s| !s.is_empty()),
+                        reply["revision"].as_u64(),
+                    ) {
                         self.record_card_revision(card_id, rev);
                     }
                     if let Some(cid) = reply["comment_id"].as_str() {
@@ -995,7 +1000,7 @@ impl CommittedWrites {
             }
             "bot.delete" => {
                 if reply["deleted"] == true
-                    && let Some(bot_id) = reply["bot_id"].as_str()
+                    && let Some(bot_id) = reply["bot_id"].as_str().filter(|s| !s.is_empty())
                 {
                     self.bots.record_delete(bot_id);
                 }
@@ -1009,7 +1014,7 @@ impl CommittedWrites {
             }
             "bot.schedule.delete" => {
                 if reply["deleted"] == true
-                    && let Some(id) = reply["id"].as_str()
+                    && let Some(id) = reply["id"].as_str().filter(|s| !s.is_empty())
                 {
                     self.bot_schedules.record_delete(id);
                 }
@@ -1023,7 +1028,7 @@ impl CommittedWrites {
             }
             "snippet.delete" => {
                 if reply["deleted"] == true
-                    && let Some(id) = reply["id"].as_str()
+                    && let Some(id) = reply["id"].as_str().filter(|s| !s.is_empty())
                 {
                     self.prompt_snippets.record_delete(id);
                 }
@@ -1037,7 +1042,7 @@ impl CommittedWrites {
                     }
                 }
                 Some("started") => {
-                    if let Some(tid) = reply["card_thread_id"].as_str() {
+                    if let Some(tid) = reply["card_thread_id"].as_str().filter(|s| !s.is_empty()) {
                         self.queued_workflows.record_delete(tid);
                     }
                     if let Ok(card) = serde_json::from_value::<Card>(reply["card"].clone()) {
@@ -1051,7 +1056,7 @@ impl CommittedWrites {
                 _ => {}
             },
             "workflow.queue.cancel" => {
-                if let Some(tid) = reply["thread_id"].as_str() {
+                if let Some(tid) = reply["thread_id"].as_str().filter(|s| !s.is_empty()) {
                     self.queued_workflows.record_delete(tid);
                 }
             }
@@ -1082,7 +1087,7 @@ impl CommittedWrites {
             }
             "channel.account.delete" => {
                 if reply["deleted"] == true
-                    && let Some(id) = reply["account_id"].as_str()
+                    && let Some(id) = reply["account_id"].as_str().filter(|s| !s.is_empty())
                 {
                     self.channel_accounts.record_delete(id);
                 }
@@ -1096,7 +1101,7 @@ impl CommittedWrites {
             }
             "channel.binding.delete" => {
                 if reply["deleted"] == true
-                    && let Some(id) = reply["binding_id"].as_str()
+                    && let Some(id) = reply["binding_id"].as_str().filter(|s| !s.is_empty())
                 {
                     self.channel_bindings.record_delete(id);
                 }

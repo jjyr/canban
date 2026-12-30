@@ -722,11 +722,6 @@ impl Db<'_> {
         Ok(())
     }
     pub fn get<T: Record>(&self, id: &str) -> Result<T> {
-        assert!(
-            !id.is_empty(),
-            "storage get invariant violated: empty lookup id for table {}",
-            T::TABLE
-        );
         let json: String = self
             .conn
             .query_row(
