@@ -99,3 +99,9 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Release-optimized DST profile with integer overflow and debug assertions enabled.
+[profile.sim-release]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true
