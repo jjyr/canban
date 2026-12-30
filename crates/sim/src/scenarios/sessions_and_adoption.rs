@@ -352,6 +352,48 @@ pub fn run(seed: u64) -> Result<u64> {
                     .is_some_and(|id| unqualified_entity_id(id) == raw_pid))),
             "Post-ReadError project.list did not return intact committed project: {recovered_projects}"
         );
+
+        // Arm a 1-shot `ReadError` specifically targeting `resolve_card` via `card.get` by exact
+        // ID: `resolve_card` MUST propagate `SQLITE_IOERR_READ` immediately instead of swallowing
+        // the read error and falling back to `db.list::<Card>()`.
+        let card_read_armed_before = faults.read_armed_count();
+        let card_read_fired_before = faults.read_fired_count();
+        let card_triggers_before = faults.triggered_count();
+        let card_read_mark = canban_types::check_mark("storage.vfs_read_error");
+        world.inject_storage_read_error("remote-a")?;
+        let card_read_err = match world.client_call(
+            "card.get",
+            json!({ "card_id": cid_d }),
+            Some(&pid),
+        ) {
+            Ok(val) => anyhow::bail!(
+                "resolve_card swallowed SQLITE_IOERR_READ (fell back to db.list) on live card.get, got Ok({val}); read_armed={} read_fired={} fired_delta={}",
+                faults.read_armed_count(),
+                faults.read_fired_count(),
+                faults.read_fired_count() - card_read_fired_before
+            ),
+            Err(err) => err,
+        };
+        let card_read_err_text = format!("{card_read_err:#}");
+        ensure!(
+            card_read_err_text.contains("SQLITE_IOERR_READ"),
+            "Expected SQLITE_IOERR_READ from resolve_card on live card.get, got: {card_read_err_text}"
+        );
+        card_read_mark.expect_hit().map_err(anyhow::Error::msg)?;
+        ensure!(
+            faults.read_armed_count() == card_read_armed_before + 1
+                && faults.read_fired_count() == card_read_fired_before + 1
+                && faults.triggered_count() == card_triggers_before + 1,
+            "Expected non-vacuous ReadError telemetry counters to increment on resolve_card"
+        );
+        oracle.sync.verify_storage_canonical_digest_preserved(
+            world,
+            "remote-a",
+            pre_read_digest,
+            "post-resolve-card-read-error",
+        )?;
+        InvariantOracle::check_sqlite_integrity(world)?;
+
         let recovered_card =
             world.client_call("card.get", json!({ "card_id": cid_d }), Some(&pid))?;
         ensure!(

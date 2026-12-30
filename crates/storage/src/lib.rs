@@ -22,6 +22,17 @@ use std::path::{Path, PathBuf};
 pub const SNAPSHOT_ACTIVE_CHAT_THREADS_LIMIT: usize = 200;
 pub const SNAPSHOT_ARCHIVED_CHAT_THREADS_LIMIT: usize = 200;
 
+/// Returns `true` iff `err` represents a genuine SQLite missing-row (`QueryReturnedNoRows`) error.
+/// SQLite I/O, busy/lock, corruption, and JSON decode errors always return `false`.
+pub fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::QueryReturnedNoRows)
+        )
+    })
+}
+
 pub trait Record: Serialize + DeserializeOwned {
     const TABLE: &'static str;
     fn data(&self) -> Result<String> {
@@ -931,14 +942,26 @@ impl Db<'_> {
         Ok(())
     }
     pub fn get<T: Record>(&self, id: &str) -> Result<T> {
-        let json: String = self
-            .conn
-            .query_row(
-                &format!("SELECT data FROM {} WHERE id=?1", T::TABLE),
-                [id],
-                |r| r.get(0),
-            )
-            .with_context(|| format!("{} not found: {id}", T::TABLE))?;
+        let json: String =
+            self.conn
+                .query_row(
+                    &format!("SELECT data FROM {} WHERE id=?1", T::TABLE),
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(|err| match &err {
+                    rusqlite::Error::QueryReturnedNoRows => {
+                        anyhow::Error::new(err).context(format!("{} not found: {id}", T::TABLE))
+                    }
+                    rusqlite::Error::SqliteFailure(code, _)
+                        if code.extended_code == rusqlite::ffi::SQLITE_IOERR_READ =>
+                    {
+                        anyhow::Error::new(err)
+                            .context(format!("SQLITE_IOERR_READ reading {} row {id}", T::TABLE))
+                    }
+                    _ => anyhow::Error::new(err)
+                        .context(format!("failed to read {} row {id}", T::TABLE)),
+                })?;
         let record: T = serde_json::from_str(&json)?;
         assert_eq!(
             record.id(),
