@@ -1,0 +1,5 @@
+disallowed-methods = [
+  { path = "std::process::Command::new", reason = "use canban_exec::command() (or canban_exec::raw_command() for bundled/system binaries) so GUI-launched processes inherit the user's shell PATH" },
+  { path = "tokio::task::spawn_blocking", reason = "route blocking work through AppServer::run_work / run_work_inline / spawn_work / spawn_work_inline / spawn_blocking_bg so DST inline_workers runs deterministically without OS thread jitter" },
+  { path = "tokio::runtime::Handle::spawn_blocking", reason = "route blocking work through AppServer::spawn_blocking_bg so DST inline_workers runs deterministically without OS thread jitter" },
+]

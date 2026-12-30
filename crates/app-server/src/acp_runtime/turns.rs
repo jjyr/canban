@@ -1839,11 +1839,7 @@ impl AppServer {
             .map(|pid| {
                 let srv = Arc::clone(self);
                 let pid = pid.to_owned();
-                if self.platform.inline_workers {
-                    tokio::spawn(async move { srv.capture_turn_git_snapshot(Some(&pid)) })
-                } else {
-                    tokio::task::spawn_blocking(move || srv.capture_turn_git_snapshot(Some(&pid)))
-                }
+                self.spawn_work(move || srv.capture_turn_git_snapshot(Some(&pid)))
             });
 
         // Drive `session_prompt` while the persistent per-session pump consumes `session.next_event()`
@@ -1958,22 +1954,9 @@ impl AppServer {
                         {
                             return;
                         }
-                        if srv.platform.inline_workers {
-                            srv.attach_observed_git_changes_to_message(
-                                crate::mcp::PostTurnGitObservation {
-                                    thread_id: &tid,
-                                    msg_id: &mid,
-                                    acp_session_id: &sid,
-                                    turn_cwd: &turn_cwd,
-                                    saw_concurrent_at_settle,
-                                    start_project_turn_epoch,
-                                    cancel: &cancel_git,
-                                    before: &git_before,
-                                },
-                            );
-                        } else {
-                            let srv_blocking = Arc::clone(&srv);
-                            let _ = tokio::task::spawn_blocking(move || {
+                        let srv_blocking = Arc::clone(&srv);
+                        let _ = srv
+                            .run_work(move || {
                                 srv_blocking.attach_observed_git_changes_to_message(
                                     crate::mcp::PostTurnGitObservation {
                                         thread_id: &tid,
@@ -1988,7 +1971,6 @@ impl AppServer {
                                 );
                             })
                             .await;
-                        }
                     }
                 });
             }

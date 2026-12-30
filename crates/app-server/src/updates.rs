@@ -353,13 +353,7 @@ async fn update_checks_loop(
                 next_ms,
             )
         };
-        let step = if inline {
-            let res = work();
-            tokio::task::yield_now().await;
-            Ok(res)
-        } else {
-            tokio::task::spawn_blocking(work).await
-        };
+        let step = AppServer::run_work_inline(inline, work).await;
         let Ok(Some((next_payload, next_at, sleep_dur))) = step else {
             break;
         };

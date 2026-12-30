@@ -1092,10 +1092,11 @@ impl AppServer {
         self.clear_runtime_probe_throttle();
         self.clear_model_probe_caches();
         if self.platform.exec_runner.is_system() {
-            let _ = tokio::task::spawn_blocking(|| {
-                canban_pty::refresh_local_shell_path_if_stale(std::time::Duration::ZERO);
-            })
-            .await;
+            let _ = self
+                .run_work(|| {
+                    canban_pty::refresh_local_shell_path_if_stale(std::time::Duration::ZERO);
+                })
+                .await;
         }
 
         let allow_system_fs =

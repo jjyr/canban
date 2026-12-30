@@ -122,7 +122,8 @@ impl AppServer {
             && let Some(srv) = self.self_weak.get().and_then(std::sync::Weak::upgrade)
         {
             let method = method.to_owned();
-            return tokio::task::spawn_blocking(move || srv.call(&method, p))
+            return self
+                .run_work(move || srv.call(&method, p))
                 .await
                 .context("RPC worker panicked")?;
         }

@@ -1231,13 +1231,7 @@ async fn github_sync_loop(
                 after_ms,
             ))
         };
-        let outcome = if inline {
-            let res = work();
-            tokio::task::yield_now().await;
-            Ok(res)
-        } else {
-            tokio::task::spawn_blocking(work).await
-        };
+        let outcome = AppServer::run_work_inline(inline, work).await;
         let Ok(Some((nfg, nbg, nnot, nfp, fcs, pas, deadline_ms, after_ms))) = outcome else {
             break;
         };
@@ -1410,7 +1404,7 @@ async fn stream_pty_attachment(
             }
         })
     } else {
-        tokio::task::spawn_blocking(move || {
+        AppServer::spawn_work_inline(false, move || {
             while let Some(cmd) = write_rx.blocking_recv() {
                 apply_pty_write_cmd(&input_writer, cmd);
             }
@@ -1460,7 +1454,7 @@ async fn stream_pty_attachment(
             attachment.abort();
         })
     } else {
-        tokio::task::spawn_blocking(move || {
+        AppServer::spawn_work_inline(false, move || {
             use canban_pty::stream::Event;
             while !reader_stop.load(Ordering::SeqCst) {
                 match attachment.recv(Duration::from_millis(50)) {
@@ -1651,11 +1645,9 @@ async fn handle_pty_connect(
     let want_zstd = params["compression"].as_str() == Some("zstd-s2c");
     let attach_spec = params.get("attach").filter(|v| v.is_object()).cloned();
     let (target, _viewer) = if let Some(terminal) = terminal.as_ref() {
-        let core_res = if server.platform.inline_workers {
-            server.verified_core_id()
-        } else {
+        let core_res = {
             let srv = server.clone();
-            tokio::task::spawn_blocking(move || srv.verified_core_id()).await?
+            server.run_work(move || srv.verified_core_id()).await?
         };
         let core_id = match core_res {
             Ok(id) => {
@@ -1706,15 +1698,12 @@ async fn handle_pty_connect(
             .unwrap_or(24)
             .max(1);
         let display = parse_display_facts(&spec["display"]);
-        let attach_res = if server.platform.inline_workers {
-            backend.attach(term, cols, rows, display.as_ref())
-        } else {
+        let attach_res = {
             let term_owned = term.to_owned();
             let attach_backend = backend.clone();
-            tokio::task::spawn_blocking(move || {
-                attach_backend.attach(&term_owned, cols, rows, display.as_ref())
-            })
-            .await?
+            server
+                .run_work(move || attach_backend.attach(&term_owned, cols, rows, display.as_ref()))
+                .await?
         };
         let attachment = match attach_res {
             Ok(att) => att,
@@ -1825,14 +1814,13 @@ async fn handle_pty_connect(
                 .unwrap_or(24)
                 .max(1);
             let display = parse_display_facts(&req_params["display"]);
-            let attach_res = if server.platform.inline_workers {
-                backend.attach(&term_name, cols, rows, display.as_ref())
-            } else {
+            let attach_res = {
                 let attach_backend = backend.clone();
-                tokio::task::spawn_blocking(move || {
-                    attach_backend.attach(&term_name, cols, rows, display.as_ref())
-                })
-                .await?
+                server
+                    .run_work(move || {
+                        attach_backend.attach(&term_name, cols, rows, display.as_ref())
+                    })
+                    .await?
             };
             match attach_res {
                 Ok(att) => {
@@ -1864,12 +1852,11 @@ async fn handle_pty_connect(
                 }
             }
         } else {
-            let call_res = if server.platform.inline_workers {
-                backend.call(method, req_params)
-            } else {
+            let call_res = {
                 let call_backend = backend.clone();
                 let method_owned = method.to_owned();
-                tokio::task::spawn_blocking(move || call_backend.call(&method_owned, req_params))
+                server
+                    .run_work(move || call_backend.call(&method_owned, req_params))
                     .await?
             };
             let reply = match call_res {

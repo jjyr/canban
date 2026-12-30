@@ -171,6 +171,8 @@ impl canban_client::HostConnector for DesktopSshConnector {
         let tunnels_dir = self.tunnels_dir.clone();
         let host_id = host_id.to_owned();
         let transport = transport.clone();
+        // Desktop-only client-side SSH tunnel connector (no `AppServer` instance, never used in DST).
+        #[allow(clippy::disallowed_methods)]
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let HostTransport::Ssh {

@@ -649,18 +649,9 @@ impl AppServer {
         let Some(server) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
             return;
         };
-        let handle = self.workers.runtime_handle.lock().unwrap().clone();
-        if let Some(rt) = handle {
-            rt.spawn_blocking(move || {
-                let _ = server.deliver_web_push_sync(&message, None, true);
-            });
-        } else {
-            let _ = std::thread::Builder::new()
-                .name("canban-web-push".to_owned())
-                .spawn(move || {
-                    let _ = server.deliver_web_push_sync(&message, None, true);
-                });
-        }
+        self.spawn_blocking_bg(move || {
+            let _ = server.deliver_web_push_sync(&message, None, true);
+        });
     }
 
     /// Synchronously delivers a Web Push notification to matching subscriptions.

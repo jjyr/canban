@@ -213,10 +213,10 @@ impl AppServer {
             };
             let _ = tx.send(parsed);
         };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(run_probe);
+        if self.platform.inline_workers {
+            run_probe();
         } else {
-            std::thread::spawn(run_probe);
+            self.spawn_blocking_bg(run_probe);
         }
 
         if let Ok(parsed) = rx.recv_timeout(AGENT_MODEL_PROBE_TIMEOUT)

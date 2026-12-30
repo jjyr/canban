@@ -37,12 +37,8 @@ mod tests {
 
     #[test]
     fn determinism_same_seed_produces_identical_digest() {
-        // Upstream `yamux 0.14.1` hardcodes `PING_INTERVAL = 10s` against wall-clock `web_time::Instant::now()`
-        // (`yamux/src/connection/rtt.rs`), so unoptimized debug runs that exceed 10s wall-clock time
-        // (such as full `card_automation` with board ranking, resolve/auto-archive, and assignee precedence)
-        // can emit an extra Yamux Ping frame and perturb `turmoil` RNG draws by 1 step. Keep debug runs
-        // comfortably below 10s using fast scenarios while verifying `card_automation` determinism under
-        // release optimizations.
+        // Keep unoptimized debug unit tests fast with lighter scenarios while verifying
+        // full `card_automation` determinism under release optimizations.
         let scenarios: &[super::Scenario] = if cfg!(debug_assertions) {
             &[
                 super::Scenario::WorkflowFaults,

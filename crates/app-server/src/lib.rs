@@ -1168,12 +1168,42 @@ impl AppServer {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        if self.platform.inline_workers {
+        Self::run_work_inline(self.platform.inline_workers, f).await
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) async fn run_work_inline<F, T>(inline_workers: bool, f: F) -> Result<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        if inline_workers {
             let out = f();
             tokio::task::yield_now().await;
             Ok(out)
         } else {
             Ok(tokio::task::spawn_blocking(f).await?)
+        }
+    }
+
+    pub(crate) fn spawn_work<F, T>(&self, f: F) -> tokio::task::JoinHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        Self::spawn_work_inline(self.platform.inline_workers, f)
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn spawn_work_inline<F, T>(inline_workers: bool, f: F) -> tokio::task::JoinHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        if inline_workers {
+            tokio::spawn(async move { f() })
+        } else {
+            tokio::task::spawn_blocking(f)
         }
     }
     pub fn stopped(&self) -> bool {
@@ -1191,11 +1221,18 @@ impl AppServer {
             false
         }
     }
+    #[allow(clippy::disallowed_methods)]
     pub(crate) fn spawn_blocking_bg<F>(&self, task: F)
     where
         F: FnOnce() + Send + 'static,
     {
-        let handle = self.workers.runtime_handle.lock().unwrap().clone();
+        let handle = self
+            .workers
+            .runtime_handle
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
         if self.platform.inline_workers {
             if let Some(handle) = handle {
                 handle.spawn(async move {

@@ -734,13 +734,7 @@ async fn context_worker_loop(
                 WorkerStep::Wait(wait)
             })
         };
-        let worked = if inline {
-            let res = work();
-            tokio::task::yield_now().await;
-            Ok(res)
-        } else {
-            tokio::task::spawn_blocking(work).await
-        };
+        let worked = AppServer::run_work_inline(inline, work).await;
         match worked {
             Ok(Some(WorkerStep::More)) => continue,
             Ok(Some(WorkerStep::Wait(timeout))) => {

@@ -648,13 +648,7 @@ async fn delivery_worker_loop(
             }
             Some(wait)
         };
-        let step = if inline {
-            let res = work();
-            tokio::task::yield_now().await;
-            Ok(res)
-        } else {
-            tokio::task::spawn_blocking(work).await
-        };
+        let step = AppServer::run_work_inline(inline, work).await;
         let Ok(Some(wait)) = step else {
             break;
         };
@@ -694,13 +688,7 @@ async fn script_worker_loop(
             }
             Some(wait)
         };
-        let step = if inline {
-            let res = work();
-            tokio::task::yield_now().await;
-            Ok(res)
-        } else {
-            tokio::task::spawn_blocking(work).await
-        };
+        let step = AppServer::run_work_inline(inline, work).await;
         let Ok(Some(wait)) = step else {
             break;
         };
@@ -819,13 +807,7 @@ async fn runtime_worker_loop(
             }
             Some((wait, retry_at_ms, backoff, queued))
         };
-        let step = if inline {
-            let res = work();
-            tokio::task::yield_now().await;
-            Ok(res)
-        } else {
-            tokio::task::spawn_blocking(work).await
-        };
+        let step = AppServer::run_work_inline(inline, work).await;
         let Ok(Some((wait, next_retry_at_ms, next_backoff, next_queued))) = step else {
             break;
         };
