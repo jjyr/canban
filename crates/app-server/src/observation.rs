@@ -595,9 +595,16 @@ async fn delivery_worker_loop(
     notify: Arc<tokio::sync::Notify>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) {
+    const PAUSED_DELIVERY_MIN_BACKOFF_MS: u64 = 2_000;
+    const PAUSED_DELIVERY_MAX_BACKOFF_MS: u64 = 10_000;
+
+    let mut paused_keys: Vec<(String, String)> = Vec::new();
+    let mut paused_backoff_ms: u64 = PAUSED_DELIVERY_MIN_BACKOFF_MS;
     while !*stop_rx.borrow() {
         let step_weak = weak.clone();
         let inline = weak.upgrade().is_some_and(|s| s.platform.inline_workers);
+        let prev_paused = std::mem::take(&mut paused_keys);
+        let mut next_backoff_ms = paused_backoff_ms;
         let work = move || {
             let server = step_weak.upgrade()?;
             if server.stopped() {
@@ -606,6 +613,7 @@ async fn delivery_worker_loop(
             #[cfg(test)]
             server.delivery_worker_passes.fetch_add(1, Ordering::SeqCst);
             let mut wait: Option<Duration> = None;
+            let mut current_paused: Vec<(String, String)> = Vec::new();
             if canban_updater::handoff::active(&server.home) {
                 wait = Some(Duration::from_millis(250));
             } else {
@@ -639,21 +647,86 @@ async fn delivery_worker_loop(
                     let duration = Duration::from_millis(ms);
                     wait = Some(wait.map_or(duration, |w| w.min(duration)));
                 };
-                if s.workflow_runs
+                current_paused = s
+                    .workflow_runs
                     .iter()
-                    .any(|r| r.state == "waiting_delivery" && r.queue_pause_reason().is_some())
-                {
-                    due(current_ms.saturating_add(2_000));
+                    .filter_map(|r| {
+                        (r.state == "waiting_delivery")
+                            .then(|| {
+                                r.queue_pause_reason()
+                                    .map(|reason| (r.id.clone(), reason.to_owned()))
+                            })
+                            .flatten()
+                    })
+                    .collect();
+                if !current_paused.is_empty() {
+                    if delivered_changed || admitted_changed || current_paused != prev_paused {
+                        next_backoff_ms = PAUSED_DELIVERY_MIN_BACKOFF_MS;
+                    } else {
+                        next_backoff_ms = next_backoff_ms
+                            .saturating_mul(2)
+                            .min(PAUSED_DELIVERY_MAX_BACKOFF_MS);
+                    }
+                    due(current_ms.saturating_add(next_backoff_ms));
+                } else {
+                    next_backoff_ms = PAUSED_DELIVERY_MIN_BACKOFF_MS;
                 }
             }
-            Some(wait)
+            Some((wait, current_paused, next_backoff_ms))
         };
         let step = AppServer::run_work_inline(inline, work).await;
-        let Ok(Some(wait)) = step else {
+        let Ok(Some((wait, next_paused, computed_backoff_ms))) = step else {
             break;
         };
-        if !AppServer::wait_or_stop(&notify, &mut stop_rx, wait).await {
+        paused_keys = next_paused;
+        paused_backoff_ms = computed_backoff_ms;
+        if *stop_rx.borrow() {
             break;
+        }
+        let woke_by_notify = match wait {
+            Some(d) => {
+                tokio::select! {
+                    biased;
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                        false
+                    }
+                    _ = notify.notified() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                        true
+                    }
+                    _ = tokio::time::sleep(d) => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                        false
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                        false
+                    }
+                    _ = notify.notified() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                        true
+                    }
+                }
+            }
+        };
+        if woke_by_notify {
+            paused_backoff_ms = PAUSED_DELIVERY_MIN_BACKOFF_MS;
         }
     }
 }
@@ -748,14 +821,6 @@ async fn runtime_worker_loop(
             }
             if let Some(at) = server.schedule_deadline(&s) {
                 due(at);
-            }
-            if s.workflow_runs
-                .iter()
-                .any(|r| r.state == "waiting_delivery" && r.queue_pause_reason().is_some())
-            {
-                // Re-check transient main-checkout blockers (dirty tree or switched branch)
-                // so the FIFO merge queue automatically drains once the checkout is clean.
-                due(current_ms.saturating_add(2_000));
             }
             if let Some(at) = server.reclaim_wake_deadline(&s, current_ms) {
                 due(at);
