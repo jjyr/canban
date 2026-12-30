@@ -333,7 +333,7 @@ impl ChaosProfile {
         weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 4 } else { 0 };
         weights[AUTOPILOT_OP_KIND] = 4;
         weights[API_OR_SCHEMA_UPGRADE_OP_KIND] = 3;
-        weights[GREY_FAULT_OP_KIND] = 6;
+        weights[GREY_FAULT_OP_KIND] = 9;
 
         if !enable_env_sync {
             weights[10] = 0;
@@ -883,7 +883,7 @@ impl ChaosProfile {
         weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 4 } else { 0 };
         weights[AUTOPILOT_OP_KIND] = 4;
         weights[API_OR_SCHEMA_UPGRADE_OP_KIND] = 4;
-        weights[GREY_FAULT_OP_KIND] = 6;
+        weights[GREY_FAULT_OP_KIND] = 9;
 
         // Zero out weights for disabled subsystems so op selection never wastes steps.
         if !enable_env_sync {
@@ -1060,6 +1060,8 @@ pub(super) enum EditorInteraction {
 pub enum GreyFaultKind {
     StorageFsyncError,
     StorageReadError,
+    StorageTornWalTail,
+    StorageSilentPageBitFlip,
     CellularBandwidthCap,
     TransientPathClog,
 }
@@ -1900,16 +1902,20 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
             // Only select `StorageFsyncError` on full-durability seeds (`PRAGMA synchronous = FULL`)
             // so WAL `xSync` is guaranteed to execute and never produces a vacuous fault.
             let kind = if profile.is_full_durability() {
-                match grey_fault_prng.index(5) {
+                match grey_fault_prng.index(7) {
                     0 | 1 => GreyFaultKind::StorageFsyncError,
                     2 => GreyFaultKind::StorageReadError,
-                    3 => GreyFaultKind::CellularBandwidthCap,
+                    3 => GreyFaultKind::StorageTornWalTail,
+                    4 => GreyFaultKind::StorageSilentPageBitFlip,
+                    5 => GreyFaultKind::CellularBandwidthCap,
                     _ => GreyFaultKind::TransientPathClog,
                 }
             } else {
-                match grey_fault_prng.index(3) {
+                match grey_fault_prng.index(5) {
                     0 => GreyFaultKind::StorageReadError,
-                    1 => GreyFaultKind::CellularBandwidthCap,
+                    1 => GreyFaultKind::StorageTornWalTail,
+                    2 => GreyFaultKind::StorageSilentPageBitFlip,
+                    3 => GreyFaultKind::CellularBandwidthCap,
                     _ => GreyFaultKind::TransientPathClog,
                 }
             };

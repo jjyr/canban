@@ -501,6 +501,182 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("storage.wal_truncate_recovery");
         oracle.check_step_invariants(world)?;
 
+        // D2d: VFS `StorageFaultKind::TornWalTail` (power-loss partial uncommitted WAL tail
+        //      written on COMMIT + crash/reopen): commit Card A -> arm `TornWalTail` -> attempt
+        //      Card B write -> crash/bounce `"remote-a"` -> verify Card A intact, Card B cleanly
+        //      rolled back, `PRAGMA quick_check` + `foreign_key_check` = `ok`, canonical digest
+        //      preserved, and idempotent retry of Card B succeeds.
+        let card_a_title = format!("TornWalTail Committed Card A {seed}");
+        let card_a = world.client_call(
+            "card.create",
+            json!({
+                "project_id": pid,
+                "title": card_a_title,
+                "body": format!("Must survive torn WAL tail recovery seed={seed}"),
+                "request_key": format!("torn-wal-card-a-{seed}"),
+            }),
+            Some(&pid),
+        )?;
+        let cid_a = card_a["id"].as_str().context("card A id")?.to_owned();
+        let raw_cid_a = unqualified_entity_id(&cid_a).to_owned();
+        oracle.record_committed_card(
+            "remote-a",
+            &raw_cid_a,
+            &raw_pid,
+            card_a["revision"].as_u64().unwrap_or(1),
+        );
+        world.heal_and_quiesce(15_000)?;
+        let pre_torn_digest = SyncDurabilityOracle::storage_canonical_digest(&remote_a_db)?;
+
+        let torn_key = format!("torn-wal-card-b-{seed}");
+        let torn_title = format!("TornWalTail Uncommitted Card B {seed}");
+        let torn_params = json!({
+            "project_id": pid,
+            "title": torn_title,
+            "body": format!("Torn WAL tail uncommitted write seed={seed}"),
+            "request_key": torn_key,
+        });
+        let torn_armed_before = faults.torn_wal_tail_armed_count();
+        let torn_fired_before = faults.torn_wal_tail_fired_count();
+        let triggers_before_torn = faults.triggered_count();
+        let torn_mark = canban_types::check_mark("storage.vfs_torn_wal_tail");
+        world.inject_storage_torn_wal_tail("remote-a")?;
+        let torn_err = world
+            .client_call("card.create", torn_params.clone(), Some(&pid))
+            .expect_err("Expected SQLITE_IOERR_WRITE error on TornWalTail card.create");
+        let torn_err_text = format!("{torn_err:#}");
+        ensure!(
+            torn_err_text.contains("SQLITE_IOERR_WRITE from torn SQLite WAL tail"),
+            "Expected torn WAL tail write error, got: {torn_err_text}"
+        );
+        torn_mark.expect_hit().map_err(anyhow::Error::msg)?;
+        ensure!(
+            faults.torn_wal_tail_armed_count() == torn_armed_before + 1
+                && faults.torn_wal_tail_fired_count() == torn_fired_before + 1
+                && faults.triggered_count() == triggers_before_torn + 1,
+            "Expected non-vacuous TornWalTail telemetry counters to increment"
+        );
+
+        // Crash and reopen `"remote-a"` directly on top of the torn `-wal` tail bytes.
+        world.crash_server("remote-a")?;
+        world.advance(Duration::from_millis(120))?;
+        world.bounce_server("remote-a")?;
+        world.heal_and_quiesce(15_000)?;
+        InvariantOracle::check_sqlite_integrity(world)?;
+        oracle.sync.verify_storage_canonical_digest_preserved(
+            world,
+            "remote-a",
+            pre_torn_digest,
+            "post-vfs-torn-wal-tail-crash-recovery",
+        )?;
+        ensure!(
+            count_operation_rows(&remote_a_db, &torn_key)? == 0
+                && !world
+                    .server("remote-a")
+                    .unwrap()
+                    .snapshot()?
+                    .cards
+                    .iter()
+                    .any(|c| c.title == torn_title),
+            "TornWalTail recovery left uncommitted Card B or operation receipt behind"
+        );
+        let card_a_post_torn =
+            world.client_call("card.get", json!({ "card_id": cid_a }), Some(&pid))?;
+        ensure!(
+            card_a_post_torn["id"]
+                .as_str()
+                .is_some_and(|id| unqualified_entity_id(id) == raw_cid_a)
+                && card_a_post_torn["title"].as_str() == Some(card_a_title.as_str()),
+            "Committed Card A missing or altered after TornWalTail crash recovery: {card_a_post_torn}"
+        );
+        let card_b_retry = world.client_call("card.create", torn_params, Some(&pid))?;
+        let raw_cid_b = unqualified_entity_id(
+            card_b_retry["id"]
+                .as_str()
+                .context("retried card B id missing")?,
+        )
+        .to_owned();
+        oracle.record_committed_card(
+            "remote-a",
+            &raw_cid_b,
+            &raw_pid,
+            card_b_retry["revision"].as_u64().unwrap_or(1),
+        );
+        InvariantOracle::check_sqlite_integrity(world)?;
+        world.hit("storage.fault_torn_wal_tail_recovery");
+        oracle.check_step_invariants(world)?;
+
+        // D2e: VFS `StorageFaultKind::SilentPageBitFlip` (silent disk corruption on B-tree page
+        //      read -> immediate `SQLITE_CORRUPT` surfacing without returning corrupted state,
+        //      followed by clean recovery after fault clear and page-cache flush).
+        world.heal_and_quiesce(15_000)?;
+        let pre_bitflip_digest = SyncDurabilityOracle::storage_canonical_digest(&remote_a_db)?;
+        let bitflip_armed_before = faults.bitflip_armed_count();
+        let bitflip_fired_before = faults.bitflip_fired_count();
+        let triggers_before_bitflip = faults.triggered_count();
+        let bitflip_mark = canban_types::check_mark("storage.vfs_silent_page_bitflip");
+        world.inject_storage_silent_page_bitflip("remote-a")?;
+        let bitflip_err = match world.client_call(
+            "card.get",
+            json!({ "card_id": cid_a }),
+            Some(&pid),
+        ) {
+            Ok(val) => anyhow::bail!(
+                "SilentPageBitFlip was swallowed or returned corrupted state on card.get, got Ok({val}); armed={} fired={}",
+                faults.bitflip_armed_count(),
+                faults.bitflip_fired_count()
+            ),
+            Err(err) => err,
+        };
+        let bitflip_err_text = format!("{bitflip_err:#}");
+        let bitflip_err_lower = bitflip_err_text.to_ascii_lowercase();
+        ensure!(
+            bitflip_err_lower.contains("malformed")
+                || bitflip_err_lower.contains("corrupt")
+                || bitflip_err_text.contains("DatabaseCorrupt")
+                || bitflip_err_text.contains("SQLITE_CORRUPT"),
+            "Expected SQLITE_CORRUPT error on SilentPageBitFlip, got: {bitflip_err_text}"
+        );
+        bitflip_mark.expect_hit().map_err(anyhow::Error::msg)?;
+        ensure!(
+            faults.bitflip_armed_count() == bitflip_armed_before + 1
+                && faults.bitflip_fired_count() == bitflip_fired_before + 1
+                && faults.triggered_count() == triggers_before_bitflip + 1,
+            "Expected non-vacuous SilentPageBitFlip telemetry counters to increment"
+        );
+        world.clear_storage_faults();
+        InvariantOracle::check_sqlite_integrity(world)?;
+        oracle.sync.verify_storage_canonical_digest_preserved(
+            world,
+            "remote-a",
+            pre_bitflip_digest,
+            "post-silent-page-bitflip-recovery",
+        )?;
+
+        let recovered_card_a =
+            world.client_call("card.get", json!({ "card_id": cid_a }), Some(&pid))?;
+        ensure!(
+            recovered_card_a["id"]
+                .as_str()
+                .is_some_and(|id| unqualified_entity_id(id) == raw_cid_a)
+                && recovered_card_a["title"].as_str() == Some(card_a_title.as_str()),
+            "Post-SilentPageBitFlip card.get did not recover cleanly: {recovered_card_a}"
+        );
+        let post_bitflip_comment = format!("Post-SilentPageBitFlip recovery write seed={seed}");
+        let _ = world.client_call(
+            "comment.add",
+            json!({
+                "card_id": cid_a,
+                "body": post_bitflip_comment,
+                "request_key": format!("post-bitflip-write-{seed}"),
+            }),
+            Some(&pid),
+        )?;
+        oracle.record_committed_comment("remote-a", &raw_cid_a, post_bitflip_comment);
+        InvariantOracle::check_sqlite_integrity(world)?;
+        world.hit("storage.fault_silent_page_bitflip_recovery");
+        oracle.check_step_invariants(world)?;
+
         // D3: Corrupt `.outbox.json`, snapshot cache, and `hosts.json` crash reload on
         //     secondary client `"ui-client-2"` -> clean recovery without panic or stuck client!
         world.heal_and_quiesce(15_000)?;
