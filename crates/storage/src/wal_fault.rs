@@ -151,7 +151,11 @@ impl ReadFaultHooks {
                 methods,
             });
         }
-        self.active.store(!entries.is_empty(), Ordering::Release);
+        let is_active = !entries.is_empty();
+        self.active.store(is_active, Ordering::Release);
+        if is_active {
+            canban_types::dst_mark!("storage.wal_vfs_read_hook_armed");
+        }
     }
 
     /// Restores native SQLite `pMethods` on all open hooked files and drops the wrapper tables.
@@ -331,7 +335,11 @@ pub(super) fn commit_with_write_error(
     unsafe { (*file).pMethods = ptr::from_ref(&methods).cast() };
     let _restore = RestoreMethods { file, original };
     let result = tx.execute_batch("COMMIT");
-    Ok((result, methods.fired.get()))
+    let fired = methods.fired.get();
+    if fired {
+        canban_types::dst_mark!("storage.wal_vfs_write_error_fired");
+    }
+    Ok((result, fired))
 }
 
 /// Ask SQLite to commit using a failing WAL fsync (`SQLITE_IOERR_FSYNC`) and return its real result.
@@ -368,7 +376,11 @@ pub(super) fn commit_with_fsync_error(
     unsafe { (*file).pMethods = ptr::from_ref(&methods).cast() };
     let _restore = RestoreMethods { file, original };
     let result = tx.execute_batch("COMMIT");
-    Ok((result, methods.fired.get()))
+    let fired = methods.fired.get();
+    if fired {
+        canban_types::dst_mark!("storage.wal_vfs_fsync_error_fired");
+    }
+    Ok((result, fired))
 }
 
 /// Ask SQLite to commit with a torn/partial uncommitted WAL frame write (`SQLITE_IOERR_WRITE`)
@@ -407,5 +419,9 @@ pub(super) fn commit_with_torn_wal_tail(
     unsafe { (*file).pMethods = ptr::from_ref(&methods).cast() };
     let _restore = RestoreMethods { file, original };
     let result = tx.execute_batch("COMMIT");
-    Ok((result, methods.fired.get()))
+    let fired = methods.fired.get();
+    if fired {
+        canban_types::dst_mark!("storage.wal_vfs_torn_tail_fired");
+    }
+    Ok((result, fired))
 }

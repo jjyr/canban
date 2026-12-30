@@ -28,6 +28,161 @@ pub struct StateRow {
     pub row: String,
 }
 
+/// Compact TigerBeetle `vopr --log=short`-style failure hotspot summary computed lazily on
+/// failure paths (zero overhead on passing runs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FailureHotspotSummary {
+    /// Top-5 RPC call counts per host/actor: `(host, [(method, count), ...])`.
+    pub top_rpcs_per_host: Vec<(String, Vec<(String, u64)>)>,
+    /// Top-5 `exec_cmds` command or host distribution: `(label, count)`.
+    pub top_exec_cmds: Vec<(String, u64)>,
+    /// Last-20 compact state transitions / trace events (chronological order).
+    pub last_20_events: Vec<String>,
+}
+
+impl FailureHotspotSummary {
+    pub fn is_empty(&self) -> bool {
+        self.top_rpcs_per_host.is_empty()
+            && self.top_exec_cmds.is_empty()
+            && self.last_20_events.is_empty()
+    }
+
+    pub fn format_compact(&self) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("--- Failure Hotspot Summary ---\n");
+        if !self.top_rpcs_per_host.is_empty() {
+            out.push_str("Top-5 RPCs per host:\n");
+            for (host, methods) in &self.top_rpcs_per_host {
+                let joined = methods
+                    .iter()
+                    .map(|(m, c)| format!("{m}={c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!("  {host}: {joined}\n"));
+            }
+        }
+        if !self.top_exec_cmds.is_empty() {
+            let joined = self
+                .top_exec_cmds
+                .iter()
+                .map(|(cmd, c)| format!("{cmd}={c}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("Top-5 exec_cmds: {joined}\n"));
+        }
+        if !self.last_20_events.is_empty() {
+            out.push_str(&format!(
+                "Last-{} compact events:\n",
+                self.last_20_events.len()
+            ));
+            for ev in &self.last_20_events {
+                out.push_str(&format!("  {ev}\n"));
+            }
+        }
+        out
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut rpcs_obj = serde_json::Map::new();
+        for (host, methods) in &self.top_rpcs_per_host {
+            let rows: Vec<serde_json::Value> = methods
+                .iter()
+                .map(|(m, c)| serde_json::json!({ "method": m, "count": c }))
+                .collect();
+            rpcs_obj.insert(host.clone(), serde_json::Value::Array(rows));
+        }
+        let exec_rows: Vec<serde_json::Value> = self
+            .top_exec_cmds
+            .iter()
+            .map(|(cmd, c)| serde_json::json!({ "command": cmd, "count": c }))
+            .collect();
+        serde_json::json!({
+            "top_rpcs_per_host": rpcs_obj,
+            "top_exec_cmds": exec_rows,
+            "last_20_events": self.last_20_events,
+        })
+    }
+
+    /// Parses a [`FailureHotspotSummary`] out of a formatted DST failure string produced by
+    /// [`EventTrace::format_failure_with_state`], returning `None` if no hotspot section is found.
+    pub fn parse_from_error(err: &str) -> Option<Self> {
+        let marker = "--- Failure Hotspot Summary ---\n";
+        let start = err.find(marker)? + marker.len();
+        let rest = &err[start..];
+        let mut summary = Self::default();
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Section {
+            None,
+            Rpcs,
+            Events,
+        }
+        let mut section = Section::None;
+        for line in rest.lines() {
+            if line.starts_with("--- ") {
+                break;
+            }
+            if line == "Top-5 RPCs per host:" {
+                section = Section::Rpcs;
+                continue;
+            }
+            if let Some(items) = line.strip_prefix("Top-5 exec_cmds: ") {
+                section = Section::None;
+                for token in items.split(", ") {
+                    if let Some((cmd, cnt)) = token.rsplit_once('=')
+                        && let Ok(n) = cnt.trim().parse::<u64>()
+                    {
+                        summary.top_exec_cmds.push((cmd.trim().to_owned(), n));
+                    }
+                }
+                continue;
+            }
+            if line.starts_with("Last-") && line.ends_with(" compact events:") {
+                section = Section::Events;
+                continue;
+            }
+            match section {
+                Section::Rpcs => {
+                    if let Some(trimmed) = line.strip_prefix("  ")
+                        && let Some((host, items)) = trimmed.split_once(": ")
+                    {
+                        let mut methods = Vec::new();
+                        for token in items.split(", ") {
+                            if let Some((m, cnt)) = token.rsplit_once('=')
+                                && let Ok(n) = cnt.trim().parse::<u64>()
+                            {
+                                methods.push((m.trim().to_owned(), n));
+                            }
+                        }
+                        if !methods.is_empty() {
+                            summary.top_rpcs_per_host.push((host.to_owned(), methods));
+                        }
+                    }
+                }
+                Section::Events => {
+                    if let Some(ev) = line.strip_prefix("  ") {
+                        summary.last_20_events.push(ev.to_owned());
+                    }
+                }
+                Section::None => {}
+            }
+        }
+        (!summary.is_empty()).then_some(summary)
+    }
+}
+
+fn truncate_compact_detail(detail: &str, max_chars: usize) -> String {
+    let single_line = detail.replace('\n', " ");
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let mut out: String = single_line.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EventTrace {
     seed: u64,
@@ -242,6 +397,108 @@ impl EventTrace {
         self.format_failure_with_state(reason, None)
     }
 
+    /// Computes a compact TigerBeetle `vopr --log=short`-style [`FailureHotspotSummary`]
+    /// from the buffered trace entries and optional state summary. Invoked only on failure
+    /// paths so passing runs incur zero extra allocations or bookkeeping.
+    pub fn hotspot_summary(&self, state_summary: Option<&str>) -> FailureHotspotSummary {
+        let mut rpcs_by_host: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        let mut exec_counts: BTreeMap<String, u64> = BTreeMap::new();
+
+        for e in self.head_entries.iter().chain(self.tail_entries.iter()) {
+            if e.category.ends_with(".rpc")
+                || e.category == "client.spawn"
+                || e.category == "client.all"
+            {
+                let host = if e.actor.is_empty() {
+                    "global"
+                } else {
+                    e.actor.as_str()
+                };
+                let method = e
+                    .detail
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(e.detail.as_str());
+                if !method.is_empty() {
+                    *rpcs_by_host
+                        .entry(host.to_owned())
+                        .or_default()
+                        .entry(method.to_owned())
+                        .or_insert(0) += 1;
+                }
+            } else if e.category.starts_with("exec.")
+                || e.category == "cmd"
+                || e.category == "shell"
+            {
+                let cmd = e
+                    .detail
+                    .split_whitespace()
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(e.category);
+                *exec_counts.entry(cmd.to_owned()).or_insert(0) += 1;
+            }
+        }
+
+        if let Some(summary) = state_summary {
+            for line in summary.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("server[")
+                    && let Some((host, tail)) = rest.split_once("]:")
+                    && let Some(idx) = tail.find("exec_cmds=")
+                {
+                    let val_str = &tail[idx + "exec_cmds=".len()..];
+                    let digits = val_str.split_whitespace().next().unwrap_or("");
+                    if let Ok(n) = digits.parse::<u64>()
+                        && n > 0
+                    {
+                        *exec_counts.entry(format!("server[{host}]")).or_insert(0) += n;
+                    }
+                }
+            }
+        }
+
+        let top_rpcs_per_host = rpcs_by_host
+            .into_iter()
+            .map(|(host, counts)| {
+                let mut rows: Vec<(String, u64)> = counts.into_iter().collect();
+                rows.sort_by(|(ma, ca), (mb, cb)| cb.cmp(ca).then_with(|| ma.cmp(mb)));
+                rows.truncate(5);
+                (host, rows)
+            })
+            .collect();
+
+        let mut top_exec_cmds: Vec<(String, u64)> = exec_counts.into_iter().collect();
+        top_exec_cmds.sort_by(|(ca, na), (cb, nb)| nb.cmp(na).then_with(|| ca.cmp(cb)));
+        top_exec_cmds.truncate(5);
+
+        let all_entries = self.entries();
+        let tail_start = all_entries.len().saturating_sub(20);
+        let last_20_events = all_entries[tail_start..]
+            .iter()
+            .map(|e| {
+                let detail = truncate_compact_detail(&e.detail, 96);
+                if e.actor.is_empty() {
+                    format!(
+                        "s{:05} +{}ms {} {}",
+                        e.step, e.virtual_ms, e.category, detail
+                    )
+                } else {
+                    format!(
+                        "s{:05} +{}ms [{}] {} {}",
+                        e.step, e.virtual_ms, e.actor, e.category, detail
+                    )
+                }
+            })
+            .collect();
+
+        FailureHotspotSummary {
+            top_rpcs_per_host,
+            top_exec_cmds,
+            last_20_events,
+        }
+    }
+
     fn push_formatted_entry(out: &mut String, e: &TraceEntry) {
         if e.actor.is_empty() {
             out.push_str(&format!(
@@ -308,6 +565,10 @@ impl EventTrace {
                     row.row, row.step, row.tag
                 ));
             }
+        }
+        let hotspots = self.hotspot_summary(state_summary);
+        if !hotspots.is_empty() {
+            out.push_str(&hotspots.format_compact());
         }
         let shown = self.head_entries.len() + self.tail_entries.len();
         let omitted = self.omitted_entries();
