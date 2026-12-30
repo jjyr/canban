@@ -1904,14 +1904,14 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
             // Only select `StorageFsyncError` on full-durability seeds (`PRAGMA synchronous = FULL`)
             // so WAL `xSync` is guaranteed to execute and never produces a vacuous fault.
             let kind = if profile.is_full_durability() {
-                match grey_fault_prng.index(9) {
-                    0 | 1 => GreyFaultKind::StorageFsyncError,
-                    2 => GreyFaultKind::StorageReadError,
-                    3 => GreyFaultKind::StorageTornWalTail,
-                    4 => GreyFaultKind::StorageSilentPageBitFlip,
-                    5 => GreyFaultKind::CellularBandwidthCap,
-                    6 => GreyFaultKind::TransientPathClog,
-                    7 => GreyFaultKind::NetCorruptByte,
+                match grey_fault_prng.index(11) {
+                    0..=3 => GreyFaultKind::StorageFsyncError,
+                    4 => GreyFaultKind::StorageReadError,
+                    5 => GreyFaultKind::StorageTornWalTail,
+                    6 => GreyFaultKind::StorageSilentPageBitFlip,
+                    7 => GreyFaultKind::CellularBandwidthCap,
+                    8 => GreyFaultKind::TransientPathClog,
+                    9 => GreyFaultKind::NetCorruptByte,
                     _ => GreyFaultKind::NetDuplicateFrame,
                 }
             } else {
