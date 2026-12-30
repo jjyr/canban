@@ -3172,9 +3172,7 @@ impl ChaosRunner<'_> {
     /// Defensively clears all active grey-failure injectors (storage faults and stream
     /// `bandwidth_cap` / `path_clog` policies) across all hosts.
     pub(super) fn clear_grey_faults(&self, world: &mut SimWorld) {
-        for h in world.servers.values() {
-            h.storage_faults.clear();
-        }
+        world.clear_storage_faults();
         for r in &self.core.remotes {
             world.stream_fault_policy().heal_host(r);
         }
@@ -3542,6 +3540,352 @@ impl ChaosRunner<'_> {
                         world,
                         ChaosErrCheck {
                             op: "grey_fault.read_recovery",
+                            domain: ChaosOpDomain::StorageProbe,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&host),
+                            extra: ChaosActiveFaults::default(),
+                        },
+                    )?;
+                }
+            }
+
+            GreyFaultKind::StorageTornWalTail => {
+                let picked = (0..self.core.host_projects.len()).find_map(|offset| {
+                    let (h, p) = &self.core.host_projects
+                        [(host_idx + offset) % self.core.host_projects.len()];
+                    let sn = server_key(h);
+                    let reachable = world.server(sn).is_some()
+                        && (h == "local"
+                            || (!self.faults.partitioned_remotes.contains(h)
+                                && !self.faults.auth.is_host_revoked(h)
+                                && host_is_connected(world, PRIMARY_CLIENT, h)));
+                    reachable.then(|| (h.clone(), p.clone()))
+                });
+                let Some((host, pid)) = picked else {
+                    return Ok(());
+                };
+                if world
+                    .client_call(
+                        "card.list",
+                        json!({ "project_id": pid, "limit": 1 }),
+                        Some(&pid),
+                    )
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                let srv_name = server_key(&host).to_owned();
+                let Some(faults) = world.storage_faults(&srv_name).map(Arc::clone) else {
+                    return Ok(());
+                };
+
+                let mut surfaced_err = false;
+                let mut fired_any = false;
+                let mut last_req_key = String::new();
+                let mut last_title = String::new();
+                let mut last_params = json!({});
+                for attempt in 0..2u32 {
+                    let pre_fired = faults.torn_wal_tail_fired_count();
+                    let req_key = format!("chaos-gf-torn-wal-{seed}-{tag}-{attempt}");
+                    let title = format!("GF TornWal Card #{tag}-{attempt}");
+                    let params = canban_ui::with_ui_projection(
+                        "card.create",
+                        json!({
+                            "project_id": pid,
+                            "title": title,
+                            "body": format!("gf-torn-wal-{seed}-{tag}-{attempt}"),
+                            "request_key": req_key,
+                        }),
+                    );
+
+                    world.inject_storage_torn_wal_tail(&host)?;
+                    let mut res = world.client_call("card.create", params.clone(), Some(&pid));
+                    if faults.torn_wal_tail_fired_count() == pre_fired && res.is_err() {
+                        world.advance(Duration::from_millis(100))?;
+                        res = world.client_call("card.create", params.clone(), Some(&pid));
+                    }
+                    faults.clear();
+
+                    if faults.torn_wal_tail_fired_count() > pre_fired {
+                        fired_any = true;
+                        match res {
+                            Ok(val) => {
+                                let acked = !is_offline_queued(&val);
+                                if attempt == 0
+                                    && acked
+                                    && let Some(cid) = val["id"].as_str()
+                                {
+                                    self.oracle.observe_write_receipt(
+                                        PRIMARY_CLIENT,
+                                        &host,
+                                        &val,
+                                    )?;
+                                    self.oracle.record_ui_write_receipt(
+                                        PRIMARY_CLIENT,
+                                        "card.create",
+                                        &host,
+                                        &val,
+                                    );
+                                    self.oracle.record_request_key_attempt_with_marker(
+                                        &srv_name,
+                                        &req_key,
+                                        "card.create",
+                                        true,
+                                        title.clone(),
+                                    );
+                                    let raw_cid = strip_host_id(cid);
+                                    if let Some(srv_card) = world
+                                        .server(&srv_name)
+                                        .and_then(|s| s.snapshot().ok())
+                                        .and_then(|snap| {
+                                            snap.cards.into_iter().find(|c| c.id == raw_cid)
+                                        })
+                                    {
+                                        self.oracle.record_committed_card(
+                                            &srv_name,
+                                            &srv_card.id,
+                                            &srv_card.project_id,
+                                            srv_card.revision,
+                                        );
+                                        let q_cid = if host == "local" {
+                                            srv_card.id
+                                        } else {
+                                            canban_types::qualify_host_id(&host, &srv_card.id)
+                                        };
+                                        self.core.cards.push(TrackedCard {
+                                            host: host.clone(),
+                                            pid: pid.clone(),
+                                            cid: q_cid,
+                                            creator: PRIMARY_CLIENT,
+                                            shared: true,
+                                        });
+                                    }
+                                    continue;
+                                }
+                                anyhow::bail!(
+                                    "GREY-FAULT VIOLATION: TornWalTail fired on `{host}` but card.create returned Ok({val})"
+                                );
+                            }
+                            Err(err) => {
+                                let msg = format!("{err:#}").to_ascii_lowercase();
+                                ensure!(
+                                    msg.contains("sqlite_ioerr_write")
+                                        || msg.contains("torn sqlite wal tail")
+                                        || msg.contains("disk i/o error"),
+                                    "GREY-FAULT VIOLATION: TornWalTail fired on `{host}` but error did not surface WAL write failure: {err:#}"
+                                );
+                                surfaced_err = true;
+                                last_req_key = req_key;
+                                last_title = title;
+                                last_params = params;
+                                break;
+                            }
+                        }
+                    } else {
+                        let _ = self.check_chaos_err(
+                            res,
+                            world,
+                            ChaosErrCheck {
+                                op: "grey_fault.torn_wal_write",
+                                domain: ChaosOpDomain::StorageProbe,
+                                client_id: Some(PRIMARY_CLIENT),
+                                target_host: Some(&host),
+                                extra: ChaosActiveFaults::storage(),
+                            },
+                        )?;
+                        break;
+                    }
+                }
+
+                if fired_any && surfaced_err {
+                    // Crash and reopen the host directly on top of the torn `-wal` tail so
+                    // SQLite's WAL recovery executes and rolls back the uncommitted tail.
+                    world.crash_server(&srv_name)?;
+                    world.advance(Duration::from_millis(120))?;
+                    world.bounce_server(&srv_name)?;
+                    if let Some(srv) = world.server(&srv_name)
+                        && let Ok(snap) = srv.snapshot()
+                    {
+                        ensure!(
+                            !snap.cards.iter().any(|c| c.title == last_title),
+                            "GREY-FAULT VIOLATION: TornWalTail recovery on `{host}` left uncommitted card `{last_title}` persisted"
+                        );
+                    }
+                    InvariantOracle::check_sqlite_integrity(world)?;
+                    world.hit("chaos.grey_fault.torn_wal_tail");
+
+                    self.oracle.record_request_key_attempt_with_marker(
+                        &srv_name,
+                        &last_req_key,
+                        "card.create",
+                        false,
+                        last_title.clone(),
+                    );
+                    let retry_res = self.check_chaos_err(
+                        world.client_call("card.create", last_params, Some(&pid)),
+                        world,
+                        ChaosErrCheck {
+                            op: "grey_fault.torn_wal_retry",
+                            domain: ChaosOpDomain::StorageProbe,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&host),
+                            extra: ChaosActiveFaults::default(),
+                        },
+                    )?;
+                    if let Some(val) = retry_res {
+                        let acked = !is_offline_queued(&val);
+                        if let Some(cid) = val["id"].as_str() {
+                            if acked {
+                                self.oracle
+                                    .observe_write_receipt(PRIMARY_CLIENT, &host, &val)?;
+                                self.oracle.record_ui_write_receipt(
+                                    PRIMARY_CLIENT,
+                                    "card.create",
+                                    &host,
+                                    &val,
+                                );
+                            }
+                            self.oracle.record_request_key_attempt_with_marker(
+                                &srv_name,
+                                &last_req_key,
+                                "card.create",
+                                acked,
+                                last_title,
+                            );
+                            let raw_cid = strip_host_id(cid);
+                            if let Some(srv_card) = world
+                                .server(&srv_name)
+                                .and_then(|s| s.snapshot().ok())
+                                .and_then(|snap| snap.cards.into_iter().find(|c| c.id == raw_cid))
+                            {
+                                self.oracle.record_committed_card(
+                                    &srv_name,
+                                    &srv_card.id,
+                                    &srv_card.project_id,
+                                    srv_card.revision,
+                                );
+                                let q_cid = if host == "local" {
+                                    srv_card.id
+                                } else {
+                                    canban_types::qualify_host_id(&host, &srv_card.id)
+                                };
+                                self.core.cards.push(TrackedCard {
+                                    host: host.clone(),
+                                    pid: pid.clone(),
+                                    cid: q_cid,
+                                    creator: PRIMARY_CLIENT,
+                                    shared: true,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            GreyFaultKind::StorageSilentPageBitFlip => {
+                let picked = (0..self.core.host_projects.len()).find_map(|offset| {
+                    let (h, p) = &self.core.host_projects
+                        [(host_idx + offset) % self.core.host_projects.len()];
+                    let sn = server_key(h);
+                    let reachable = world.server(sn).is_some()
+                        && (h == "local"
+                            || (!self.faults.partitioned_remotes.contains(h)
+                                && !self.faults.auth.is_host_revoked(h)
+                                && host_is_connected(world, PRIMARY_CLIENT, h)));
+                    reachable.then(|| (h.clone(), p.clone()))
+                });
+                let Some((host, pid)) = picked else {
+                    return Ok(());
+                };
+                if world
+                    .client_call(
+                        "card.list",
+                        json!({ "project_id": pid, "limit": 1 }),
+                        Some(&pid),
+                    )
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                let srv_name = server_key(&host).to_owned();
+                let Some(faults) = world.storage_faults(&srv_name).map(Arc::clone) else {
+                    return Ok(());
+                };
+                let host_cards: Vec<&TrackedCard> = self
+                    .core
+                    .cards
+                    .iter()
+                    .filter(|c| {
+                        c.shared && c.host == host && !self.core.archived_cards.contains(&c.cid)
+                    })
+                    .collect();
+                let (method, params) = if tag.is_multiple_of(2) && !host_cards.is_empty() {
+                    let cid = host_cards[card_pick % host_cards.len()].cid.clone();
+                    ("card.get", json!({ "card_id": cid }))
+                } else {
+                    ("project.list", json!({}))
+                };
+
+                let mut surfaced_err = false;
+                for attempt in 0..3u32 {
+                    let pre_fired = faults.bitflip_fired_count();
+                    world.inject_storage_silent_page_bitflip(&host)?;
+                    let mut res = world.client_call(method, params.clone(), Some(&pid));
+                    if faults.bitflip_fired_count() == pre_fired && res.is_err() {
+                        world.advance(Duration::from_millis(100))?;
+                        res = world.client_call(method, params.clone(), Some(&pid));
+                    }
+                    faults.clear();
+
+                    if faults.bitflip_fired_count() > pre_fired {
+                        match res {
+                            Ok(val) => {
+                                if attempt < 2 {
+                                    continue;
+                                }
+                                anyhow::bail!(
+                                    "GREY-FAULT VIOLATION: SilentPageBitFlip fired on `{host}` during `{method}` across 3 attempts but RPC returned Ok({val})"
+                                );
+                            }
+                            Err(err) => {
+                                let msg = format!("{err:#}").to_ascii_lowercase();
+                                ensure!(
+                                    msg.contains("malformed")
+                                        || msg.contains("corrupt")
+                                        || msg.contains("databasecorrupt")
+                                        || msg.contains("sqlite_corrupt"),
+                                    "GREY-FAULT VIOLATION: SilentPageBitFlip fired on `{host}` during `{method}` but error did not surface SQLITE_CORRUPT: {err:#}"
+                                );
+                                surfaced_err = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        let _ = self.check_chaos_err(
+                            res,
+                            world,
+                            ChaosErrCheck {
+                                op: "grey_fault.bitflip_probe",
+                                domain: ChaosOpDomain::StorageProbe,
+                                client_id: Some(PRIMARY_CLIENT),
+                                target_host: Some(&host),
+                                extra: ChaosActiveFaults::storage(),
+                            },
+                        )?;
+                        break;
+                    }
+                }
+
+                if surfaced_err {
+                    InvariantOracle::check_sqlite_integrity(world)?;
+                    world.hit("chaos.grey_fault.silent_page_bitflip");
+
+                    // Verify clean read recovery once the fault is cleared and page cache flushed.
+                    let _ = self.check_chaos_err(
+                        world.client_call(method, params, Some(&pid)),
+                        world,
+                        ChaosErrCheck {
+                            op: "grey_fault.bitflip_recovery",
                             domain: ChaosOpDomain::StorageProbe,
                             client_id: Some(PRIMARY_CLIENT),
                             target_host: Some(&host),

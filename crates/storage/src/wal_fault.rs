@@ -1,6 +1,6 @@
 //! Connection-scoped fault injection at the SQLite VFS / WAL file boundary.
 
-use crate::StorageFaultInjector;
+use crate::{StorageFaultInjector, StorageFaultKind};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, Transaction, ffi};
 use std::{
@@ -22,6 +22,13 @@ struct WriteFaultMethods {
 #[repr(C)]
 struct FsyncFaultMethods {
     sqlite: ffi::sqlite3_io_methods,
+    fired: Cell<bool>,
+}
+
+#[repr(C)]
+struct TornWalTailMethods {
+    sqlite: ffi::sqlite3_io_methods,
+    original: *const ffi::sqlite3_io_methods,
     fired: Cell<bool>,
 }
 
@@ -75,11 +82,14 @@ impl ReadFaultHooks {
     }
 
     /// Ensures SQLite VFS `xRead` hooks are installed on the connection's main database and WAL
-    /// files whenever `injector` has pending `ReadError` faults, and flushes SQLite's page cache
-    /// so the upcoming read reaches `xRead`. When no read fault is pending, restores any
-    /// previously installed hooks with a single atomic fast-path check.
+    /// files whenever `injector` has pending read faults (`ReadError` or `SilentPageBitFlip`),
+    /// and flushes SQLite's page cache so the upcoming read reaches `xRead`. When no read fault
+    /// is pending, flushes any tainted page cache after a prior bitflip and restores native hooks.
     pub(super) fn arm_if_pending(&self, conn: &Connection, injector: &Arc<StorageFaultInjector>) {
         if !injector.has_pending_read_fault() {
+            if injector.take_page_cache_flush() {
+                release_page_cache(conn);
+            }
             if self.active.load(Ordering::Acquire) {
                 self.restore_all();
             }
@@ -88,10 +98,8 @@ impl ReadFaultHooks {
 
         // Flush clean pages from SQLite's connection page cache so the next SELECT must read
         // from the main DB or WAL file via `xRead` instead of serving purely from RAM.
-        // SAFETY: `conn` is a valid, exclusively-accessed SQLite connection.
-        unsafe {
-            ffi::sqlite3_db_release_memory(conn.handle());
-        }
+        let _ = injector.take_page_cache_flush();
+        release_page_cache(conn);
 
         let mut entries = self.entries.lock().unwrap();
         entries.retain(|entry| !entry.closed.load(Ordering::Acquire));
@@ -174,6 +182,14 @@ impl Drop for ReadFaultHooks {
     }
 }
 
+/// Evicts clean cached pages from SQLite's connection page cache.
+pub(super) fn release_page_cache(conn: &Connection) {
+    // SAFETY: `conn` is a valid, exclusively-accessed SQLite connection.
+    unsafe {
+        ffi::sqlite3_db_release_memory(conn.handle());
+    }
+}
+
 unsafe extern "C" fn fail_write(
     file: *mut ffi::sqlite3_file,
     _data: *const c_void,
@@ -198,6 +214,30 @@ unsafe extern "C" fn fail_sync(
     ffi::SQLITE_IOERR_FSYNC
 }
 
+unsafe extern "C" fn torn_wal_write(
+    file: *mut ffi::sqlite3_file,
+    data: *const c_void,
+    size: std::ffi::c_int,
+    offset: ffi::sqlite3_int64,
+) -> std::ffi::c_int {
+    // SAFETY: only TornWalTailMethods contains this callback. Its first field is the
+    // installed methods table, and this connection invokes it synchronously.
+    let methods = unsafe { &*(*file).pMethods.cast::<TornWalTailMethods>() };
+    let Some(orig_write) = (unsafe { (*methods.original).xWrite }) else {
+        return ffi::SQLITE_IOERR_WRITE;
+    };
+    // Let the 32-byte WAL header and 24-byte WAL frame header write cleanly, then tear the
+    // first full page payload write (`size > 32`) in half so partial uncommitted tail bytes
+    // are physically written to `-wal` before returning `SQLITE_IOERR_WRITE`.
+    if !methods.fired.get() && size > 32 && !data.is_null() {
+        let torn_len = (size / 2).max(1);
+        let _ = unsafe { orig_write(file, data, torn_len, offset) };
+        methods.fired.set(true);
+        return ffi::SQLITE_IOERR_WRITE;
+    }
+    unsafe { orig_write(file, data, size, offset) }
+}
+
 unsafe extern "C" fn intercept_read(
     file: *mut ffi::sqlite3_file,
     buf: *mut c_void,
@@ -207,13 +247,39 @@ unsafe extern "C" fn intercept_read(
     // SAFETY: only ReadFaultMethods contains this callback. Its first field is the
     // installed methods table, and this connection invokes it synchronously.
     let methods = unsafe { &*(*file).pMethods.cast::<ReadFaultMethods>() };
-    if methods.injector.take_read_fault() {
-        return ffi::SQLITE_IOERR_READ;
-    }
     let Some(orig_read) = (unsafe { (*methods.original).xRead }) else {
         return ffi::SQLITE_IOERR_READ;
     };
-    unsafe { orig_read(file, buf, amt, offset) }
+    match methods.injector.peek_read_fault_kind() {
+        Some(StorageFaultKind::ReadError) => {
+            if methods.injector.take_read_error_fault() {
+                return ffi::SQLITE_IOERR_READ;
+            }
+            unsafe { orig_read(file, buf, amt, offset) }
+        }
+        Some(StorageFaultKind::SilentPageBitFlip) => {
+            let rc = unsafe { orig_read(file, buf, amt, offset) };
+            if rc == ffi::SQLITE_OK && !buf.is_null() && amt >= 512 {
+                // SAFETY: `orig_read` succeeded for `amt` bytes into `buf`.
+                let slice =
+                    unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), amt as usize) };
+                // Skip Page 1 (`sqlite_schema` / 100-byte DB header), which SQLite may read
+                // purely to inspect the file change counter without invoking `btreeInitPage`.
+                // Target non-Page-1 table/index B-tree pages (valid page type flags 0x02, 0x05,
+                // 0x0a, 0x0d): flipping bit 0 produces an invalid flag (0x03, 0x04, 0x0b, 0x0c)
+                // that SQLite's B-tree layer deterministically detects as `SQLITE_CORRUPT`.
+                let is_page_one = slice.len() >= 16 && &slice[..16] == b"SQLite format 3\0";
+                if !is_page_one
+                    && matches!(slice[0], 0x02 | 0x05 | 0x0a | 0x0d)
+                    && methods.injector.take_silent_page_bitflip_fault()
+                {
+                    slice[0] ^= 0x01;
+                }
+            }
+            rc
+        }
+        _ => unsafe { orig_read(file, buf, amt, offset) },
+    }
 }
 
 unsafe extern "C" fn intercept_close(file: *mut ffi::sqlite3_file) -> std::ffi::c_int {
@@ -297,6 +363,45 @@ pub(super) fn commit_with_fsync_error(
         fired: Cell::new(false),
     };
     methods.sqlite.xSync = Some(fail_sync);
+    // SAFETY: only this connection can use this file. RestoreMethods restores the original
+    // pointer before the stack-local method table dies or the transaction rolls back.
+    unsafe { (*file).pMethods = ptr::from_ref(&methods).cast() };
+    let _restore = RestoreMethods { file, original };
+    let result = tx.execute_batch("COMMIT");
+    Ok((result, methods.fired.get()))
+}
+
+/// Ask SQLite to commit with a torn/partial uncommitted WAL frame write (`SQLITE_IOERR_WRITE`)
+/// that leaves partial tail bytes in `-wal` for subsequent crash-reopen WAL recovery.
+pub(super) fn commit_with_torn_wal_tail(
+    tx: &Transaction<'_>,
+) -> Result<(rusqlite::Result<()>, bool)> {
+    let mut file: *mut ffi::sqlite3_file = ptr::null_mut();
+    // SAFETY: the connection is open and used exclusively by Store::write_inner.
+    // JOURNAL_POINTER writes one sqlite3_file pointer for the connection's main WAL.
+    let rc = unsafe {
+        ffi::sqlite3_file_control(
+            tx.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_JOURNAL_POINTER,
+            ptr::from_mut(&mut file).cast(),
+        )
+    };
+    ensure!(
+        rc == ffi::SQLITE_OK && !file.is_null(),
+        "SQLite WAL file unavailable for torn-WAL-tail fault injection ({rc})"
+    );
+    // SAFETY: sqlite3_file_control returned the main pager's WAL file, which remains open
+    // throughout COMMIT in WAL mode. The original table has the format defined by SQLite.
+    let original = unsafe { (*file).pMethods };
+    ensure!(!original.is_null(), "SQLite WAL file has no I/O methods");
+    // SAFETY: SQLite keeps the native VFS methods table alive for this open file.
+    let mut methods = TornWalTailMethods {
+        sqlite: unsafe { *original },
+        original,
+        fired: Cell::new(false),
+    };
+    methods.sqlite.xWrite = Some(torn_wal_write);
     // SAFETY: only this connection can use this file. RestoreMethods restores the original
     // pointer before the stack-local method table dies or the transaction rolls back.
     unsafe { (*file).pMethods = ptr::from_ref(&methods).cast() };

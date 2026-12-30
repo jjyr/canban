@@ -361,6 +361,12 @@ impl SimWorld {
             StorageFaultKind::ReadError => {
                 crate::trace::record_fault_fired("fault.storage_read_error");
             }
+            StorageFaultKind::TornWalTail => {
+                crate::trace::record_fault_fired("fault.storage_torn_wal_tail");
+            }
+            StorageFaultKind::SilentPageBitFlip => {
+                crate::trace::record_fault_fired("fault.storage_silent_page_bitflip");
+            }
             StorageFaultKind::Busy
             | StorageFaultKind::IoError
             | StorageFaultKind::SlowIo { .. } => {}
@@ -437,6 +443,82 @@ impl SimWorld {
         }
         handle.storage_faults.inject_read_errors(count);
         Ok(())
+    }
+
+    /// Arms a one-shot SQLite WAL torn-tail (`TornWalTail`) fault on `host` and records
+    /// `fault.storage_torn_wal_tail` armed/fired coverage telemetry.
+    pub fn inject_storage_torn_wal_tail(&mut self, host: &str) -> Result<()> {
+        self.inject_storage_torn_wal_tails(host, 1)
+    }
+
+    /// Arms `count` consecutive SQLite WAL torn-tail (`TornWalTail`) faults on `host` and
+    /// records `fault.storage_torn_wal_tail` armed/fired coverage telemetry.
+    pub fn inject_storage_torn_wal_tails(&mut self, host: &str, count: usize) -> Result<()> {
+        let resolved = self.resolve_server_name(host).to_owned();
+        if !self.servers.contains_key(&resolved) {
+            bail!("Unknown server host '{host}'");
+        }
+        self.trace.record_actor(
+            self.step_count(),
+            self.elapsed_ms(),
+            &resolved,
+            "fault.torn_wal_tail",
+            format!("count={count}"),
+        );
+        let handle = self
+            .servers
+            .get(&resolved)
+            .with_context(|| format!("Unknown server host '{host}'"))?;
+        Self::install_storage_grey_fault_observer(&handle.storage_faults);
+        for _ in 0..count {
+            crate::trace::record_fault_armed("fault.storage_torn_wal_tail");
+        }
+        handle.storage_faults.inject_torn_wal_tails(count);
+        Ok(())
+    }
+
+    /// Arms a one-shot SQLite B-tree page bitflip (`SilentPageBitFlip`) fault on `host` and
+    /// records `fault.storage_silent_page_bitflip` armed/fired coverage telemetry.
+    pub fn inject_storage_silent_page_bitflip(&mut self, host: &str) -> Result<()> {
+        self.inject_storage_silent_page_bitflips(host, 1)
+    }
+
+    /// Arms `count` consecutive SQLite B-tree page bitflip (`SilentPageBitFlip`) faults on `host`
+    /// and records `fault.storage_silent_page_bitflip` armed/fired coverage telemetry.
+    pub fn inject_storage_silent_page_bitflips(&mut self, host: &str, count: usize) -> Result<()> {
+        let resolved = self.resolve_server_name(host).to_owned();
+        if !self.servers.contains_key(&resolved) {
+            bail!("Unknown server host '{host}'");
+        }
+        // Record and flush any diagnostic state row BEFORE arming `SilentPageBitFlip` so
+        // `step_once` does not consume the armed bitflip via `server.snapshot()`.
+        self.trace.record_actor(
+            self.step_count(),
+            self.elapsed_ms(),
+            &resolved,
+            "fault.silent_bitflip",
+            format!("count={count}"),
+        );
+        if let Some(tag) = self.trace.take_pending_state_row_tag() {
+            self.record_state_row(tag);
+        }
+        let handle = self
+            .servers
+            .get(&resolved)
+            .with_context(|| format!("Unknown server host '{host}'"))?;
+        Self::install_storage_grey_fault_observer(&handle.storage_faults);
+        for _ in 0..count {
+            crate::trace::record_fault_armed("fault.storage_silent_page_bitflip");
+        }
+        handle.storage_faults.inject_silent_page_bitflips(count);
+        Ok(())
+    }
+
+    /// Clears all pending storage faults across every simulated server host.
+    pub fn clear_storage_faults(&mut self) {
+        for handle in self.servers.values() {
+            handle.storage_faults.clear();
+        }
     }
 
     /// Returns `true` while `name` is under a process-level freeze.

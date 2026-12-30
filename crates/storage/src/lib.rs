@@ -283,6 +283,12 @@ pub enum StorageFaultKind {
     FsyncError,
     /// Fails a SQLite VFS read (`xRead`) with `SQLITE_IOERR_READ`.
     ReadError,
+    /// Writes a partial/truncated uncommitted WAL frame payload to `-wal` during commit and
+    /// fails with `SQLITE_IOERR_WRITE`, simulating power loss mid-WAL-append.
+    TornWalTail,
+    /// Flips a bit in a SQLite B-tree page header on `xRead` (returning `SQLITE_OK` with
+    /// corrupted page bytes so SQLite surfaces `SQLITE_CORRUPT`).
+    SilentPageBitFlip,
     /// Simulates a slow disk write by invoking the configured deterministic virtual-clock
     /// observer with `delay_ms` (never wall-clock sleeping) before committing.
     SlowIo { delay_ms: u64 },
@@ -298,6 +304,7 @@ struct ScheduledStorageFault {
 struct ScheduledReadFault {
     skip_reads: usize,
     remaining: usize,
+    kind: StorageFaultKind,
 }
 
 /// Thread-safe, per-[`Store`] deterministic fault injector for storage durability testing.
@@ -309,11 +316,16 @@ pub struct StorageFaultInjector {
     queue: std::sync::Mutex<std::collections::VecDeque<ScheduledStorageFault>>,
     read_queue: std::sync::Mutex<std::collections::VecDeque<ScheduledReadFault>>,
     pending_reads: std::sync::atomic::AtomicUsize,
+    needs_page_cache_flush: std::sync::atomic::AtomicBool,
     triggered: std::sync::atomic::AtomicU64,
     fsync_armed: std::sync::atomic::AtomicU64,
     fsync_fired: std::sync::atomic::AtomicU64,
     read_armed: std::sync::atomic::AtomicU64,
     read_fired: std::sync::atomic::AtomicU64,
+    torn_wal_tail_armed: std::sync::atomic::AtomicU64,
+    torn_wal_tail_fired: std::sync::atomic::AtomicU64,
+    bitflip_armed: std::sync::atomic::AtomicU64,
+    bitflip_fired: std::sync::atomic::AtomicU64,
     total_slow_io_ms: std::sync::atomic::AtomicU64,
     slow_io_observer: std::sync::Mutex<Option<SlowIoObserver>>,
     fault_observer: std::sync::Mutex<Option<FaultObserver>>,
@@ -350,6 +362,26 @@ impl std::fmt::Debug for StorageFaultInjector {
                 &self.read_fired.load(std::sync::atomic::Ordering::SeqCst),
             )
             .field(
+                "torn_wal_tail_armed",
+                &self
+                    .torn_wal_tail_armed
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .field(
+                "torn_wal_tail_fired",
+                &self
+                    .torn_wal_tail_fired
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .field(
+                "bitflip_armed",
+                &self.bitflip_armed.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .field(
+                "bitflip_fired",
+                &self.bitflip_fired.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .field(
                 "total_slow_io_ms",
                 &self
                     .total_slow_io_ms
@@ -384,25 +416,33 @@ impl StorageFaultInjector {
     }
 
     /// Schedule `kind` to trigger on the very next matching operation (write transaction, or
-    /// SQLite VFS read for [`StorageFaultKind::ReadError`]).
+    /// SQLite VFS read for [`StorageFaultKind::ReadError`] / [`StorageFaultKind::SilentPageBitFlip`]).
     pub fn inject_next(&self, kind: StorageFaultKind) {
-        if kind == StorageFaultKind::ReadError {
-            self.inject_after_reads(0, 1);
-        } else {
-            self.inject_after_writes(0, kind);
+        match kind {
+            StorageFaultKind::ReadError => self.inject_after_reads(0, 1),
+            StorageFaultKind::SilentPageBitFlip => self.inject_after_bitflip_reads(0, 1),
+            _ => self.inject_after_writes(0, kind),
         }
     }
 
     /// Schedule `kind` to trigger after `n` write transactions have proceeded cleanly
-    /// (`n == 0` is equivalent to [`Self::inject_next`]). For [`StorageFaultKind::ReadError`],
-    /// delegates to [`Self::inject_after_reads`].
+    /// (`n == 0` is equivalent to [`Self::inject_next`]). For read-side faults, delegates to
+    /// [`Self::inject_after_reads`] or [`Self::inject_after_bitflip_reads`].
     pub fn inject_after_writes(&self, n: usize, kind: StorageFaultKind) {
         if kind == StorageFaultKind::ReadError {
             self.inject_after_reads(n, 1);
             return;
         }
+        if kind == StorageFaultKind::SilentPageBitFlip {
+            self.inject_after_bitflip_reads(n, 1);
+            return;
+        }
         if kind == StorageFaultKind::FsyncError {
             self.fsync_armed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if kind == StorageFaultKind::TornWalTail {
+            self.torn_wal_tail_armed
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         self.queue.lock().unwrap().push_back(ScheduledStorageFault {
@@ -427,6 +467,22 @@ impl StorageFaultInjector {
         }
     }
 
+    /// Arm `count` consecutive [`StorageFaultKind::TornWalTail`] faults on upcoming write commits.
+    pub fn inject_torn_wal_tails(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.torn_wal_tail_armed
+            .fetch_add(count as u64, std::sync::atomic::Ordering::SeqCst);
+        let mut guard = self.queue.lock().unwrap();
+        for _ in 0..count {
+            guard.push_back(ScheduledStorageFault {
+                skip_writes: 0,
+                kind: StorageFaultKind::TornWalTail,
+            });
+        }
+    }
+
     /// Arm `count` consecutive [`StorageFaultKind::ReadError`] faults on upcoming SQLite `xRead`
     /// calls.
     pub fn inject_read_errors(&self, count: usize) {
@@ -446,6 +502,33 @@ impl StorageFaultInjector {
             .push_back(ScheduledReadFault {
                 skip_reads,
                 remaining: count,
+                kind: StorageFaultKind::ReadError,
+            });
+        self.pending_reads
+            .fetch_add(count, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Arm `count` consecutive [`StorageFaultKind::SilentPageBitFlip`] faults on upcoming SQLite
+    /// B-tree page `xRead` calls.
+    pub fn inject_silent_page_bitflips(&self, count: usize) {
+        self.inject_after_bitflip_reads(0, count);
+    }
+
+    /// Arm `count` [`StorageFaultKind::SilentPageBitFlip`] faults after `skip_reads` clean
+    /// B-tree page `xRead` calls.
+    pub fn inject_after_bitflip_reads(&self, skip_reads: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.bitflip_armed
+            .fetch_add(count as u64, std::sync::atomic::Ordering::SeqCst);
+        self.read_queue
+            .lock()
+            .unwrap()
+            .push_back(ScheduledReadFault {
+                skip_reads,
+                remaining: count,
+                kind: StorageFaultKind::SilentPageBitFlip,
             });
         self.pending_reads
             .fetch_add(count, std::sync::atomic::Ordering::Release);
@@ -484,6 +567,30 @@ impl StorageFaultInjector {
         self.read_fired.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Total number of [`StorageFaultKind::TornWalTail`] faults armed on this injector instance.
+    pub fn torn_wal_tail_armed_count(&self) -> u64 {
+        self.torn_wal_tail_armed
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Total number of [`StorageFaultKind::TornWalTail`] faults fired on this injector instance.
+    pub fn torn_wal_tail_fired_count(&self) -> u64 {
+        self.torn_wal_tail_fired
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Total number of [`StorageFaultKind::SilentPageBitFlip`] faults armed on this injector
+    /// instance.
+    pub fn bitflip_armed_count(&self) -> u64 {
+        self.bitflip_armed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Total number of [`StorageFaultKind::SilentPageBitFlip`] faults fired on this injector
+    /// instance.
+    pub fn bitflip_fired_count(&self) -> u64 {
+        self.bitflip_fired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Cumulative virtual slow-I/O delay (in milliseconds) observed by this injector instance.
     pub fn total_slow_io_delay_ms(&self) -> u64 {
         self.total_slow_io_ms
@@ -496,33 +603,67 @@ impl StorageFaultInjector {
             > 0
     }
 
-    pub(crate) fn take_read_fault(&self) -> bool {
+    pub(crate) fn take_page_cache_flush(&self) -> bool {
+        self.needs_page_cache_flush
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub(crate) fn peek_read_fault_kind(&self) -> Option<StorageFaultKind> {
+        if !self.has_pending_read_fault() {
+            return None;
+        }
+        self.read_queue
+            .lock()
+            .unwrap()
+            .front()
+            .map(|front| front.kind)
+    }
+
+    fn take_matching_read_fault(&self, expected: StorageFaultKind) -> bool {
         if !self.has_pending_read_fault() {
             return false;
         }
-        let fired = {
-            let mut guard = self.read_queue.lock().unwrap();
-            let Some(front) = guard.front_mut() else {
-                return false;
-            };
-            if front.skip_reads > 0 {
-                front.skip_reads -= 1;
-                false
-            } else {
-                front.remaining -= 1;
-                if front.remaining == 0 {
-                    guard.pop_front();
-                }
-                self.pending_reads
-                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                true
-            }
+        let mut guard = self.read_queue.lock().unwrap();
+        let Some(front) = guard.front_mut() else {
+            return false;
         };
+        if front.kind != expected {
+            return false;
+        }
+        if front.skip_reads > 0 {
+            front.skip_reads -= 1;
+            false
+        } else {
+            front.remaining -= 1;
+            if front.remaining == 0 {
+                guard.pop_front();
+            }
+            self.pending_reads
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            true
+        }
+    }
+
+    pub(crate) fn take_read_error_fault(&self) -> bool {
+        let fired = self.take_matching_read_fault(StorageFaultKind::ReadError);
         if fired {
             self.read_fired
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             canban_types::dst_mark!("storage.vfs_read_error");
             self.fired_kind(StorageFaultKind::ReadError);
+        }
+        fired
+    }
+
+    pub(crate) fn take_silent_page_bitflip_fault(&self) -> bool {
+        let fired = self.take_matching_read_fault(StorageFaultKind::SilentPageBitFlip);
+        if fired {
+            self.needs_page_cache_flush
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.bitflip_fired
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            canban_types::dst_mark!("storage.vfs_silent_page_bitflip");
+            self.fired_kind(StorageFaultKind::SilentPageBitFlip);
         }
         fired
     }
@@ -551,6 +692,13 @@ impl StorageFaultInjector {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         canban_types::dst_mark!("storage.vfs_fsync_error");
         self.fired_kind(StorageFaultKind::FsyncError);
+    }
+
+    fn fired_torn_wal_tail(&self) {
+        self.torn_wal_tail_fired
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        canban_types::dst_mark!("storage.vfs_torn_wal_tail");
+        self.fired_kind(StorageFaultKind::TornWalTail);
     }
 
     fn observe_slow_io(&self, delay_ms: u64) {
@@ -795,8 +943,11 @@ impl Store {
         topic: Option<&'static str>,
         f: impl FnOnce(Db<'_>) -> Result<T>,
     ) -> Result<T> {
-        if self.fault_injector.is_some() {
+        if let Some(injector) = &self.fault_injector {
             self.read_fault_hooks.restore_all();
+            if injector.take_page_cache_flush() {
+                wal_fault::release_page_cache(&self.conn);
+            }
         }
         let injected_fault = self
             .fault_injector
@@ -876,6 +1027,31 @@ impl Store {
             }
             // A no-op or `PRAGMA synchronous = OFF` commit may not reach WAL xSync.
             injector.retry_on_next_write(StorageFaultKind::FsyncError);
+            commit?;
+            drop(tx);
+            value
+        } else if let Some((injector, StorageFaultKind::TornWalTail)) = injected_fault {
+            let value = match out {
+                Ok(value) => value,
+                Err(err) => {
+                    injector.retry_on_next_write(StorageFaultKind::TornWalTail);
+                    return Err(err);
+                }
+            };
+            let (commit, fired) = wal_fault::commit_with_torn_wal_tail(&tx)?;
+            if fired {
+                anyhow::ensure!(
+                    matches!(&commit, Err(rusqlite::Error::SqliteFailure(code, _))
+                        if code.extended_code == rusqlite::ffi::SQLITE_IOERR_WRITE),
+                    "Expected SQLITE_IOERR_WRITE from torn SQLite WAL tail, got {commit:?}"
+                );
+                injector.fired_torn_wal_tail();
+                return commit
+                    .context("SQLITE_IOERR_WRITE from torn SQLite WAL tail")
+                    .map(|()| value);
+            }
+            // A no-op can commit without writing a WAL frame payload.
+            injector.retry_on_next_write(StorageFaultKind::TornWalTail);
             commit?;
             drop(tx);
             value
