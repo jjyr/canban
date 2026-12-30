@@ -39,6 +39,7 @@ pub struct NestedExternalThreadRow {
     pub title: String,
     pub platform: String,
     pub unread: u64,
+    pub has_unread_error: bool,
     pub needs_you: usize,
     pub last_message_at: u64,
     pub draft_preview: Option<String>,
@@ -63,6 +64,7 @@ pub struct BotListRow {
     pub badges: Vec<BotChannelBadge>,
     pub needs_you: usize,
     pub unread: u64,
+    pub has_unread_error: bool,
     pub preview: Option<String>,
     pub draft_preview: Option<String>,
     pub last_message_at: u64,
@@ -256,6 +258,7 @@ fn nested_threads_for_bot(
                 title,
                 platform: ext.platform.clone(),
                 unread: t.unread_count,
+                has_unread_error: t.has_unread_error,
                 needs_you,
                 last_message_at: t.last_message_at,
                 draft_preview: None,
@@ -355,6 +358,7 @@ fn project_bot_row(
         badges,
         needs_you,
         unread: primary_thread.map(|t| t.unread_count).unwrap_or(0),
+        has_unread_error: primary_thread.is_some_and(|t| t.has_unread_error),
         preview,
         draft_preview: None,
         last_message_at: primary_thread.map(|t| t.last_message_at).unwrap_or(0),
@@ -475,6 +479,7 @@ pub(crate) fn build_bots_list_with_host_runtimes(
                 badges,
                 needs_you,
                 unread: primary_thread.map(|t| t.unread_count).unwrap_or(0),
+                has_unread_error: primary_thread.is_some_and(|t| t.has_unread_error),
                 preview,
                 draft_preview: None,
                 last_message_at: primary_thread.map(|t| t.last_message_at).unwrap_or(0),
@@ -551,7 +556,11 @@ fn render_bot_row(
     state: MobileState,
 ) -> AnyElement {
     let tid = row.thread_id.clone();
-    let is_active = row.active_state.is_some_and(|st| st.is_active());
+    let is_thinking = matches!(
+        row.active_state,
+        Some(AcpSessionState::Starting | AcpSessionState::Running)
+    );
+    let waiting_acp_perm = row.active_state == Some(AcpSessionState::WaitingPermission);
     let draft_text = row
         .draft_preview
         .as_deref()
@@ -692,36 +701,6 @@ fn render_bot_row(
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .children({
-                            let waiting_perm = row
-                                .active_orchestration
-                                .as_ref()
-                                .is_some_and(|b| b.waiting_permission_count > 0);
-                            let orch_active = row
-                                .active_orchestration
-                                .as_ref()
-                                .is_some_and(|b| b.active_subagents > 0 || b.swarm_working > 0);
-                            if waiting_perm {
-                                Some(status_dot(ATTENTION))
-                            } else if is_active || orch_active {
-                                Some(super::chrome::mobile_live_dot(ACCENT))
-                            } else {
-                                None
-                            }
-                        })
-                        .children(
-                            crate::chats::orchestration::format_thread_orchestration_counter(
-                                row.active_orchestration.as_ref(),
-                            )
-                            .map(|c| {
-                                text(c)
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(11.))
-                                    .text_color(MUTED)
-                                    .tabular_nums()
-                                    .flex_shrink_0()
-                            }),
-                        )
                         .child(
                             icon_tinted(provider_icon, title_color)
                                 .w(px(15.))
@@ -738,6 +717,11 @@ fn render_bot_row(
                                 .gap_1()
                                 .child(
                                     mobile_title(row.name)
+                                        .font_weight(if row.unread > 0 {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
                                         .text_color(title_color)
                                         .truncate()
                                         .flex_shrink(1.0)
@@ -746,39 +730,64 @@ fn render_bot_row(
                                 )
                                 .children(host_suffix),
                         )
-                        .children(badges_el)
-                        .children(
-                            age_text.map(|age| mobile_footnote(age).tabular_nums().flex_shrink_0()),
-                        ),
+                        .children(badges_el),
                 )
                 .children(secondary_row),
         )
-        .child(
+        .child({
+            let waiting_perm = row
+                .active_orchestration
+                .as_ref()
+                .is_some_and(|b| b.waiting_permission_count > 0);
+            let needs_permission = row.needs_you > 0 || waiting_perm || waiting_acp_perm;
+            let orch_counter = crate::chats::orchestration::format_thread_orchestration_counter(
+                row.active_orchestration.as_ref(),
+            );
             view()
                 .flex_row()
                 .items_center()
                 .gap_1p5()
                 .flex_shrink_0()
-                .children((row.needs_you > 0).then(|| {
-                    view().px_2().py_0p5().rounded_full().bg(ACCENT_FILL).child(
-                        text(row.needs_you.to_string())
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ON_ACCENT)
-                            .tabular_nums(),
-                    )
+                .children(age_text.map(|age| mobile_footnote(age).tabular_nums().flex_shrink_0()))
+                .children(orch_counter.map(|c| {
+                    text(c)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .text_color(MUTED)
+                        .tabular_nums()
+                        .flex_shrink_0()
                 }))
-                .children((row.needs_you == 0 && row.unread > 0).then(|| {
-                    view().px_1p5().py_0p5().rounded_full().bg(INSET).child(
-                        text(row.unread.to_string())
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(TEXT)
-                            .tabular_nums(),
-                    )
-                }))
-                .child(icon_tinted(Icon::Forward, MUTED).w(px(14.)).h(px(14.))),
-        )
+                .child(
+                    view()
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .children(if row.has_unread_error {
+                            Some(
+                                icon_tinted(Icon::TriangleAlert, DANGER)
+                                    .w(px(12.5))
+                                    .h(px(12.5))
+                                    .into_element(),
+                            )
+                        } else if needs_permission {
+                            Some(
+                                icon_tinted(Icon::ShieldAlert, ATTENTION)
+                                    .w(px(12.5))
+                                    .h(px(12.5))
+                                    .into_element(),
+                            )
+                        } else if is_thinking {
+                            Some(super::chrome::mobile_live_dot(ACCENT).into_element())
+                        } else if row.unread > 0 {
+                            Some(status_dot(SUCCESS).into_element())
+                        } else {
+                            None
+                        }),
+                )
+                .child(icon_tinted(Icon::Forward, MUTED).w(px(14.)).h(px(14.)))
+        })
         .on_press(move |_: &()| {
             trigger_haptic(Haptic::Selection);
             state.push_chat(tid.clone());
@@ -792,7 +801,19 @@ fn render_nested_external_row(
     state: MobileState,
 ) -> AnyElement {
     let tid = row.thread_id.clone();
-    let is_active = row.active_state.is_some_and(|st| st.is_active());
+    let is_thinking = matches!(
+        row.active_state,
+        Some(AcpSessionState::Starting | AcpSessionState::Running)
+    );
+    let waiting_acp_perm = row.active_state == Some(AcpSessionState::WaitingPermission);
+    let waiting_perm = row
+        .active_orchestration
+        .as_ref()
+        .is_some_and(|b| b.waiting_permission_count > 0);
+    let needs_permission = row.needs_you > 0 || waiting_perm || waiting_acp_perm;
+    let orch_counter = crate::chats::orchestration::format_thread_orchestration_counter(
+        row.active_orchestration.as_ref(),
+    );
     let age_text = (row.last_message_at > 0).then(|| compact_age(now_ms, row.last_message_at));
 
     press_target()
@@ -815,7 +836,6 @@ fn render_nested_external_row(
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .children(is_active.then(|| super::chrome::mobile_live_dot(ACCENT)))
                 .child(
                     text("#")
                         .text_size(px(14.))
@@ -827,7 +847,11 @@ fn render_nested_external_row(
                 .child(
                     text(row.title)
                         .text_size(px(14.5))
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(if row.unread > 0 {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
                         .text_color(TEXT)
                         .truncate()
                         .flex_1()
@@ -862,31 +886,45 @@ fn render_nested_external_row(
                         .is_some_and(|s| !s.trim().is_empty())
                         .then(draft_badge_pill),
                 )
-                .children((row.needs_you > 0).then(|| {
+                .children(age_text.map(|age| mobile_footnote(age).tabular_nums().flex_shrink_0()))
+                .children(orch_counter.map(|c| {
+                    text(c)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .text_color(MUTED)
+                        .tabular_nums()
+                        .flex_shrink_0()
+                }))
+                .child(
                     view()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(ACCENT_FILL)
-                        .child(
-                            text(row.needs_you.to_string())
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ON_ACCENT)
-                                .tabular_nums(),
-                        )
-                }))
-                .children((row.needs_you == 0 && row.unread > 0).then(|| {
-                    view().px_1p5().py_0p5().rounded_full().bg(INSET).child(
-                        text(row.unread.to_string())
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(TEXT)
-                            .tabular_nums(),
-                    )
-                }))
-                .children(age_text.map(|age| mobile_footnote(age).tabular_nums()))
-                .child(icon_tinted(Icon::Forward, MUTED).w(px(13.)).h(px(13.))),
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .children(if row.has_unread_error {
+                            Some(
+                                icon_tinted(Icon::TriangleAlert, DANGER)
+                                    .w(px(12.5))
+                                    .h(px(12.5))
+                                    .into_element(),
+                            )
+                        } else if needs_permission {
+                            Some(
+                                icon_tinted(Icon::ShieldAlert, ATTENTION)
+                                    .w(px(12.5))
+                                    .h(px(12.5))
+                                    .into_element(),
+                            )
+                        } else if is_thinking {
+                            Some(super::chrome::mobile_live_dot(ACCENT).into_element())
+                        } else if row.unread > 0 {
+                            Some(status_dot(SUCCESS).into_element())
+                        } else {
+                            None
+                        }),
+                )
+                .child(icon_tinted(Icon::Forward, MUTED).w(px(14.)).h(px(14.))),
         )
         .on_press(move |_: &()| {
             trigger_haptic(Haptic::Selection);

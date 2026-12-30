@@ -248,12 +248,12 @@ pub fn map_agy_member_status(member: &AgyMemberRaw) -> AgentRunStatus {
         "working" => AgentRunStatus::Running,
         "mentions" | "all" | "waiting" | "idle" | "parked" => AgentRunStatus::Waiting,
         _ => {
-            if phase == "RUNNING" {
-                AgentRunStatus::Running
-            } else if !phase.is_empty() {
-                AgentRunStatus::from_str_lossy(&phase)
-            } else {
+            // `phase == "RUNNING"` indicates the member session is alive, not necessarily
+            // actively executing a turn unless `wake_mode == "working"`.
+            if phase == "RUNNING" || phase.is_empty() {
                 AgentRunStatus::Waiting
+            } else {
+                AgentRunStatus::from_str_lossy(&phase)
             }
         }
     }

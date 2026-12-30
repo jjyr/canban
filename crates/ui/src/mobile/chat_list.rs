@@ -55,6 +55,7 @@ struct ConversationRow {
     last_message_at: u64,
     created_at: u64,
     unread: u64,
+    has_unread_error: bool,
     needs_you: usize,
     active_state: Option<AcpSessionState>,
     active_orchestration: Option<canban_types::ThreadOrchestrationBadge>,
@@ -281,6 +282,7 @@ fn build_chats_list_model(
                 last_message_at: thread.last_message_at,
                 created_at: thread.created_at,
                 unread: thread.unread_count,
+                has_unread_error: thread.has_unread_error,
                 needs_you,
                 active_state,
                 active_orchestration: thread.active_orchestration.clone(),
@@ -715,20 +717,22 @@ fn conversation_row(ui: Ui, row: ConversationRow, now_ms: u64, state: MobileStat
     let tid = row.thread_id.clone();
     let tid_archive = row.thread_id.clone();
     let tid_read = row.thread_id.clone();
-    let orch_waiting_perm = row
-        .active_orchestration
-        .as_ref()
-        .is_some_and(|b| b.waiting_permission_count > 0);
     let orch_counter = crate::chats::orchestration::format_thread_orchestration_counter(
         row.active_orchestration.as_ref(),
     );
-    let is_active = row.active_state.is_some_and(|st| st.is_active()) || orch_counter.is_some();
+    let is_thinking = matches!(
+        row.active_state,
+        Some(AcpSessionState::Starting | AcpSessionState::Running)
+    );
+    let waiting_permission = row.active_state == Some(AcpSessionState::WaitingPermission);
     let effective_needs = row.needs_you.max(
         row.active_orchestration
             .as_ref()
             .map(|b| b.waiting_permission_count as usize)
             .unwrap_or(0),
     );
+    let needs_permission = effective_needs > 0 || waiting_permission;
+    let unread_emphasis = row.unread > 0;
     let draft_text = row
         .draft_preview
         .as_deref()
@@ -817,32 +821,18 @@ fn conversation_row(ui: Ui, row: ConversationRow, now_ms: u64, state: MobileStat
                         .flex_row()
                         .items_center()
                         .gap_1p5()
-                        .children(if orch_waiting_perm {
-                            Some(status_dot(ATTENTION))
-                        } else if is_active {
-                            Some(super::chrome::mobile_live_dot(ACCENT))
-                        } else {
-                            None
-                        })
-                        .children(orch_counter.map(|c| {
-                            text(c)
-                                .font_family(MONO_FONT)
-                                .text_size(px(11.))
-                                .text_color(MUTED)
-                                .tabular_nums()
-                                .flex_shrink_0()
-                        }))
                         .child(
                             text(row.title)
                                 .text_size(px(14.))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(if unread_emphasis {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
                                 .text_color(TEXT)
                                 .truncate()
                                 .flex_1()
                                 .min_w(px(0.)),
-                        )
-                        .children(
-                            age_text.map(|age| mobile_footnote(age).tabular_nums().flex_shrink_0()),
                         ),
                 )
                 .children(secondary_row),
@@ -853,33 +843,44 @@ fn conversation_row(ui: Ui, row: ConversationRow, now_ms: u64, state: MobileStat
                 .items_center()
                 .gap_1p5()
                 .flex_shrink_0()
-                .children((effective_needs > 0).then(|| {
+                .children(age_text.map(|age| mobile_footnote(age).tabular_nums().flex_shrink_0()))
+                .children(orch_counter.map(|c| {
+                    text(c)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .text_color(MUTED)
+                        .tabular_nums()
+                        .flex_shrink_0()
+                }))
+                .child(
                     view()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(if orch_waiting_perm {
-                            ATTENTION_FILL
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .children(if row.has_unread_error {
+                            Some(
+                                icon_tinted(Icon::TriangleAlert, DANGER)
+                                    .w(px(12.5))
+                                    .h(px(12.5))
+                                    .into_element(),
+                            )
+                        } else if needs_permission {
+                            Some(
+                                icon_tinted(Icon::ShieldAlert, ATTENTION)
+                                    .w(px(12.5))
+                                    .h(px(12.5))
+                                    .into_element(),
+                            )
+                        } else if is_thinking {
+                            Some(super::chrome::mobile_live_dot(ACCENT).into_element())
+                        } else if row.unread > 0 {
+                            Some(status_dot(SUCCESS).into_element())
                         } else {
-                            ACCENT_FILL
-                        })
-                        .child(
-                            text(format!("Needs You {effective_needs}"))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(ON_ACCENT)
-                                .tabular_nums(),
-                        )
-                }))
-                .children((effective_needs == 0 && row.unread > 0).then(|| {
-                    view().px_1p5().py_0p5().rounded_full().bg(INSET).child(
-                        text(row.unread.to_string())
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(TEXT)
-                            .tabular_nums(),
-                    )
-                }))
+                            None
+                        }),
+                )
                 .child(icon_tinted(Icon::Forward, MUTED).w(px(14.)).h(px(14.))),
         )
         .on_press(move |_: &()| {

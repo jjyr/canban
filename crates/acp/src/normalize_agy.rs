@@ -175,25 +175,32 @@ fn map_wire_member_status(member: &Value) -> AgentRunStatus {
     if member.get("killed").and_then(Value::as_bool) == Some(true) {
         return AgentRunStatus::Cancelled;
     }
-    if let Some(phase) = extract_str(member, &["phase", "state", "status"]) {
-        match phase.to_ascii_lowercase().as_str() {
-            "killed" | "cancelled" | "canceled" => return AgentRunStatus::Cancelled,
-            "stopped" => return AgentRunStatus::Stopped,
-            "failed" | "error" => return AgentRunStatus::Failed,
-            "completed" | "done" => return AgentRunStatus::Completed,
-            "waiting" | "mentions" | "all" => return AgentRunStatus::Waiting,
-            "working" | "running" => {}
-            other => return AgentRunStatus::from_str_lossy(other),
-        }
+    let phase = extract_str(member, &["phase", "state", "status"])
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match phase.as_str() {
+        "killed" | "cancelled" | "canceled" => return AgentRunStatus::Cancelled,
+        "stopped" => return AgentRunStatus::Stopped,
+        "failed" | "error" | "errored" => return AgentRunStatus::Failed,
+        "completed" | "done" => return AgentRunStatus::Completed,
+        "waiting" | "mentions" | "all" | "idle" | "parked" => return AgentRunStatus::Waiting,
+        "working" | "running" | "" => {}
+        other => return AgentRunStatus::from_str_lossy(other),
     }
     if let Some(wake) = extract_str(member, &["wake_mode", "wakeMode"]) {
-        match wake.to_ascii_lowercase().as_str() {
+        match wake.trim().to_ascii_lowercase().as_str() {
             "working" => return AgentRunStatus::Running,
-            "mentions" | "all" | "waiting" => return AgentRunStatus::Waiting,
+            "mentions" | "all" | "waiting" | "idle" | "parked" => return AgentRunStatus::Waiting,
             _ => {}
         }
     }
-    AgentRunStatus::Running
+    if phase == "working" {
+        AgentRunStatus::Running
+    } else {
+        // `phase == "running"` indicates the member session is alive, not necessarily
+        // actively executing a turn unless `wake_mode == "working"`.
+        AgentRunStatus::Waiting
+    }
 }
 
 fn emit_board_messages_from_value(

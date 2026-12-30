@@ -1126,6 +1126,20 @@ pub fn run(seed: u64) -> Result<u64> {
                 && list_active_thread[0].status == SwarmStatus::Active,
             "expected active swarm in thread-scoped swarm.list, got: {list_active_thread:?}"
         );
+        // Verify `ThreadOrchestrationBadge` counts ONLY non-coordinator workers (`worker-alpha` working = 1, total workers = 35; coordinator excluded).
+        let snap_after_poll = world.server(REMOTE_HOST).unwrap().snapshot()?;
+        let badge_after_poll = snap_after_poll
+            .chat_threads
+            .iter()
+            .find(|t| unqualified_entity_id(&t.id) == raw_thread_id)
+            .and_then(|t| t.active_orchestration.as_ref())
+            .context("expected active_orchestration badge on swarm thread")?;
+        ensure!(
+            badge_after_poll.swarm_working == 1 && badge_after_poll.swarm_total == 35,
+            "coordinator must be excluded from swarm_working/swarm_total (expected 1/35, got {}/{})",
+            badge_after_poll.swarm_working,
+            badge_after_poll.swarm_total
+        );
 
         let alpha_run_id = roster_1
             .iter()
@@ -2084,6 +2098,53 @@ pub fn run(seed: u64) -> Result<u64> {
                 && t2_wait_roster.len() == 1
                 && t2_wait_roster[0].status == AgentRunStatus::Waiting,
             "expected thread_2 swarm and worker to transition cleanly to Waiting: swarm={t2_wait_swarm:?} roster={t2_wait_roster:?}"
+        );
+        // Regression: a member with `phase: "RUNNING"` and omitted `wake_mode` (alive/parked,
+        // not actively executing a turn) must map to `Waiting`, never `Running`, and must not
+        // increment `swarm_working` (verified via both sidecar parser and live badge).
+        let parked_parsed = canban_runtimes::agy_swarm::parse_agy_members(
+            &json!({
+                "title": "Parked Check",
+                "members": {
+                    "coordinator": {
+                        "conversation_id": "coord-parked",
+                        "role": "coordinator",
+                        "phase": "RUNNING",
+                        "wake_mode": "working"
+                    },
+                    "worker-parked": {
+                        "conversation_id": "worker-conv-parked",
+                        "role": "worker",
+                        "phase": "RUNNING"
+                    }
+                }
+            })
+            .to_string(),
+        )?;
+        let parked_worker = parked_parsed
+            .members
+            .iter()
+            .find(|m| m.name == "worker-parked")
+            .context("worker-parked missing from parsed members")?;
+        ensure!(
+            parked_worker.status == AgentRunStatus::Waiting
+                && parked_parsed.inferred_status == SwarmStatus::Waiting,
+            "phase=RUNNING without wake_mode=working must map to Waiting (got worker={:?}, swarm={:?})",
+            parked_worker.status,
+            parked_parsed.inferred_status
+        );
+        let t2_wait_snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
+        let t2_wait_badge = t2_wait_snap
+            .chat_threads
+            .iter()
+            .find(|t| unqualified_entity_id(&t.id) == raw_thread_2_id)
+            .and_then(|t| t.active_orchestration.as_ref())
+            .context("expected active_orchestration badge on waiting thread_2")?;
+        ensure!(
+            t2_wait_badge.swarm_working == 0 && t2_wait_badge.swarm_total == 1,
+            "waiting swarm must report swarm_working=0, got {}/{}",
+            t2_wait_badge.swarm_working,
+            t2_wait_badge.swarm_total
         );
         let mut wait_orch = 0usize;
         let mut wait_app = 0usize;

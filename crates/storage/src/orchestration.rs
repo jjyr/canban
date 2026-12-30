@@ -1052,12 +1052,17 @@ impl Db<'_> {
             let working: i64 = self.conn.query_row(
                 "SELECT COUNT(*) FROM agent_runs
                  WHERE swarm_id = ?1
+                   AND LOWER(COALESCE(role, '')) != 'coordinator'
+                   AND LOWER(COALESCE(roster_name, '')) != 'coordinator'
                    AND status IN ('pending_init', 'running', 'waiting_permission')",
                 [sid],
                 |r| r.get(0),
             )?;
             let total: i64 = self.conn.query_row(
-                "SELECT COUNT(*) FROM agent_runs WHERE swarm_id = ?1",
+                "SELECT COUNT(*) FROM agent_runs
+                 WHERE swarm_id = ?1
+                   AND LOWER(COALESCE(role, '')) != 'coordinator'
+                   AND LOWER(COALESCE(roster_name, '')) != 'coordinator'",
                 [sid],
                 |r| r.get(0),
             )?;

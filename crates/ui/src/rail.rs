@@ -103,12 +103,10 @@ pub fn resolve_thread_indicator(
         return ThreadIndicator::Permission { tooltip: reason };
     }
 
-    // 3. Thinking / Running (ACCENT breathing dot) — includes active subagents & swarm workers.
-    let orch_active = thread
-        .and_then(|t| t.active_orchestration.as_ref())
-        .is_some_and(|b| b.active_subagents > 0 || b.swarm_working > 0);
+    // 3. Thinking / Running (ACCENT breathing dot) — primary session turn state ONLY.
+    //    Background swarm workers and subagents are surfaced independently via their
+    //    compact numeric counter so they never mask a primary Replied / Idle state.
     let thinking = extra_thinking
-        || orch_active
         || matches!(
             thread.and_then(|t| t.active_acp_state),
             Some(AcpSessionState::Starting | AcpSessionState::Running)
@@ -178,21 +176,16 @@ pub fn resolve_bot_thread_indicator(
         return ThreadIndicator::Permission { tooltip };
     }
 
-    let orch_active = thread
-        .and_then(|t| t.active_orchestration.as_ref())
-        .is_some_and(|b| b.active_subagents > 0 || b.swarm_working > 0);
-    let thinking = orch_active
-        || matches!(
-            thread.and_then(|t| t.active_acp_state),
-            Some(AcpSessionState::Starting | AcpSessionState::Running)
-        )
-        || snap.acp_sessions.iter().any(|s| {
-            s.thread_id == thread_id
-                && matches!(
-                    s.state,
-                    AcpSessionState::Starting | AcpSessionState::Running
-                )
-        });
+    let thinking = matches!(
+        thread.and_then(|t| t.active_acp_state),
+        Some(AcpSessionState::Starting | AcpSessionState::Running)
+    ) || snap.acp_sessions.iter().any(|s| {
+        s.thread_id == thread_id
+            && matches!(
+                s.state,
+                AcpSessionState::Starting | AcpSessionState::Running
+            )
+    });
     if thinking {
         return ThreadIndicator::Thinking;
     }
@@ -272,31 +265,49 @@ fn render_thread_indicator(indicator: ThreadIndicator) -> Option<View> {
     }
 }
 
-fn render_thread_indicator_with_counter(
-    indicator: ThreadIndicator,
+fn compact_sidebar_age(now_ms: u64, ts: u64) -> Option<String> {
+    (ts > 0).then(|| crate::components::activity::compact_duration(now_ms.saturating_sub(ts)))
+}
+
+fn render_thread_trailing(
+    age: Option<String>,
     orchestration_counter: Option<String>,
-) -> Option<View> {
-    let show_counter = indicator == ThreadIndicator::Thinking;
-    let ind = render_thread_indicator(indicator)?;
-    if let Some(counter) = orchestration_counter.filter(|s| show_counter && !s.is_empty()) {
-        Some(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .flex_shrink_0()
-                .child(ind)
-                .child(
-                    muted(counter)
-                        .font_family(MONO_FONT)
-                        .text_size(px(10.5))
-                        .tabular_nums()
-                        .flex_shrink_0(),
-                ),
-        )
-    } else {
-        Some(ind)
+    indicator: ThreadIndicator,
+    mutating: Option<Memo<bool>>,
+) -> View {
+    let mut strip = view().flex_row().items_center().gap_1().flex_shrink_0();
+    if let Some(age) = age.filter(|s| !s.is_empty()) {
+        strip = strip.child(
+            muted(age)
+                .font_family(MONO_FONT)
+                .text_size(px(10.))
+                .tabular_nums()
+                .flex_shrink_0(),
+        );
     }
+    if let Some(counter) = orchestration_counter.filter(|s| !s.is_empty()) {
+        strip = strip.child(
+            muted(counter)
+                .font_family(MONO_FONT)
+                .text_size(px(10.5))
+                .tabular_nums()
+                .flex_shrink_0(),
+        );
+    }
+    let dot_slot = if let Some(ind) = render_thread_indicator(indicator) {
+        ind
+    } else if let Some(mutating) = mutating {
+        view()
+            .w(px(14.))
+            .h(px(14.))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .child(when(move || mutating.get(), || live_dot(MUTED)))
+    } else {
+        view().w(px(14.)).h(px(14.)).flex_shrink_0()
+    };
+    strip.child(dot_slot)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -311,6 +322,7 @@ struct ExternalGroupRow {
     title: String,
     indicator: ThreadIndicator,
     orchestration_counter: Option<String>,
+    last_activity_at: u64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -328,6 +340,7 @@ struct BotRow {
     selected: bool,
     indicator: ThreadIndicator,
     orchestration_counter: Option<String>,
+    last_activity_at: u64,
     platforms: Vec<PlatformBadge>,
     groups: Vec<ExternalGroupRow>,
 }
@@ -342,6 +355,7 @@ struct ConversationRow {
     indicator: ThreadIndicator,
     orchestration_counter: Option<String>,
     created_at: u64,
+    last_activity_at: u64,
 }
 
 fn compare_conversation_rows(a: &ConversationRow, b: &ConversationRow) -> std::cmp::Ordering {
@@ -419,6 +433,11 @@ fn build_external_group_row(
         title,
         indicator,
         orchestration_counter,
+        last_activity_at: if t.last_message_at > 0 {
+            t.last_message_at
+        } else {
+            t.created_at
+        },
     }
 }
 
@@ -548,6 +567,7 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 selected,
                 indicator,
                 orchestration_counter,
+                last_activity_at: thread.map(|t| t.last_message_at).unwrap_or(0),
                 platforms,
                 groups,
             }
@@ -605,6 +625,7 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                     true,
                 ),
                 orchestration_counter: main_counter,
+                last_activity_at: main_thread.map(|t| t.last_message_at).unwrap_or(0),
                 platforms: Vec::new(),
                 groups: Vec::new(),
             });
@@ -665,6 +686,11 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                             t.active_orchestration.as_ref(),
                         ),
                     created_at: t.created_at,
+                    last_activity_at: if t.last_message_at > 0 {
+                        t.last_message_at
+                    } else {
+                        t.created_at
+                    },
                 };
                 if state::is_global_project(&pid) {
                     general_by_host
@@ -756,6 +782,11 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                             t.active_orchestration.as_ref(),
                         ),
                     created_at: t.created_at,
+                    last_activity_at: if t.last_message_at > 0 {
+                        t.last_message_at
+                    } else {
+                        t.created_at
+                    },
                 };
                 if let Some(pid) = pid_opt {
                     convs_by_project.entry(pid).or_default().push(row);
@@ -826,6 +857,11 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                         t.active_orchestration.as_ref(),
                     ),
                 created_at: t.created_at,
+                last_activity_at: if t.last_message_at > 0 {
+                    t.last_message_at
+                } else {
+                    t.created_at
+                },
             };
             if card.project_id.trim().is_empty() || state::is_global_project(&card.project_id) {
                 let th = snap.host_of(&t.id);
@@ -1136,12 +1172,14 @@ fn sidebar_body(ui: Ui, presence: canban_ui_kit::motion::Presence) -> impl IntoE
                     })),
             ));
 
+            let now_ms = ui.now_ms();
             for bot in m.bots {
                 let tid = bot.thread_id.clone();
                 let bid = bot.bot_id.clone();
                 let groups = bot.groups.clone();
                 col = col.child(bot_row_item(
                     bot,
+                    now_ms,
                     false,
                     move || {
                         state::open_thread(ui.focused_pane(), tid.clone());
@@ -1164,6 +1202,7 @@ fn sidebar_body(ui: Ui, presence: canban_ui_kit::motion::Presence) -> impl IntoE
                                 grp_selected,
                                 grp.indicator,
                                 grp.orchestration_counter,
+                                compact_sidebar_age(now_ms, grp.last_activity_at),
                                 move || state::open_thread(ui.focused_pane(), gtid.clone()),
                             )),
                     );
@@ -1913,8 +1952,10 @@ fn other_host_bots_section(
                     let tid = bot.thread_id.clone();
                     let bid = bot.bot_id.clone();
                     let groups = bot.groups.clone();
+                    let now_ms = ui.now_ms();
                     rows = rows.child(bot_row_item(
                         bot,
+                        now_ms,
                         true,
                         move || {
                             state::open_thread(ui.focused_pane(), tid.clone());
@@ -1937,6 +1978,7 @@ fn other_host_bots_section(
                                     grp_selected,
                                     grp.indicator,
                                     grp.orchestration_counter,
+                                    compact_sidebar_age(now_ms, grp.last_activity_at),
                                     move || state::open_thread(ui.focused_pane(), gtid.clone()),
                                 )),
                         );
@@ -1949,6 +1991,7 @@ fn other_host_bots_section(
 
 fn bot_row_item(
     bot: BotRow,
+    now_ms: u64,
     quiet: bool,
     on_click: impl Fn() + 'static,
     on_settings: impl Fn() + Clone + 'static,
@@ -1983,10 +2026,16 @@ fn bot_row_item(
     let unread_emphasis = bot.enabled && bot.indicator == ThreadIndicator::Replied;
     if !bot.enabled {
         right = right.child(status("Off", Tone::Neutral));
-    } else if let Some(ind) =
-        render_thread_indicator_with_counter(bot.indicator, bot.orchestration_counter)
-    {
-        right = right.child(ind);
+    } else {
+        right = right.child(
+            render_thread_trailing(
+                compact_sidebar_age(now_ms, bot.last_activity_at),
+                bot.orchestration_counter,
+                bot.indicator,
+                None,
+            )
+            .opacity(move || if hovered.get() { 0.0_f32 } else { 1.0_f32 }),
+        );
     }
 
     let dimmed = bot.host_offline || (quiet && !selected);
@@ -2164,6 +2213,7 @@ fn external_group_item(
     selected: bool,
     indicator: ThreadIndicator,
     orchestration_counter: Option<String>,
+    age: Option<String>,
     on_click: impl Fn() + 'static,
 ) -> impl IntoElement {
     let unread_emphasis = indicator == ThreadIndicator::Replied;
@@ -2212,9 +2262,12 @@ fn external_group_item(
                         .truncate(),
                 ),
         );
-    if let Some(ind) = render_thread_indicator_with_counter(indicator, orchestration_counter) {
-        row = row.child(ind);
-    }
+    row = row.child(render_thread_trailing(
+        age,
+        orchestration_counter,
+        indicator,
+        None,
+    ));
     row
 }
 
@@ -2231,8 +2284,10 @@ fn task_conversation_item(
         title,
         indicator,
         orchestration_counter,
+        last_activity_at,
         ..
     } = conv;
+    let age = compact_sidebar_age(ui.now_ms(), last_activity_at);
     let tooltip_text = format!("#{card_number} {title}");
     let hovered = signal(false);
     let mutating = computed(move || ui.is_entity_mutating(&card_id));
@@ -2280,22 +2335,10 @@ fn task_conversation_item(
                         .truncate(),
                 ),
         );
-    if let Some(ind) = render_thread_indicator_with_counter(indicator, orchestration_counter) {
-        main_row = main_row.child(ind);
-    } else {
-        main_row = main_row.child(when(
-            move || mutating.get(),
-            || {
-                view()
-                    .w(px(14.))
-                    .h(px(14.))
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_center()
-                    .child(live_dot(MUTED))
-            },
-        ));
-    }
+    main_row = main_row.child(
+        render_thread_trailing(age, orchestration_counter, indicator, Some(mutating))
+            .opacity(move || if hovered.get() { 0.0_f32 } else { 1.0_f32 }),
+    );
 
     view()
         .relative()
@@ -2371,8 +2414,10 @@ fn conversation_item(
         title,
         indicator,
         orchestration_counter,
+        last_activity_at,
         ..
     } = conv;
+    let age = compact_sidebar_age(ui.now_ms(), last_activity_at);
     let hovered = signal(false);
     let mutating = computed(move || ui.is_entity_mutating(&thread_id));
     let unread_emphasis = indicator == ThreadIndicator::Replied;
@@ -2418,22 +2463,10 @@ fn conversation_item(
                         .truncate(),
                 ),
         );
-    if let Some(ind) = render_thread_indicator_with_counter(indicator, orchestration_counter) {
-        main_row = main_row.child(ind);
-    } else {
-        main_row = main_row.child(when(
-            move || mutating.get(),
-            || {
-                view()
-                    .w(px(14.))
-                    .h(px(14.))
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_center()
-                    .child(live_dot(MUTED))
-            },
-        ));
-    }
+    main_row = main_row.child(
+        render_thread_trailing(age, orchestration_counter, indicator, Some(mutating))
+            .opacity(move || if hovered.get() { 0.0_f32 } else { 1.0_f32 }),
+    );
 
     view()
         .relative()
@@ -2516,8 +2549,10 @@ fn merge_batch_conversation_item(
         title,
         indicator,
         orchestration_counter,
+        last_activity_at,
         ..
     } = conv;
+    let age = compact_sidebar_age(ui.now_ms(), last_activity_at);
     let hovered = signal(false);
     let mutating = computed(move || ui.is_entity_mutating(&thread_id));
     let unread_emphasis = indicator == ThreadIndicator::Replied;
@@ -2564,22 +2599,10 @@ fn merge_batch_conversation_item(
                         .truncate(),
                 ),
         );
-    if let Some(ind) = render_thread_indicator_with_counter(indicator, orchestration_counter) {
-        main_row = main_row.child(ind);
-    } else {
-        main_row = main_row.child(when(
-            move || mutating.get(),
-            || {
-                view()
-                    .w(px(14.))
-                    .h(px(14.))
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_center()
-                    .child(live_dot(MUTED))
-            },
-        ));
-    }
+    main_row = main_row.child(
+        render_thread_trailing(age, orchestration_counter, indicator, Some(mutating))
+            .opacity(move || if hovered.get() { 0.0_f32 } else { 1.0_f32 }),
+    );
 
     view()
         .relative()

@@ -1146,14 +1146,20 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
             } else {
                 MUTED
             };
-            let chip_text = if total > 0 {
+            let chip_text = if total > 0 && working > 0 {
                 format!("Swarm {working}/{total}")
-            } else if swarm_id.is_some() {
-                "Swarm".to_owned()
+            } else if total > 0 || swarm_id.is_some() {
+                "Swarm · idle".to_owned()
             } else {
                 format!("◉ {subagents}")
             };
-            let text_color = if wait_perm > 0 { ATTENTION } else { TEXT };
+            let text_color = if wait_perm > 0 {
+                ATTENTION
+            } else if working > 0 || subagents > 0 {
+                TEXT
+            } else {
+                MUTED
+            };
             view()
                 .flex_row()
                 .items_center()

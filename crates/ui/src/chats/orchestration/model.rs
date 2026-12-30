@@ -1473,7 +1473,11 @@ pub fn collect_session_orchestration_entries(
                     updated_at: 0,
                     kind: SessionOrchestrationKind::Swarm {
                         swarm_id: sid.clone(),
-                        status: SwarmStatus::Active,
+                        status: if o.swarm_working > 0 {
+                            SwarmStatus::Active
+                        } else {
+                            SwarmStatus::Waiting
+                        },
                         working: o.swarm_working,
                         total: o.swarm_total,
                         waiting_permission: o.waiting_permission_count,

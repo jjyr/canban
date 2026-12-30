@@ -1268,11 +1268,11 @@ fn verify_pure_rules(trace: &mut EventTrace) -> Result<()> {
             false,
             false,
             None
-        ) == ThreadIndicator::Thinking
+        ) == ThreadIndicator::Idle
             && format_thread_orchestration_counter(codex_thread.active_orchestration.as_ref())
                 .as_deref()
                 == Some("2"),
-        "active subagent thread must show Thinking indicator + subagent count"
+        "idle primary thread with active subagents must stay Idle while exposing independent '2' counter"
     );
     ensure!(
         resolve_thread_indicator(
@@ -1282,11 +1282,73 @@ fn verify_pure_rules(trace: &mut EventTrace) -> Result<()> {
             false,
             false,
             None
-        ) == ThreadIndicator::Thinking
+        ) == ThreadIndicator::Idle
             && format_thread_orchestration_counter(gemini_thread.active_orchestration.as_ref())
                 .as_deref()
                 == Some("2/4"),
-        "active swarm thread without permission wait must show Thinking + 2/4 counter"
+        "idle primary thread with active swarm must stay Idle while exposing independent '2/4' counter"
+    );
+    // Regression: primary agent replied (unread_count > 0) while swarm is still working (2/4).
+    // The primary indicator MUST stay Replied (never masked into Thinking by the swarm).
+    let mut replied_with_swarm = gemini_thread.clone();
+    replied_with_swarm.unread_count = 1;
+    replied_with_swarm.active_acp_state = Some(canban_types::AcpSessionState::Idle);
+    ensure!(
+        resolve_thread_indicator(
+            &snap,
+            Some(&replied_with_swarm),
+            GEMINI_THREAD_ID,
+            false,
+            false,
+            None
+        ) == ThreadIndicator::Replied
+            && format_thread_orchestration_counter(
+                replied_with_swarm.active_orchestration.as_ref()
+            )
+            .as_deref()
+                == Some("2/4"),
+        "replied primary thread with active swarm must preserve Replied indicator alongside '2/4' counter"
+    );
+    // Primary agent actively running alongside swarm shows both Thinking and '2/4' counter.
+    let mut running_with_swarm = gemini_thread.clone();
+    running_with_swarm.active_acp_state = Some(canban_types::AcpSessionState::Running);
+    ensure!(
+        resolve_thread_indicator(
+            &snap,
+            Some(&running_with_swarm),
+            GEMINI_THREAD_ID,
+            false,
+            false,
+            None
+        ) == ThreadIndicator::Thinking
+            && format_thread_orchestration_counter(
+                running_with_swarm.active_orchestration.as_ref()
+            )
+            .as_deref()
+                == Some("2/4"),
+        "running primary thread with active swarm must show Thinking alongside '2/4' counter"
+    );
+    // Bot thread indicator parity: Replied + active swarm must stay Replied (never Thinking).
+    ensure!(
+        canban_ui::rail::resolve_bot_thread_indicator(
+            &snap,
+            Some(&replied_with_swarm),
+            "local",
+            "gemini-bot",
+            GEMINI_THREAD_ID,
+            false,
+        ) == ThreadIndicator::Replied,
+        "bot thread indicator must preserve Replied alongside active swarm"
+    );
+    // Idle swarm (swarm_working == 0, swarm_total > 0) must suppress list counter.
+    let mut idle_swarm_thread = gemini_thread.clone();
+    if let Some(ref mut badge) = idle_swarm_thread.active_orchestration {
+        badge.swarm_working = 0;
+    }
+    ensure!(
+        format_thread_orchestration_counter(idle_swarm_thread.active_orchestration.as_ref())
+            .is_none(),
+        "idle swarm (0/4 working) must suppress sidebar/mobile counter"
     );
     ensure!(
         resolve_thread_indicator(&snap, Some(pi_thread), PI_THREAD_ID, false, false, None)
