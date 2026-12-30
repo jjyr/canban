@@ -62,6 +62,14 @@ pub struct StreamFaultConfig {
     /// Flip all bits (`^= 0xFF`) of the written byte at this exact offset (per policy generation)
     /// to simulate wire tampering / AEAD authentication failure.
     pub corrupt_write_byte_at: Option<u64>,
+    /// One-shot deterministic byte corruption: flips all bits (`^= 0xFF`) of the read byte at
+    /// this offset once per policy arm so Noise AEAD rejects the tampered wire frame cleanly
+    /// while allowing the subsequent reconnect handshake to succeed.
+    pub corrupt_byte_at: Option<u64>,
+    /// One-shot deterministic wire frame duplication: captures the next framed Noise payload
+    /// (`u16` BE length + ciphertext) read on the stream and replays it immediately on the byte
+    /// stream to verify Noise replay rejection, safe reconnect, and wire dedup idempotency.
+    pub duplicate_frame: bool,
     /// Deterministic virtual-clock token-bucket read bandwidth cap in bytes per second
     /// (e.g. `Some(32 * 1024)`..=`Some(128 * 1024)` for cellular links). `Some(0)` disables capping.
     pub read_bandwidth_bytes_per_sec: Option<u64>,
@@ -160,6 +168,32 @@ impl StreamFaultConfig {
         self.path_clog_ms.is_some_and(|ms| ms > 0)
     }
 
+    /// One-shot deterministic byte corruption at `byte_offset` on an encrypted/framed wire read.
+    pub fn corrupt_byte(byte_offset: u64) -> Self {
+        Self {
+            corrupt_byte_at: Some(byte_offset),
+            ..Self::default()
+        }
+    }
+
+    /// One-shot deterministic wire frame duplication on an encrypted/framed wire read.
+    pub fn duplicate_frame() -> Self {
+        Self {
+            duplicate_frame: true,
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when one-shot `corrupt_byte` injection is enabled.
+    pub fn has_corrupt_byte(&self) -> bool {
+        self.corrupt_byte_at.is_some()
+    }
+
+    /// Returns `true` when one-shot `duplicate_frame` injection is enabled.
+    pub fn has_duplicate_frame(&self) -> bool {
+        self.duplicate_frame
+    }
+
     /// Returns `true` when any half-open blackhole or timed stall is active.
     pub fn is_half_open_blackhole(&self) -> bool {
         self.reads_blackholed()
@@ -201,6 +235,10 @@ struct PolicyInner {
     next_waker_id: AtomicU64,
     bandwidth_throttle_events: AtomicU64,
     path_clog_events: AtomicU64,
+    corrupt_byte_events: AtomicU64,
+    duplicate_frame_events: AtomicU64,
+    corrupt_byte_fired_gen: AtomicU64,
+    duplicate_frame_fired_gen: AtomicU64,
 }
 
 impl Default for PolicyInner {
@@ -210,6 +248,10 @@ impl Default for PolicyInner {
             next_waker_id: AtomicU64::new(1),
             bandwidth_throttle_events: AtomicU64::new(0),
             path_clog_events: AtomicU64::new(0),
+            corrupt_byte_events: AtomicU64::new(0),
+            duplicate_frame_events: AtomicU64::new(0),
+            corrupt_byte_fired_gen: AtomicU64::new(u64::MAX),
+            duplicate_frame_fired_gen: AtomicU64::new(u64::MAX),
         }
     }
 }
@@ -229,6 +271,10 @@ impl StreamFaultPolicy {
                 next_waker_id: AtomicU64::new(1),
                 bandwidth_throttle_events: AtomicU64::new(0),
                 path_clog_events: AtomicU64::new(0),
+                corrupt_byte_events: AtomicU64::new(0),
+                duplicate_frame_events: AtomicU64::new(0),
+                corrupt_byte_fired_gen: AtomicU64::new(u64::MAX),
+                duplicate_frame_fired_gen: AtomicU64::new(u64::MAX),
             }),
         }
     }
@@ -239,6 +285,48 @@ impl StreamFaultPolicy {
         }
         if cfg.has_path_clog() {
             crate::trace::record_fault_armed("net.path_clog");
+        }
+        if cfg.has_corrupt_byte() {
+            crate::trace::record_fault_armed("net.corrupt_byte");
+        }
+        if cfg.has_duplicate_frame() {
+            crate::trace::record_fault_armed("net.duplicate_frame");
+        }
+    }
+
+    fn try_claim_corrupt_byte(&self, current_gen: u64) -> bool {
+        let mut prev = self.inner.corrupt_byte_fired_gen.load(Ordering::Relaxed);
+        loop {
+            if prev == current_gen {
+                return false;
+            }
+            match self.inner.corrupt_byte_fired_gen.compare_exchange_weak(
+                prev,
+                current_gen,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    fn try_claim_duplicate_frame(&self, current_gen: u64) -> bool {
+        let mut prev = self.inner.duplicate_frame_fired_gen.load(Ordering::Relaxed);
+        loop {
+            if prev == current_gen {
+                return false;
+            }
+            match self.inner.duplicate_frame_fired_gen.compare_exchange_weak(
+                prev,
+                current_gen,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => prev = actual,
+            }
         }
     }
 
@@ -320,6 +408,26 @@ impl StreamFaultPolicy {
     /// Total `path_clog` backpressure activations fired across streams using this policy.
     pub fn path_clog_events(&self) -> u64 {
         self.inner.path_clog_events.load(Ordering::Relaxed)
+    }
+
+    /// Arms a one-shot deterministic `corrupt_byte` wire bit-flip at `byte_offset` on `host_id`.
+    pub fn arm_corrupt_byte(&self, host_id: impl Into<String>, byte_offset: u64) {
+        self.set_for_host(host_id, StreamFaultConfig::corrupt_byte(byte_offset));
+    }
+
+    /// Arms a one-shot deterministic `duplicate_frame` wire replay on `host_id`.
+    pub fn arm_duplicate_frame(&self, host_id: impl Into<String>) {
+        self.set_for_host(host_id, StreamFaultConfig::duplicate_frame());
+    }
+
+    /// Total one-shot `corrupt_byte` injections fired across streams using this policy.
+    pub fn corrupt_byte_events(&self) -> u64 {
+        self.inner.corrupt_byte_events.load(Ordering::Relaxed)
+    }
+
+    /// Total one-shot `duplicate_frame` replays fired across streams using this policy.
+    pub fn duplicate_frame_events(&self) -> u64 {
+        self.inner.duplicate_frame_events.load(Ordering::Relaxed)
     }
 
     /// Arms a bidirectional half-open blackhole on `host_id` (indefinite if `duration_ms` is `None`,
@@ -508,6 +616,11 @@ pub struct FaultyStream<S> {
     write_bw_sleep: Option<Pin<Box<Sleep>>>,
     read_bw_recorded: bool,
     write_bw_recorded: bool,
+    dup_capture: Vec<u8>,
+    dup_target_len: Option<usize>,
+    dup_replay: Vec<u8>,
+    dup_replay_pos: usize,
+    dup_completed: bool,
 }
 
 impl<S> Drop for FaultyStream<S> {
@@ -551,6 +664,11 @@ impl<S> FaultyStream<S> {
             write_bw_sleep: None,
             read_bw_recorded: false,
             write_bw_recorded: false,
+            dup_capture: Vec::new(),
+            dup_target_len: None,
+            dup_replay: Vec::new(),
+            dup_replay_pos: 0,
+            dup_completed: false,
         }
     }
 
@@ -602,6 +720,11 @@ impl<S> FaultyStream<S> {
             self.write_bw_sleep = None;
             self.read_bw_recorded = false;
             self.write_bw_recorded = false;
+            self.dup_capture.clear();
+            self.dup_target_len = None;
+            self.dup_replay.clear();
+            self.dup_replay_pos = 0;
+            self.dup_completed = false;
         }
     }
 
@@ -943,6 +1066,40 @@ impl<S> FaultyStream<S> {
                 Some(Box::pin(tokio::time::sleep(Duration::from_millis(wait_ms))));
         }
     }
+
+    /// Captures a framed Noise wire payload (`u16` BE length prefix + ciphertext bytes) from
+    /// incoming read bytes and queues a deterministic one-shot replay of that exact frame.
+    fn capture_for_duplicate_frame(&mut self, slice: &[u8], current_gen: u64) {
+        self.dup_capture.extend_from_slice(slice);
+        if self.dup_target_len.is_none() && self.dup_capture.len() >= 2 {
+            let frame_len = u16::from_be_bytes([self.dup_capture[0], self.dup_capture[1]]) as usize;
+            if (canban_transport::NOISE_AEAD_TAG_LEN..=canban_transport::MAX_NOISE_MESSAGE_LEN)
+                .contains(&frame_len)
+            {
+                self.dup_target_len = Some(2 + frame_len);
+            } else {
+                // Mid-frame fallback: deterministically replay a bounded slice.
+                self.dup_target_len = Some(self.dup_capture.len().min(64));
+            }
+        }
+        if let Some(target_len) = self.dup_target_len
+            && self.dup_capture.len() >= target_len
+        {
+            if self.policy.try_claim_duplicate_frame(current_gen) {
+                self.dup_replay = self.dup_capture[..target_len].to_vec();
+                self.dup_replay_pos = 0;
+                self.policy
+                    .inner
+                    .duplicate_frame_events
+                    .fetch_add(1, Ordering::Relaxed);
+                crate::trace::record_coverage_hit("net.fault.duplicate_frame");
+                crate::trace::record_fault_fired("net.duplicate_frame");
+            }
+            self.dup_capture.clear();
+            self.dup_target_len = None;
+            self.dup_completed = true;
+        }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
@@ -958,7 +1115,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
 
         // 1. Half-open read blackhole / timed stall + 2. Transient `path_clog` backpressure +
         // 3. Extra virtual read latency + 4. Token-bucket read bandwidth cap.
-        let (cfg, bw_cap) = loop {
+        let (cfg, current_gen, bw_cap) = loop {
             let (cfg, current_gen) = match this.poll_read_blackhole(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(pair) => pair,
@@ -995,7 +1152,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
                 Poll::Ready(Err(())) => continue,
                 Poll::Ready(Ok(cap)) => cap,
             };
-            break (cfg, bw_cap);
+            break (cfg, current_gen, bw_cap);
         };
 
         // 5. RST / EOF truncation limits.
@@ -1037,6 +1194,23 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
             return Poll::Ready(Ok(()));
         }
 
+        // 6b. Drain any queued `duplicate_frame` replay bytes before reading further from `inner`.
+        if this.dup_replay_pos < this.dup_replay.len() {
+            let avail = this.dup_replay.len() - this.dup_replay_pos;
+            let n = cap.min(avail);
+            buf.put_slice(&this.dup_replay[this.dup_replay_pos..this.dup_replay_pos + n]);
+            this.dup_replay_pos += n;
+            if this.dup_replay_pos >= this.dup_replay.len() {
+                this.dup_replay.clear();
+                this.dup_replay_pos = 0;
+            }
+            if let Some(bucket) = this.read_bucket.as_mut() {
+                bucket.consume(n);
+            }
+            this.bytes_read = this.bytes_read.saturating_add(n as u64);
+            return Poll::Ready(Ok(()));
+        }
+
         let before_total = this.bytes_read;
         let read_res = if cap < buf.remaining() {
             let mut sub = ReadBuf::new(buf.initialize_unfilled_to(cap));
@@ -1060,6 +1234,23 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
                         let idx = (target - before_total) as usize;
                         sub.filled_mut()[idx] ^= 0xFF;
                         crate::trace::record_coverage_hit("net.fault.corrupt_read");
+                    }
+                    if let Some(target) = cfg.corrupt_byte_at
+                        && target >= before_total
+                        && target < before_total.saturating_add(n as u64)
+                        && this.policy.try_claim_corrupt_byte(current_gen)
+                    {
+                        let idx = (target - before_total) as usize;
+                        sub.filled_mut()[idx] ^= 0xFF;
+                        this.policy
+                            .inner
+                            .corrupt_byte_events
+                            .fetch_add(1, Ordering::Relaxed);
+                        crate::trace::record_coverage_hit("net.fault.corrupt_byte");
+                        crate::trace::record_fault_fired("net.corrupt_byte");
+                    }
+                    if cfg.duplicate_frame && !this.dup_completed && n > 0 {
+                        this.capture_for_duplicate_frame(sub.filled(), current_gen);
                     }
                     buf.advance(n);
                     this.bytes_read = this.bytes_read.saturating_add(n as u64);
@@ -1088,6 +1279,24 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
                         let idx = before + (target - before_total) as usize;
                         buf.filled_mut()[idx] ^= 0xFF;
                         crate::trace::record_coverage_hit("net.fault.corrupt_read");
+                    }
+                    if let Some(target) = cfg.corrupt_byte_at
+                        && target >= before_total
+                        && target < before_total.saturating_add(n as u64)
+                        && this.policy.try_claim_corrupt_byte(current_gen)
+                    {
+                        let idx = before + (target - before_total) as usize;
+                        buf.filled_mut()[idx] ^= 0xFF;
+                        this.policy
+                            .inner
+                            .corrupt_byte_events
+                            .fetch_add(1, Ordering::Relaxed);
+                        crate::trace::record_coverage_hit("net.fault.corrupt_byte");
+                        crate::trace::record_fault_fired("net.corrupt_byte");
+                    }
+                    if cfg.duplicate_frame && !this.dup_completed && n > 0 {
+                        let slice = &buf.filled()[before..before + n];
+                        this.capture_for_duplicate_frame(slice, current_gen);
                     }
                     this.bytes_read = this.bytes_read.saturating_add(n as u64);
                     Ok(())

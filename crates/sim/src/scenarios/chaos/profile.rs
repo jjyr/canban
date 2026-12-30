@@ -1055,7 +1055,7 @@ pub(super) enum EditorInteraction {
     Download(u32),
 }
 
-/// Typed Phase 3 grey-failure variant exercised during randomized Chaos DST.
+/// Typed Phase 3/7 grey-failure variant exercised during randomized Chaos DST.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GreyFaultKind {
     StorageFsyncError,
@@ -1064,6 +1064,8 @@ pub enum GreyFaultKind {
     StorageSilentPageBitFlip,
     CellularBandwidthCap,
     TransientPathClog,
+    NetCorruptByte,
+    NetDuplicateFrame,
 }
 
 /// Deterministic materialized operation for Chaos DST replay and shrinking.
@@ -1902,21 +1904,25 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
             // Only select `StorageFsyncError` on full-durability seeds (`PRAGMA synchronous = FULL`)
             // so WAL `xSync` is guaranteed to execute and never produces a vacuous fault.
             let kind = if profile.is_full_durability() {
-                match grey_fault_prng.index(7) {
+                match grey_fault_prng.index(9) {
                     0 | 1 => GreyFaultKind::StorageFsyncError,
                     2 => GreyFaultKind::StorageReadError,
                     3 => GreyFaultKind::StorageTornWalTail,
                     4 => GreyFaultKind::StorageSilentPageBitFlip,
                     5 => GreyFaultKind::CellularBandwidthCap,
-                    _ => GreyFaultKind::TransientPathClog,
+                    6 => GreyFaultKind::TransientPathClog,
+                    7 => GreyFaultKind::NetCorruptByte,
+                    _ => GreyFaultKind::NetDuplicateFrame,
                 }
             } else {
-                match grey_fault_prng.index(5) {
+                match grey_fault_prng.index(7) {
                     0 => GreyFaultKind::StorageReadError,
                     1 => GreyFaultKind::StorageTornWalTail,
                     2 => GreyFaultKind::StorageSilentPageBitFlip,
                     3 => GreyFaultKind::CellularBandwidthCap,
-                    _ => GreyFaultKind::TransientPathClog,
+                    4 => GreyFaultKind::TransientPathClog,
+                    5 => GreyFaultKind::NetCorruptByte,
+                    _ => GreyFaultKind::NetDuplicateFrame,
                 }
             };
             ChaosOp::GreyFault {

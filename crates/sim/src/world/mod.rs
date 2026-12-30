@@ -1607,6 +1607,52 @@ impl SimWorld {
             host_name
         }
     }
+
+    /// Samples the current process's open file descriptor count (`/proc/self/fd` on Linux,
+    /// `/dev/fd` on macOS). Returns `None` on unsupported platforms.
+    pub fn sample_open_fd_count() -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_dir("/proc/self/fd")
+                .ok()
+                .map(|entries| entries.count())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::fs::read_dir("/dev/fd")
+                .ok()
+                .map(|entries| entries.count())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            None
+        }
+    }
+
+    /// End-of-simulation hard gate asserting that no live `AppServer` retains any lingering
+    /// active ACP turn (`Connecting`, `PreparingTurn`, `RunningPrompt`, `SteeringNative`, or
+    /// `CancellingPrompt`) at quiescence.
+    pub fn assert_zero_active_turns(&self) -> Result<()> {
+        for (host_name, handle) in &self.servers {
+            let Some(srv) = handle.server() else {
+                continue;
+            };
+            let lingering: Vec<_> = srv
+                .live_acp_session_snapshots()
+                .into_iter()
+                .filter(|(_, _, _, phase)| phase.has_active_turn())
+                .collect();
+            if !lingering.is_empty() {
+                bail!(
+                    "[{host_name}] End-of-run active_turns leak: {} lingering active ACP turn(s) at quiescence: {:?}",
+                    lingering.len(),
+                    lingering
+                );
+            }
+        }
+        self.hit("world.leak_gate.zero_active_turns_checked");
+        Ok(())
+    }
 }
 
 impl Drop for SimWorld {
@@ -1623,7 +1669,10 @@ where
     F: FnOnce(&mut SimWorld) -> Result<T>,
 {
     let mut world = SimWorld::new(config)?;
-    let res = f(&mut world);
+    let res = f(&mut world).and_then(|v| {
+        world.assert_zero_active_turns()?;
+        Ok(v)
+    });
     world.flush_coverage();
     world.flush_wire_telemetry();
     match res {

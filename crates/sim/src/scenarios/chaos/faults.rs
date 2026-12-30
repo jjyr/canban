@@ -4104,6 +4104,174 @@ impl ChaosRunner<'_> {
                     world.hit("chaos.grey_fault.path_clog");
                 }
             }
+
+            GreyFaultKind::NetCorruptByte => {
+                if self.core.remotes.is_empty() {
+                    return Ok(());
+                }
+                let start = host_idx % self.core.remotes.len();
+                let Some(target) = (0..self.core.remotes.len()).find_map(|offset| {
+                    let cand = &self.core.remotes[(start + offset) % self.core.remotes.len()];
+                    let ok = !self.faults.partitioned_remotes.contains(cand)
+                        && !self.faults.auth.is_host_revoked(cand)
+                        && world.server(cand).is_some()
+                        && host_is_connected(world, PRIMARY_CLIENT, cand);
+                    ok.then(|| cand.clone())
+                }) else {
+                    return Ok(());
+                };
+                let target_pid = self
+                    .core
+                    .host_projects
+                    .iter()
+                    .find(|(h, _)| h == &target)
+                    .map(|(_, p)| p.clone())
+                    .unwrap();
+                // Pre-flight probe ensures the stream is live and healthy before arming so
+                // `net.corrupt_byte` never arms vacuously.
+                if world
+                    .client_call(
+                        "card.list",
+                        json!({ "project_id": target_pid, "limit": 1 }),
+                        Some(&target_pid),
+                    )
+                    .is_err()
+                {
+                    return Ok(());
+                }
+
+                self.faults.last_conn_fault_ms = Some(world.now_ms());
+                let events_before = world.stream_fault_policy().corrupt_byte_events();
+                let cov_before = crate::trace::coverage_hit_count("net.fault.corrupt_byte");
+                let offset = 6 + (u64::from(tag) % 10);
+                world
+                    .stream_fault_policy()
+                    .arm_corrupt_byte(target.clone(), offset);
+                let _ = self.check_chaos_err(
+                    world.client_call(
+                        "card.list",
+                        json!({ "project_id": target_pid, "limit": 5 }),
+                        Some(&target_pid),
+                    ),
+                    world,
+                    ChaosErrCheck {
+                        op: "grey_fault.corrupt_byte",
+                        domain: ChaosOpDomain::StreamProbe,
+                        client_id: Some(PRIMARY_CLIENT),
+                        target_host: Some(&target),
+                        extra: ChaosActiveFaults::transport(),
+                    },
+                )?;
+                if world.stream_fault_policy().corrupt_byte_events() == events_before {
+                    let _ = self.check_chaos_err(
+                        world.client_call(
+                            "card.list",
+                            json!({ "project_id": target_pid, "limit": 5 }),
+                            Some(&target_pid),
+                        ),
+                        world,
+                        ChaosErrCheck {
+                            op: "grey_fault.corrupt_byte.fallback",
+                            domain: ChaosOpDomain::StreamProbe,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&target),
+                            extra: ChaosActiveFaults::transport(),
+                        },
+                    )?;
+                }
+                world.stream_fault_policy().heal_host(&target);
+                self.faults.last_conn_fault_ms = Some(world.now_ms());
+
+                if world.stream_fault_policy().corrupt_byte_events() > events_before
+                    || crate::trace::coverage_hit_count("net.fault.corrupt_byte") > cov_before
+                {
+                    world.hit("chaos.grey_fault.corrupt_byte");
+                }
+            }
+
+            GreyFaultKind::NetDuplicateFrame => {
+                if self.core.remotes.is_empty() {
+                    return Ok(());
+                }
+                let start = host_idx % self.core.remotes.len();
+                let Some(target) = (0..self.core.remotes.len()).find_map(|offset| {
+                    let cand = &self.core.remotes[(start + offset) % self.core.remotes.len()];
+                    let ok = !self.faults.partitioned_remotes.contains(cand)
+                        && !self.faults.auth.is_host_revoked(cand)
+                        && world.server(cand).is_some()
+                        && host_is_connected(world, PRIMARY_CLIENT, cand);
+                    ok.then(|| cand.clone())
+                }) else {
+                    return Ok(());
+                };
+                let target_pid = self
+                    .core
+                    .host_projects
+                    .iter()
+                    .find(|(h, _)| h == &target)
+                    .map(|(_, p)| p.clone())
+                    .unwrap();
+                // Pre-flight probe ensures the stream is live and healthy before arming so
+                // `net.duplicate_frame` never arms vacuously.
+                if world
+                    .client_call(
+                        "card.list",
+                        json!({ "project_id": target_pid, "limit": 1 }),
+                        Some(&target_pid),
+                    )
+                    .is_err()
+                {
+                    return Ok(());
+                }
+
+                self.faults.last_conn_fault_ms = Some(world.now_ms());
+                let events_before = world.stream_fault_policy().duplicate_frame_events();
+                let cov_before = crate::trace::coverage_hit_count("net.fault.duplicate_frame");
+                world
+                    .stream_fault_policy()
+                    .arm_duplicate_frame(target.clone());
+                let _ = self.check_chaos_err(
+                    world.client_call(
+                        "card.list",
+                        json!({ "project_id": target_pid, "limit": 5 }),
+                        Some(&target_pid),
+                    ),
+                    world,
+                    ChaosErrCheck {
+                        op: "grey_fault.duplicate_frame",
+                        domain: ChaosOpDomain::StreamProbe,
+                        client_id: Some(PRIMARY_CLIENT),
+                        target_host: Some(&target),
+                        extra: ChaosActiveFaults::transport(),
+                    },
+                )?;
+                if world.stream_fault_policy().duplicate_frame_events() == events_before {
+                    let _ = self.check_chaos_err(
+                        world.client_call(
+                            "card.list",
+                            json!({ "project_id": target_pid, "limit": 5 }),
+                            Some(&target_pid),
+                        ),
+                        world,
+                        ChaosErrCheck {
+                            op: "grey_fault.duplicate_frame.fallback",
+                            domain: ChaosOpDomain::StreamProbe,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&target),
+                            extra: ChaosActiveFaults::transport(),
+                        },
+                    )?;
+                }
+                world.advance(Duration::from_millis(120))?;
+                world.stream_fault_policy().heal_host(&target);
+                self.faults.last_conn_fault_ms = Some(world.now_ms());
+
+                if world.stream_fault_policy().duplicate_frame_events() > events_before
+                    || crate::trace::coverage_hit_count("net.fault.duplicate_frame") > cov_before
+                {
+                    world.hit("chaos.grey_fault.duplicate_frame");
+                }
+            }
         }
         Ok(())
     }

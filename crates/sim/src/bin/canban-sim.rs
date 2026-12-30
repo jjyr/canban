@@ -97,6 +97,9 @@ struct RunArgs {
     /// Optional peak RSS ceiling in MiB; fails the run if process peak RSS exceeds this limit.
     #[arg(long)]
     max_rss_mib: Option<u64>,
+    /// Optional virtual address space ceiling in MiB (`RLIMIT_AS` on Linux) for nightly soak.
+    #[arg(long)]
+    max_as_mib: Option<u64>,
 }
 
 impl Default for RunArgs {
@@ -116,6 +119,7 @@ impl Default for RunArgs {
             trace_dir: PathBuf::from(".local/sim-failures"),
             report_json: None,
             max_rss_mib: None,
+            max_as_mib: None,
         }
     }
 }
@@ -166,6 +170,9 @@ struct RandomArgs {
     /// Optional peak RSS ceiling in MiB; fails the run if process peak RSS exceeds this limit.
     #[arg(long)]
     max_rss_mib: Option<u64>,
+    /// Optional virtual address space ceiling in MiB (`RLIMIT_AS` on Linux) for nightly soak.
+    #[arg(long)]
+    max_as_mib: Option<u64>,
 }
 
 /// Configuration arguments for `canban-sim perf`.
@@ -255,6 +262,9 @@ enum Command {
         /// Optional peak RSS ceiling in MiB; fails the run if process peak RSS exceeds this limit.
         #[arg(long)]
         max_rss_mib: Option<u64>,
+        /// Optional virtual address space ceiling in MiB (`RLIMIT_AS` on Linux) for nightly soak.
+        #[arg(long)]
+        max_as_mib: Option<u64>,
     },
 }
 
@@ -545,6 +555,100 @@ fn check_max_rss_gate(rss: RssReport, max_rss_mib: Option<u64>) -> Result<()> {
     Ok(())
 }
 
+/// Strict end-of-run open file descriptor delta ceiling (after all worker threads and
+/// `SimWorld` instances have been dropped). Catches leaked SQLite handles, sockets, or temp files.
+const MAX_END_OF_RUN_FD_DELTA: i64 = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FdReport {
+    start_fds: Option<usize>,
+    end_fds: Option<usize>,
+    fd_delta: Option<i64>,
+}
+
+impl FdReport {
+    fn from_samples(start_fds: Option<usize>, end_fds: Option<usize>) -> Self {
+        let fd_delta = match (start_fds, end_fds) {
+            (Some(s), Some(e)) => Some((e as i64).saturating_sub(s as i64)),
+            _ => None,
+        };
+        Self {
+            start_fds,
+            end_fds,
+            fd_delta,
+        }
+    }
+}
+
+fn sample_open_fd_count() -> Option<usize> {
+    canban_sim::world::SimWorld::sample_open_fd_count()
+}
+
+fn check_end_of_run_fd_gate(fd: FdReport) -> Result<()> {
+    if let (Some(start), Some(end), Some(delta)) = (fd.start_fds, fd.end_fds, fd.fd_delta)
+        && delta > MAX_END_OF_RUN_FD_DELTA
+    {
+        bail!(
+            "End-of-run FD leak gate FAILED: open FD delta {delta:+} exceeded ceiling +{MAX_END_OF_RUN_FD_DELTA} (start={start}, end={end})"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn apply_max_as_mib(max_as_mib: Option<u64>) -> Result<()> {
+    let Some(limit_mib) = max_as_mib else {
+        return Ok(());
+    };
+    #[repr(C)]
+    struct Rlimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+    unsafe extern "C" {
+        fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
+        fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+    }
+    // Linux `RLIMIT_AS` == 9 across architectures.
+    const RLIMIT_AS: i32 = 9;
+    let limit_bytes = limit_mib
+        .checked_mul(1024 * 1024)
+        .context("--max-as-mib overflowed u64 bytes")?;
+    let mut cur = Rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` populates `cur` with current `RLIMIT_AS` soft/hard limits.
+    if unsafe { getrlimit(RLIMIT_AS, &mut cur) } != 0 {
+        bail!(
+            "Failed to query RLIMIT_AS via getrlimit: {}",
+            io::Error::last_os_error()
+        );
+    }
+    let new_lim = Rlimit {
+        rlim_cur: limit_bytes.min(cur.rlim_max),
+        rlim_max: cur.rlim_max,
+    };
+    // SAFETY: `setrlimit` applies a valid `Rlimit` with `rlim_cur <= rlim_max`.
+    if unsafe { setrlimit(RLIMIT_AS, &new_lim) } != 0 {
+        bail!(
+            "Failed to apply --max-as-mib {limit_mib} ({limit_bytes} bytes) via setrlimit(RLIMIT_AS): {}",
+            io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_max_as_mib(max_as_mib: Option<u64>) -> Result<()> {
+    if let Some(limit_mib) = max_as_mib {
+        eprintln!(
+            "WARNING: --max-as-mib {limit_mib} (RLIMIT_AS) is only enforced on Linux; ignoring on this platform."
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct SimReport {
     command: &'static str,
@@ -558,6 +662,7 @@ struct SimReport {
     timed_out: u64,
     total: u64,
     rss: RssReport,
+    fd: FdReport,
     coverage: CoverageReport,
     successful_seeds: Vec<SeedDigest>,
     failures: Vec<FailureReport>,
@@ -631,6 +736,11 @@ impl SimReport {
                 "end_rss_kib": self.rss.end_rss_kib,
                 "rss_growth_kib": self.rss.rss_growth_kib,
                 "max_rss_kib": self.rss.max_rss_kib,
+            },
+            "fd": {
+                "start_fds": self.fd.start_fds,
+                "end_fds": self.fd.end_fds,
+                "fd_delta": self.fd.fd_delta,
             },
             "coverage": {
                 "distinct_properties": self.coverage.distinct_properties,
@@ -1124,6 +1234,7 @@ const BASE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.quiescent_invariants_checked",
     "oracle.resource_leak_gate_checked",
     "oracle.sqlite_integrity_checked",
+    "world.leak_gate.zero_active_turns_checked",
 ];
 
 /// UI probe scenarios mount real desktop/mobile components without a `SimWorld`, so they
@@ -1337,6 +1448,9 @@ const MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_chat_fastpath.next_retry_at_lifecycle",
     "multihost_chat_fastpath.remote_channel_rpc_routing",
     "multihost_chat_fastpath.agent_received_zero_extra_delay",
+    "multihost_chat_fastpath.corrupt_byte_and_duplicate_frame_verified",
+    "net.fault.corrupt_byte",
+    "net.fault.duplicate_frame",
 ];
 
 const MULTIHOST_UI_INTERACTION_REQUIRED_COVERAGE: &[&str] = &[
@@ -1860,6 +1974,8 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.grey_fault.silent_page_bitflip",
     "chaos.grey_fault.bandwidth_cap",
     "chaos.grey_fault.path_clog",
+    "chaos.grey_fault.corrupt_byte",
+    "chaos.grey_fault.duplicate_frame",
     "chaos.failpoint_herdr_terminal_run",
     "chaos.auth_revoke_recover",
     "chaos.project_archive_restore",
@@ -2162,6 +2278,7 @@ fn lpt_schedule_key(entry: &ReplayEntry) -> (u64, usize) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_corpus(
     file: PathBuf,
     jobs: usize,
@@ -2170,8 +2287,11 @@ fn run_corpus(
     trace_dir: PathBuf,
     report_json: Option<PathBuf>,
     max_rss_mib: Option<u64>,
+    max_as_mib: Option<u64>,
 ) -> Result<()> {
+    apply_max_as_mib(max_as_mib)?;
     let start_rss = sample_process_rss();
+    let start_fds = sample_open_fd_count();
     let resolved = resolve_corpus_path(&file);
     let entries = load_replay_file(&resolved, default_ops)?;
     let total = entries.len();
@@ -2264,6 +2384,7 @@ fn run_corpus(
                     timed_out: 1,
                     total: passed + failed + 1,
                     rss: RssReport::from_snapshots(start_rss, sample_process_rss()),
+                    fd: FdReport::from_samples(start_fds, sample_open_fd_count()),
                     coverage,
                     successful_seeds: digests.report(),
                     failures: fail_list,
@@ -2391,7 +2512,9 @@ fn run_corpus(
     recorded.sort_by_key(|f| f.index);
     let cov = total_coverage.lock().unwrap();
     let rss = RssReport::from_snapshots(start_rss, sample_process_rss());
+    let fd = FdReport::from_samples(start_fds, sample_open_fd_count());
     let rss_res = check_max_rss_gate(rss, max_rss_mib);
+    let fd_res = check_end_of_run_fd_gate(fd);
 
     let report = SimReport {
         command: "corpus",
@@ -2405,6 +2528,7 @@ fn run_corpus(
         timed_out: 0,
         total: passed + failed,
         rss,
+        fd,
         coverage: build_coverage_report(&cov, false, &[], &[], Some(&vacuous_seeds)),
         successful_seeds: digests.report(),
         failures: recorded.iter().map(|f| f.report.clone()).collect(),
@@ -2412,15 +2536,18 @@ fn run_corpus(
     persist_optional_report(
         report_json.as_deref(),
         &report,
-        recorded.is_empty() && rss_res.is_ok(),
+        recorded.is_empty() && rss_res.is_ok() && fd_res.is_ok(),
     )?;
 
     println!(
-        "\nCorpus summary ({}): {passed} passed, {failed} failed ({total} total) in {elapsed:.2}s. Peak RSS: {:.1} MiB ({} KiB, growth={:+} KiB).",
+        "\nCorpus summary ({}): {passed} passed, {failed} failed ({total} total) in {elapsed:.2}s. Peak RSS: {:.1} MiB ({} KiB, growth={:+} KiB). Open FDs: {:?}->{:?} (delta={:?}).",
         resolved.display(),
         rss.max_rss_kib as f64 / 1024.0,
         rss.max_rss_kib,
         rss.rss_growth_kib,
+        fd.start_fds,
+        fd.end_fds,
+        fd.fd_delta,
     );
     {
         let wire = total_wire.lock().unwrap();
@@ -2442,7 +2569,8 @@ fn run_corpus(
         }
         bail!("{failed} corpus regression seed(s) failed");
     }
-    rss_res
+    rss_res?;
+    fd_res
 }
 
 fn run_shrink_cmd(seed: u64, ops: usize) -> Result<()> {
@@ -2476,8 +2604,11 @@ fn run_suite(args: RunArgs) -> Result<()> {
         trace_dir,
         report_json,
         max_rss_mib,
+        max_as_mib,
     } = args;
+    apply_max_as_mib(max_as_mib)?;
     let start_rss = sample_process_rss();
+    let start_fds = sample_open_fd_count();
     let is_full_suite = replay_file.is_none() && scenario.is_none();
     let single_scenario = match (&replay_file, &scenario) {
         (None, Some(name)) => Some(Scenario::parse(name)?),
@@ -2605,6 +2736,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
                     timed_out: 1,
                     total: passed + prior_failed + 1,
                     rss: RssReport::from_snapshots(start_rss, sample_process_rss()),
+                    fd: FdReport::from_samples(start_fds, sample_open_fd_count()),
                     coverage,
                     successful_seeds: digests.report(),
                     failures: fail_list,
@@ -2795,6 +2927,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
 
     if let Some((_, err)) = early_err.lock().unwrap().take() {
         let rss = RssReport::from_snapshots(start_rss, sample_process_rss());
+        let fd = FdReport::from_samples(start_fds, sample_open_fd_count());
         let report = SimReport {
             command: "run",
             scenario: report_scenario,
@@ -2807,6 +2940,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
             timed_out: 0,
             total: passed + failed,
             rss,
+            fd,
             coverage: build_coverage_report(
                 &cov,
                 assert_coverage,
@@ -2839,6 +2973,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
             );
         }
         let rss = RssReport::from_snapshots(start_rss, sample_process_rss());
+        let fd = FdReport::from_samples(start_fds, sample_open_fd_count());
         let report = SimReport {
             command: "run",
             scenario: report_scenario,
@@ -2851,6 +2986,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
             timed_out: 0,
             total: passed + failed,
             rss,
+            fd,
             coverage: build_coverage_report(
                 &cov,
                 assert_coverage,
@@ -2866,12 +3002,16 @@ fn run_suite(args: RunArgs) -> Result<()> {
     }
 
     let rss = RssReport::from_snapshots(start_rss, sample_process_rss());
+    let fd = FdReport::from_samples(start_fds, sample_open_fd_count());
     println!(
-        "\nAll {passed} deterministic simulation run(s) passed in {:.2}s. Peak RSS: {:.1} MiB ({} KiB, growth={:+} KiB).",
+        "\nAll {passed} deterministic simulation run(s) passed in {:.2}s. Peak RSS: {:.1} MiB ({} KiB, growth={:+} KiB). Open FDs: {:?}->{:?} (delta={:?}).",
         started.elapsed().as_secs_f64(),
         rss.max_rss_kib as f64 / 1024.0,
         rss.max_rss_kib,
         rss.rss_growth_kib,
+        fd.start_fds,
+        fd.end_fds,
+        fd.fd_delta,
     );
     {
         let wire = total_wire.lock().unwrap();
@@ -2891,6 +3031,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
     }
     let cov_res = verify_coverage(&cov, assert_coverage, &require_coverage, &required);
     let rss_res = check_max_rss_gate(rss, max_rss_mib);
+    let fd_res = check_end_of_run_fd_gate(fd);
     let report = SimReport {
         command: "run",
         scenario: report_scenario,
@@ -2903,6 +3044,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
         timed_out: 0,
         total: passed,
         rss,
+        fd,
         coverage: build_coverage_report(
             &cov,
             assert_coverage,
@@ -2916,10 +3058,11 @@ fn run_suite(args: RunArgs) -> Result<()> {
     persist_optional_report(
         report_json.as_deref(),
         &report,
-        cov_res.is_ok() && rss_res.is_ok(),
+        cov_res.is_ok() && rss_res.is_ok() && fd_res.is_ok(),
     )?;
     cov_res?;
-    rss_res
+    rss_res?;
+    fd_res
 }
 
 enum RandomTarget {
@@ -3032,8 +3175,11 @@ fn run_random(args: RandomArgs) -> Result<()> {
         trace_dir,
         report_json,
         max_rss_mib,
+        max_as_mib,
     } = args;
+    apply_max_as_mib(max_as_mib)?;
     let start_rss = sample_process_rss();
+    let start_fds = sample_open_fd_count();
     let target = Arc::new(RandomTarget::parse(&scenario_arg)?);
     let workers = jobs.max(1);
     let resolved_master_seed = master_seed.unwrap_or_else(|| rand::rng().random());
@@ -3115,6 +3261,7 @@ fn run_random(args: RandomArgs) -> Result<()> {
                     timed_out: 1,
                     total: passed + failed + 1,
                     rss: RssReport::from_snapshots(start_rss, sample_process_rss()),
+                    fd: FdReport::from_samples(start_fds, sample_open_fd_count()),
                     coverage,
                     successful_seeds: digests.report(),
                     failures: fail_list,
@@ -3322,6 +3469,7 @@ fn run_random(args: RandomArgs) -> Result<()> {
         }
     }
 
+    let fd = FdReport::from_samples(start_fds, sample_open_fd_count());
     if !recorded.is_empty() {
         eprintln!("\nFailed seed(s):");
         for item in recorded.iter() {
@@ -3342,6 +3490,7 @@ fn run_random(args: RandomArgs) -> Result<()> {
             timed_out: 0,
             total: passed + failed,
             rss,
+            fd,
             coverage: build_coverage_report(
                 &cov,
                 assert_coverage,
@@ -3358,6 +3507,7 @@ fn run_random(args: RandomArgs) -> Result<()> {
 
     let cov_res = verify_coverage(&cov, assert_coverage, &require_coverage, &random_req);
     let rss_res = check_max_rss_gate(rss, max_rss_mib);
+    let fd_res = check_end_of_run_fd_gate(fd);
     let report = SimReport {
         command: "random",
         scenario: scenario_arg,
@@ -3370,6 +3520,7 @@ fn run_random(args: RandomArgs) -> Result<()> {
         timed_out: 0,
         total: passed,
         rss,
+        fd,
         coverage: build_coverage_report(
             &cov,
             assert_coverage,
@@ -3383,10 +3534,11 @@ fn run_random(args: RandomArgs) -> Result<()> {
     persist_optional_report(
         report_json.as_deref(),
         &report,
-        cov_res.is_ok() && rss_res.is_ok(),
+        cov_res.is_ok() && rss_res.is_ok() && fd_res.is_ok(),
     )?;
     cov_res?;
-    rss_res
+    rss_res?;
+    fd_res
 }
 
 fn run_perf_cmd(args: PerfArgs) -> Result<()> {
@@ -3532,6 +3684,7 @@ fn main() -> Result<()> {
             trace_dir,
             report_json,
             max_rss_mib,
+            max_as_mib,
         }) => run_corpus(
             file,
             jobs,
@@ -3540,6 +3693,7 @@ fn main() -> Result<()> {
             trace_dir,
             report_json,
             max_rss_mib,
+            max_as_mib,
         ),
     }
 }
@@ -3967,6 +4121,7 @@ mod tests {
             timed_out: 0,
             total: 20,
             rss: RssReport::default(),
+            fd: FdReport::default(),
             coverage,
             successful_seeds: vec![SeedDigest {
                 scenario: "chaos",

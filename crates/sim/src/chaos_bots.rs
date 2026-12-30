@@ -3514,9 +3514,18 @@ pub fn execute_bot_chaos_op(
                                 && r["offline_queued"] != true
                                 && r["steered"] == true
                             {
+                                let native_steer = r["native_steer"] == true;
+                                let cancelled_previous = r["cancelled_previous"] == true;
+                                // `chat.steer` takes native in-turn steer (`native_steer=true,
+                                // cancelled_previous=false`) when the live session is still in
+                                // `RunningPrompt` with no open pending permissions, and legitimately
+                                // falls back to cancel-and-reprompt (`cancelled_previous=true`,
+                                // `native_steer` false/omitted) if a pending permission or phase
+                                // transition raced while `chat.steer` was in flight.
                                 ensure!(
-                                    r["native_steer"] == true && r["cancelled_previous"] == false,
-                                    "CHAOS CODEX NATIVE STEER VIOLATION: expected initial native_steer=true, cancelled_previous=false: {r}"
+                                    (native_steer && !cancelled_previous)
+                                        || (!native_steer && cancelled_previous),
+                                    "CHAOS CODEX NATIVE STEER VIOLATION: expected (native_steer=true, cancelled_previous=false) or cancel-and-reprompt fallback (cancelled_previous=true, steered=true): {r}"
                                 );
                                 let steer_user_id = r["message"]["id"]
                                     .as_str()
@@ -3571,18 +3580,23 @@ pub fn execute_bot_chaos_op(
                                                 .collect::<Vec<_>>()
                                                 .join("")
                                         };
-                                        let expected_reply = if inject_reject {
-                                            fallback_marker.clone()
-                                        } else {
-                                            format!("[steered: {steer_prompt}]")
-                                        };
                                         let send_m = msgs.iter().find(|m| m.id == *send_uid);
                                         let steer_m = msgs.iter().find(|m| m.id == *steer_uid);
+                                        let expected_reply = if !native_steer {
+                                            None
+                                        } else if inject_reject {
+                                            Some(fallback_marker.clone())
+                                        } else {
+                                            Some(format!("[steered: {steer_prompt}]"))
+                                        };
                                         let reply_m = msgs.iter().find(|m| {
                                             m.sender_kind != canban_bots::ChatSenderKind::User
                                                 && m.status
                                                     == canban_bots::ChatMessageStatus::Completed
-                                                && text_of(m).contains(&expected_reply)
+                                                && steer_m.is_none_or(|sm| m.sequence > sm.sequence)
+                                                && expected_reply
+                                                    .as_deref()
+                                                    .is_none_or(|exp| text_of(m).contains(exp))
                                         });
                                         if healthy_link {
                                             let send_m = send_m.ok_or_else(|| {
@@ -3597,24 +3611,26 @@ pub fn execute_bot_chaos_op(
                                             })?;
                                             let reply_m = reply_m.ok_or_else(|| {
                                                 anyhow::anyhow!(
-                                                    "CHAOS CODEX NATIVE STEER VIOLATION (host={host}, thread={raw_tid}, reject={inject_reject}): expected reply {:?} missing after settle",
+                                                    "CHAOS CODEX NATIVE STEER VIOLATION (host={host}, thread={raw_tid}, native={native_steer}, reject={inject_reject}): expected reply {:?} missing after settle",
                                                     expected_reply
                                                 )
                                             })?;
                                             ensure!(
                                                 send_m.sequence < steer_m.sequence
                                                     && steer_m.sequence < reply_m.sequence,
-                                                "CHAOS CODEX NATIVE STEER CAUSAL ORDER VIOLATION (host={host}, thread={raw_tid}, reject={inject_reject}): send.seq={} steer.seq={} reply.seq={}",
+                                                "CHAOS CODEX NATIVE STEER CAUSAL ORDER VIOLATION (host={host}, thread={raw_tid}, native={native_steer}, reject={inject_reject}): send.seq={} steer.seq={} reply.seq={}",
                                                 send_m.sequence,
                                                 steer_m.sequence,
                                                 reply_m.sequence
                                             );
-                                            ensure!(
-                                                !text_of(reply_m).contains(&pre_marker),
-                                                "CHAOS CODEX NATIVE STEER PRE-STEER LEAK VIOLATION (host={host}, thread={raw_tid}, reject={inject_reject}): pre-steer text leaked into post-steer reply '{}'",
-                                                reply_m.id
-                                            );
-                                            if inject_reject {
+                                            if native_steer {
+                                                ensure!(
+                                                    !text_of(reply_m).contains(&pre_marker),
+                                                    "CHAOS CODEX NATIVE STEER PRE-STEER LEAK VIOLATION (host={host}, thread={raw_tid}, reject={inject_reject}): pre-steer text leaked into post-steer reply '{}'",
+                                                    reply_m.id
+                                                );
+                                            }
+                                            if native_steer && inject_reject {
                                                 world.hit(
                                                     "chaos.bots.codex_native_steer_reject_fallback",
                                                 );
