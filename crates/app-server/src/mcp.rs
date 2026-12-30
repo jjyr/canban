@@ -1145,25 +1145,25 @@ impl AppMcpExecutor<'_> {
                     .any(|comp| matches!(comp, std::path::Component::ParentDir)),
                 "Worktree path cannot contain '..'"
             );
-            let (projects, managed) = {
+            let (projects, cards, managed) = {
                 let store = self.server.store.lock().unwrap();
                 let db = store.db();
-                (db.list::<Project>()?, db.list::<ManagedWorktree>()?)
+                (
+                    db.list::<Project>()?,
+                    db.list::<Card>()?
+                        .into_iter()
+                        .filter(|c| c.removed_at.is_none())
+                        .collect::<Vec<_>>(),
+                    db.list::<ManagedWorktree>()?,
+                )
             };
             let ops = self.server.ops();
-            if let Some(wt) = ops.find_matching_path(raw_path, &managed, |w| &w.path)
-                && let Some(proj) = projects.iter().find(|p| p.id == wt.project_id)
-            {
-                proj.clone()
-            } else if let Some(proj) = projects.iter().find(|proj| {
-                ops.paths_match(&proj.directory, raw_path)
-                    || ops
-                        .find_matching_path(
-                            raw_path,
-                            &ops.list_git_worktrees(Path::new(&proj.directory)),
-                            |gw| &gw.path,
-                        )
-                        .is_some()
+            let _permit = self.server.check();
+            if let Some(proj) = projects.iter().find(|proj| {
+                ops.resolve_project_checkout(proj, &cards, &managed, raw_path)
+                    .ok()
+                    .flatten()
+                    .is_some()
             }) {
                 proj.clone()
             } else {
@@ -3903,19 +3903,28 @@ fn resolve_worktree_target(
     }
 
     if let Some(raw_path) = req_path {
-        ensure!(
-            !Path::new(raw_path)
-                .components()
-                .any(|comp| matches!(comp, std::path::Component::ParentDir)),
-            "Worktree path cannot contain '..'"
-        );
+        let cards: Vec<Card> = {
+            let store = server.store.lock().unwrap();
+            store
+                .db()
+                .list::<Card>()?
+                .into_iter()
+                .filter(|c| c.project_id == project.id && c.removed_at.is_none())
+                .collect()
+        };
+        let resolved = {
+            let _permit = server.check();
+            ops.resolve_project_checkout(project, &cards, managed, raw_path)?
+        };
         if require_managed {
             ensure!(
                 !ops.paths_match(raw_path, &project.directory),
                 "Refusing to remove the main repository directory"
             );
-            let wt = ops
-                .find_matching_path(raw_path, managed, |w| &w.path)
+            let wt = resolved
+                .as_ref()
+                .and_then(|co| co.managed_worktree_id.as_deref())
+                .and_then(|id| managed.iter().find(|w| w.id == id))
                 .with_context(|| {
                     format!(
                         "Path '{raw_path}' is not a managed worktree of Project '{}'",
@@ -3924,34 +3933,32 @@ fn resolve_worktree_target(
                 })?;
             return Ok(ResolvedWorktreeTarget::from_managed(wt));
         }
-        if let Some(wt) = ops.find_matching_path(raw_path, managed, |w| &w.path) {
+        let Some(co) = resolved else {
+            bail!(
+                "Path '{raw_path}' does not belong to any Git worktree of Project '{}'",
+                project.name
+            );
+        };
+        if let Some(wt_id) = co.managed_worktree_id.as_deref()
+            && let Some(wt) = managed.iter().find(|w| w.id == wt_id)
+        {
             return Ok(ResolvedWorktreeTarget::from_managed(wt));
         }
-        let git_wts = ops.list_git_worktrees(Path::new(&project.directory));
-        if let Some(gw) = ops.find_matching_path(raw_path, &git_wts, |w| &w.path) {
-            return Ok(ResolvedWorktreeTarget {
-                worktree_id: None,
-                path: gw.path.clone(),
-                branch: gw.branch.clone(),
-                base_branch: project.target_branch.clone(),
-            });
-        }
-        if ops.paths_match(raw_path, &project.directory) {
-            let validated_branch = req_branch
+        let branch = if co.kind == canban_types::ProjectCheckoutKind::Project {
+            req_branch
                 .map(|b| ops.parse_branch_name(b))
                 .transpose()?
-                .map(str::to_owned);
-            return Ok(ResolvedWorktreeTarget {
-                worktree_id: None,
-                path: project.directory.clone(),
-                branch: validated_branch,
-                base_branch: project.target_branch.clone(),
-            });
-        }
-        bail!(
-            "Path '{raw_path}' does not belong to any Git worktree of Project '{}'",
-            project.name
-        );
+                .map(str::to_owned)
+                .or(co.branch)
+        } else {
+            co.branch
+        };
+        return Ok(ResolvedWorktreeTarget {
+            worktree_id: None,
+            path: co.path,
+            branch,
+            base_branch: project.target_branch.clone(),
+        });
     }
 
     if let Some(raw_branch) = req_branch {

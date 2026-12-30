@@ -419,57 +419,27 @@ impl AppServer {
                     };
                     let default_path = card_opt
                         .as_ref()
-                        .and_then(|c| {
-                            c.workspace
-                                .as_ref()
-                                .map(|w| w.path.trim())
-                                .filter(|s| !s.is_empty())
-                                .or_else(|| {
-                                    c.worktree
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                })
-                        })
+                        .and_then(|c| c.checkout())
+                        .map(|co| co.path)
                         .unwrap_or(project.directory.as_str())
                         .to_owned();
-                    let known_match = if ops.paths_match(&req_path, &project.directory) {
-                        Some(project.directory.clone())
-                    } else {
-                        let managed: Vec<ManagedWorktree> = db
-                            .list::<ManagedWorktree>()?
-                            .into_iter()
-                            .filter(|w| w.project_id == project.id)
-                            .collect();
-                        if let Some(m) = ops.find_matching_path(&req_path, &managed, |w| &w.path) {
-                            Some(m.path.clone())
-                        } else {
-                            let cards: Vec<Card> = db
-                                .list::<Card>()?
-                                .into_iter()
-                                .filter(|c| c.project_id == project.id && c.removed_at.is_none())
-                                .collect();
-                            cards.iter().find_map(|c| {
-                                let p = c
-                                    .workspace
-                                    .as_ref()
-                                    .map(|w| w.path.as_str())
-                                    .filter(|s| !s.trim().is_empty())
-                                    .or(c.worktree.as_deref())?;
-                                ops.paths_match(&req_path, p).then(|| p.to_owned())
-                            })
-                        }
-                    };
-                    (project, default_path, known_match)
+                    let managed: Vec<ManagedWorktree> = db
+                        .list::<ManagedWorktree>()?
+                        .into_iter()
+                        .filter(|w| w.project_id == project.id)
+                        .collect();
+                    let cards: Vec<Card> = db
+                        .list::<Card>()?
+                        .into_iter()
+                        .filter(|c| c.project_id == project.id && c.removed_at.is_none())
+                        .collect();
+                    (project, default_path, cards, managed)
                 };
-                let (project, default_path, known_match) = pre;
-                let canonical_path = if let Some(matched) = known_match {
-                    matched
-                } else {
+                let (project, default_path, cards, managed) = pre;
+                let canonical_path = {
                     let _permit = self.check();
-                    let git_wts = ops.list_git_worktrees(Path::new(&project.directory));
-                    ops.find_matching_path(&req_path, &git_wts, |w| &w.path)
-                        .map(|gw| gw.path.clone())
+                    ops.resolve_project_checkout(&project, &cards, &managed, &req_path)?
+                        .map(|co| co.path)
                         .with_context(|| {
                             format!(
                                 "Path '{req_path}' does not belong to any Git worktree of Project '{}'",

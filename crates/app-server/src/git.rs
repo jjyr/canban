@@ -18,7 +18,6 @@ pub(super) struct CheckoutResolution {
     pub cwd: String,
     pub is_project_root: bool,
     pub card_id: Option<String>,
-    pub checkouts: Vec<Value>,
 }
 
 impl AppServer {
@@ -83,7 +82,6 @@ impl AppServer {
                 cwd: self.resolve_git_repository(p, false)?,
                 is_project_root: false,
                 card_id: None,
-                checkouts: Vec::new(),
             });
         }
         let (project, card_from_param, cards, managed) = {
@@ -116,46 +114,6 @@ impl AppServer {
         };
 
         let ops = self.ops();
-
-        let mut checkouts = Vec::<Value>::new();
-        checkouts.push(json!({
-            "kind": "project",
-            "label": format!("{} (main)", project.name),
-            "path": project.directory,
-            "branch": project.target_branch,
-        }));
-
-        let mut allowed_paths: Vec<(String, Option<String>)> =
-            vec![(project.directory.clone(), None)];
-
-        for c in &cards {
-            if let Some(wt_path) = c.worktree.as_deref().filter(|s| !s.is_empty()) {
-                allowed_paths.push((wt_path.to_owned(), Some(c.id.clone())));
-                if c.active() {
-                    checkouts.push(json!({
-                        "kind": "card",
-                        "card_id": c.id,
-                        "card_number": c.number,
-                        "label": format!("#{} {}", c.number, c.title),
-                        "path": wt_path,
-                        "branch": c.branch,
-                    }));
-                }
-            }
-        }
-        for wt in &managed {
-            if !wt.path.is_empty() {
-                allowed_paths.push((wt.path.clone(), None));
-                checkouts.push(json!({
-                    "kind": "worktree",
-                    "worktree_id": wt.id,
-                    "label": format!("{} (worktree)", wt.branch),
-                    "path": wt.path,
-                    "branch": wt.branch,
-                }));
-            }
-        }
-
         let requested_cwd = p["cwd"]
             .as_str()
             .map(str::trim)
@@ -163,33 +121,20 @@ impl AppServer {
             .or_else(|| {
                 card_from_param
                     .as_ref()
-                    .and_then(|c| c.worktree.as_deref())
-                    .filter(|s| !s.is_empty())
+                    .and_then(|c| c.checkout())
+                    .map(|co| co.path)
             });
 
         let (resolved_cwd, matched_card) = if let Some(req) = requested_cwd {
-            ensure!(
-                !Path::new(req)
-                    .components()
-                    .any(|comp| matches!(comp, std::path::Component::ParentDir)),
-                "Checkout path cannot contain '..'"
-            );
-            let found = ops
-                .find_matching_path(req, &allowed_paths, |(ap, _)| ap)
-                .map(|(ap, cid)| (ap.clone(), cid.clone()))
-                .or_else(|| {
-                    // Lazy fallback for external Git worktrees created outside Canban.
-                    let git_wts = ops.list_git_worktrees(Path::new(&project.directory));
-                    ops.find_matching_path(req, &git_wts, |wt| &wt.path)
-                        .map(|wt| (wt.path.clone(), None))
-                });
-            let Some((path, cid)) = found else {
+            let _permit = self.check();
+            let Some(resolved) = ops.resolve_project_checkout(&project, &cards, &managed, req)?
+            else {
                 bail!(
                     "Directory '{req}' is outside registered checkouts for Project {}",
                     project.name
                 );
             };
-            (path, cid)
+            (resolved.path, resolved.card_id)
         } else {
             (
                 project.directory.clone(),
@@ -197,7 +142,7 @@ impl AppServer {
             )
         };
 
-        let is_project_root = resolved_cwd == project.directory;
+        let is_project_root = ops.paths_match(&resolved_cwd, &project.directory);
         let card_id = matched_card.or_else(|| card_from_param.map(|c| c.id));
 
         Ok(CheckoutResolution {
@@ -205,7 +150,6 @@ impl AppServer {
             cwd: resolved_cwd,
             is_project_root,
             card_id,
-            checkouts,
         })
     }
 
@@ -283,20 +227,35 @@ impl AppServer {
     }
 
     fn git_refs_rpc(&self, p: Value) -> Result<Value> {
-        let mut ctx = self.resolve_git_checkout(&p)?;
+        let ctx = self.resolve_git_checkout(&p)?;
+        let overlay = if let Some(project) = ctx.project.as_ref() {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            let cards: Vec<Card> = db
+                .list::<Card>()?
+                .into_iter()
+                .filter(|c| c.project_id == project.id && c.removed_at.is_none())
+                .collect();
+            let managed: Vec<ManagedWorktree> = db
+                .list::<ManagedWorktree>()?
+                .into_iter()
+                .filter(|w| w.project_id == project.id)
+                .collect();
+            Some((cards, managed))
+        } else {
+            None
+        };
         let _permit = self.check();
         let ops = self.ops();
-        let (sync_remote, github_default, worktree_source) = match ctx.project.as_ref() {
+        let (sync_remote, github_default) = match ctx.project.as_ref() {
             Some(project) => (
                 Some(self.resolve_sync_remote(&ops, project)),
                 self.cached_github_default_branch(project),
-                project.directory.as_str(),
             ),
             None => (
                 ops.resolve_remote_name(None, Path::new(&ctx.cwd), None)
                     .ok(),
                 None,
-                ctx.cwd.as_str(),
             ),
         };
         let mut resp = ops.git_refs_at(
@@ -305,63 +264,23 @@ impl AppServer {
             sync_remote.as_deref(),
             github_default.as_deref(),
         )?;
-        for wt in ops.list_git_worktrees(Path::new(worktree_source)) {
-            let label = wt
-                .branch
-                .as_deref()
-                .map(|b| format!("{b} (worktree)"))
-                .unwrap_or_else(|| {
-                    Path::new(&wt.path)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&wt.path)
-                        .to_owned()
-                });
-            ctx.checkouts.push(json!({
-                "kind": "worktree",
-                "label": label,
-                "path": wt.path,
-                "branch": wt.branch,
-            }));
-        }
-        if ctx.checkouts.is_empty() {
-            ctx.checkouts.push(json!({
-                "kind": "worktree",
-                "path": ctx.cwd,
-                "branch": resp["current_branch"],
-            }));
-        }
+        let checkouts = match (ctx.project.as_ref(), overlay.as_ref()) {
+            (Some(project), Some((cards, managed))) => {
+                ops.list_project_checkouts(project, cards, managed)
+            }
+            _ => ops.list_standalone_checkouts(&ctx.cwd, resp["current_branch"].as_str()),
+        };
         // Match on this host's canonical checkout path, never on a branch name.
         // Multiple active Cards sharing a directory are deliberately unassigned.
-        let canonical = |path: &str| {
-            ops.host
-                .canonical(Path::new(path))
-                .unwrap_or_else(|_| PathBuf::from(path))
+        let related_card_id = checkouts
+            .iter()
+            .find(|co| ops.paths_match(&co.path, &ctx.cwd))
+            .and_then(|co| co.card_id.clone());
+        resp["related_card_id"] = match related_card_id {
+            Some(id) => json!(id),
+            None => Value::Null,
         };
-        let active = canonical(&ctx.cwd);
-        let mut related = std::collections::BTreeSet::new();
-        for checkout in &ctx.checkouts {
-            if checkout["kind"] == "card"
-                && canonical(checkout["path"].as_str().unwrap_or("")) == active
-                && let Some(id) = checkout["card_id"].as_str()
-            {
-                related.insert(id.to_owned());
-            }
-        }
-        resp["related_card_id"] = if related.len() == 1 {
-            json!(related.into_iter().next())
-        } else {
-            Value::Null
-        };
-        let mut seen = std::collections::BTreeSet::new();
-        resp["checkouts"] = json!(
-            ctx.checkouts
-                .into_iter()
-                .filter(|checkout| {
-                    seen.insert(canonical(checkout["path"].as_str().unwrap_or("")))
-                })
-                .collect::<Vec<_>>()
-        );
+        resp["checkouts"] = serde_json::to_value(checkouts)?;
         Ok(resp)
     }
 

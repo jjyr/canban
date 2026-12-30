@@ -790,6 +790,36 @@ pub struct WorkspaceBinding {
     pub base_commit: Option<String>,
     pub target_branch: Option<String>,
 }
+
+/// Borrowed checkout path and optional branch derived from a [`Card`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardCheckout<'a> {
+    pub path: &'a str,
+    pub branch: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectCheckoutKind {
+    Project,
+    Card,
+    ManagedWorktree,
+    ExternalWorktree,
+}
+
+/// Canonical physical Git checkout belonging to a Project (or standalone repository).
+/// Display metadata (such as card number/title) is derived by consumers from `card_id`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectCheckout {
+    pub kind: ProjectCheckoutKind,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_worktree_id: Option<String>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Card {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2717,6 +2747,35 @@ pub enum CardContent {
     GitHubPr { source: GitHubIssueRef },
 }
 impl Card {
+    /// Canonical derivation from a Card to its bound physical checkout path and branch,
+    /// encapsulating the legacy `workspace` vs `worktree` field split.
+    pub fn checkout(&self) -> Option<CardCheckout<'_>> {
+        let ws_path = self
+            .workspace
+            .as_ref()
+            .map(|w| w.path.trim())
+            .filter(|s| !s.is_empty());
+        let wt_path = self
+            .worktree
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let path = ws_path.or(wt_path)?;
+        let branch = self
+            .workspace
+            .as_ref()
+            .and_then(|w| w.branch.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        Some(CardCheckout { path, branch })
+    }
+
     pub fn board_rank(&self) -> i64 {
         self.board_order.unwrap_or_else(|| {
             i64::try_from(self.number)
