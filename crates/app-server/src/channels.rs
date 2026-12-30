@@ -1437,6 +1437,9 @@ impl AppServer {
         }
 
         if events.is_empty() {
+            if last_offset.is_some() {
+                canban_types::dst_mark!("channel.inbound_dedup_skipped");
+            }
             return Ok(0);
         }
 
@@ -1733,6 +1736,7 @@ impl AppServer {
                     };
                     let (saved_msg, created) = db.append_chat_message(&msg)?;
                     if !created {
+                        canban_types::dst_mark!("channel.inbound_dedup_skipped");
                         return Ok(PostTxAction::None);
                     }
 

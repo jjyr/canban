@@ -27,6 +27,14 @@ const AUTO_SHRINK_MAX_ATTEMPTS: usize = 32;
 const AUTO_SHRINK_TIME_BUDGET: Duration = Duration::from_secs(30);
 const COLD_PROPERTIES_TOP_N: usize = 10;
 const NEVER_COVERAGE_PROPERTIES: &[&str] = &["exec.blocked_command"];
+/// Production `canban_types::dst_mark!` probes observed around every simulated seed and
+/// bridged into `CoverageTracker` under `"dst_mark.<name>"`.
+const TRACKED_DST_MARKS: &[&str] = &[
+    "channel.inbound_dedup_skipped",
+    "acp.live_session_evicted",
+    "push_supervisor.retry_scheduled",
+    "web_engine.ws_connecting_offline_close",
+];
 /// Worker thread stack size for parallel simulation runners (`--jobs > 1`).
 /// Rust defaults worker threads to 2 MiB (versus 8 MiB on the main thread),
 /// which debug-mode async futures in deep multi-host/workspace scenarios can
@@ -86,6 +94,9 @@ struct RunArgs {
     /// Optional path to write a structured JSON summary report (written on both pass and fail).
     #[arg(long)]
     report_json: Option<PathBuf>,
+    /// Optional peak RSS ceiling in MiB; fails the run if process peak RSS exceeds this limit.
+    #[arg(long)]
+    max_rss_mib: Option<u64>,
 }
 
 impl Default for RunArgs {
@@ -104,6 +115,7 @@ impl Default for RunArgs {
             require_coverage: Vec::new(),
             trace_dir: PathBuf::from(".local/sim-failures"),
             report_json: None,
+            max_rss_mib: None,
         }
     }
 }
@@ -151,6 +163,9 @@ struct RandomArgs {
     /// Optional path to write a structured JSON summary report (written on both pass and fail).
     #[arg(long)]
     report_json: Option<PathBuf>,
+    /// Optional peak RSS ceiling in MiB; fails the run if process peak RSS exceeds this limit.
+    #[arg(long)]
+    max_rss_mib: Option<u64>,
 }
 
 /// Configuration arguments for `canban-sim perf`.
@@ -212,6 +227,9 @@ enum Command {
         /// Optional path to write a structured JSON summary report (written on both pass and fail).
         #[arg(long)]
         report_json: Option<PathBuf>,
+        /// Optional peak RSS ceiling in MiB; fails the run if process peak RSS exceeds this limit.
+        #[arg(long)]
+        max_rss_mib: Option<u64>,
     },
 }
 
@@ -385,6 +403,123 @@ impl VacuousFaultSeeds {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RssSnapshot {
+    current_rss_kib: u64,
+    peak_rss_kib: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RssReport {
+    start_rss_kib: u64,
+    end_rss_kib: u64,
+    rss_growth_kib: i64,
+    max_rss_kib: u64,
+}
+
+impl RssReport {
+    fn from_snapshots(start: RssSnapshot, end: RssSnapshot) -> Self {
+        let start_rss_kib = start.current_rss_kib;
+        let end_rss_kib = end.current_rss_kib;
+        let max_rss_kib = start
+            .peak_rss_kib
+            .max(end.peak_rss_kib)
+            .max(start_rss_kib)
+            .max(end_rss_kib);
+        let rss_growth_kib = (end_rss_kib as i64).saturating_sub(start_rss_kib as i64);
+        Self {
+            start_rss_kib,
+            end_rss_kib,
+            rss_growth_kib,
+            max_rss_kib,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_process_rss() -> RssSnapshot {
+    let mut current_rss_kib = 0u64;
+    let mut peak_rss_kib = 0u64;
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                current_rss_kib = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                peak_rss_kib = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+            }
+        }
+    }
+    RssSnapshot {
+        current_rss_kib,
+        peak_rss_kib: peak_rss_kib.max(current_rss_kib),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn sample_process_rss() -> RssSnapshot {
+    #[repr(C)]
+    struct Timeval {
+        tv_sec: i64,
+        tv_usec: i32,
+    }
+    #[repr(C)]
+    struct Rusage {
+        ru_utime: Timeval,
+        ru_stime: Timeval,
+        ru_maxrss: i64,
+        ru_rest: [i64; 13],
+    }
+    unsafe extern "C" {
+        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+    }
+    const RUSAGE_SELF: i32 = 0;
+    let mut usage = std::mem::MaybeUninit::<Rusage>::zeroed();
+    // SAFETY: `getrusage(RUSAGE_SELF, &mut usage)` writes a valid `rusage` struct on success.
+    let rc = unsafe { getrusage(RUSAGE_SELF, usage.as_mut_ptr()) };
+    if rc == 0 {
+        let usage = unsafe { usage.assume_init() };
+        // macOS reports `ru_maxrss` in bytes.
+        let peak_rss_kib = u64::try_from(usage.ru_maxrss).unwrap_or(0) / 1024;
+        RssSnapshot {
+            current_rss_kib: peak_rss_kib,
+            peak_rss_kib,
+        }
+    } else {
+        RssSnapshot::default()
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn sample_process_rss() -> RssSnapshot {
+    RssSnapshot::default()
+}
+
+fn check_max_rss_gate(rss: RssReport, max_rss_mib: Option<u64>) -> Result<()> {
+    let Some(limit_mib) = max_rss_mib else {
+        return Ok(());
+    };
+    let limit_kib = limit_mib.saturating_mul(1024);
+    if rss.max_rss_kib > limit_kib {
+        let peak_mib = rss.max_rss_kib as f64 / 1024.0;
+        bail!(
+            "Peak RSS gate FAILED: peak RSS {peak_mib:.1} MiB ({} KiB) exceeded --max-rss-mib {limit_mib} ({limit_kib} KiB) [start={} KiB, end={} KiB, growth={:+} KiB]",
+            rss.max_rss_kib,
+            rss.start_rss_kib,
+            rss.end_rss_kib,
+            rss.rss_growth_kib,
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct SimReport {
     command: &'static str,
@@ -397,6 +532,7 @@ struct SimReport {
     failed: u64,
     timed_out: u64,
     total: u64,
+    rss: RssReport,
     coverage: CoverageReport,
     successful_seeds: Vec<SeedDigest>,
     failures: Vec<FailureReport>,
@@ -465,6 +601,12 @@ impl SimReport {
             "failed": self.failed,
             "timed_out": self.timed_out,
             "total": self.total,
+            "rss": {
+                "start_rss_kib": self.rss.start_rss_kib,
+                "end_rss_kib": self.rss.end_rss_kib,
+                "rss_growth_kib": self.rss.rss_growth_kib,
+                "max_rss_kib": self.rss.max_rss_kib,
+            },
             "coverage": {
                 "distinct_properties": self.coverage.distinct_properties,
                 "required_passed": self.coverage.required_passed,
@@ -839,6 +981,10 @@ fn execute_seed_caught(
 ) -> (Result<u64>, CoverageTracker, WirePayloadTracker) {
     trace::reset_thread_coverage();
     wire_telemetry::reset_thread_wire_telemetry();
+    let mark_scopes: Vec<canban_types::dst_marks::MarkScope> = TRACKED_DST_MARKS
+        .iter()
+        .map(|&name| canban_types::dst_marks::check_mark(name))
+        .collect();
     trace::record_coverage_hit("sim.scenario.started");
     trace::record_coverage_hit(&format!("sim.scenario.{}", sc.name()));
     let outcome = match catch_unwind(AssertUnwindSafe(|| scenarios::run_scenario(sc, seed, ops))) {
@@ -849,7 +995,13 @@ fn execute_seed_caught(
         Ok(Err(e)) => Err(e),
         Err(payload) => Err(anyhow!("PANIC: {}", format_panic_payload(payload.as_ref()))),
     };
-    let cov = trace::take_thread_coverage();
+    let mut cov = trace::take_thread_coverage();
+    for scope in mark_scopes {
+        let hits = scope.hits();
+        if hits > 0 {
+            cov.hit_n(&format!("dst_mark.{}", scope.name()), hits);
+        }
+    }
     let wire = wire_telemetry::take_thread_wire_telemetry();
     (outcome, cov, wire)
 }
@@ -1104,6 +1256,7 @@ const TRANSPORT_AUTH_REQUIRED_COVERAGE: &[&str] = &[
     "transport_auth.heartbeat_timeout_recovery",
     "transport_auth.stream_rst",
     "oracle.auth_failed_zero_dials_checked",
+    "dst_mark.push_supervisor.retry_scheduled",
 ];
 
 const UI_PERF_ASYNC_REQUIRED_COVERAGE: &[&str] = &[
@@ -1239,6 +1392,7 @@ const ACP_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "acp.offline_multi_send_and_steer_cancel_verified",
     "acp.archive_mid_stream_cancels_and_rejects",
     "acp.card_thread_new_context_persisted",
+    "dst_mark.acp.live_session_evicted",
 ];
 
 const ACP_SUBAGENT_PROTOCOLS_REQUIRED_COVERAGE: &[&str] = &[
@@ -1403,6 +1557,7 @@ const WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.network_health_degraded_and_watchdog",
     "web_flaky.drafts_and_acp_runtimes_session_isolation",
     "web_flaky.webui_live_steer_dom_order_and_reload_parity",
+    "dst_mark.web_engine.ws_connecting_offline_close",
 ];
 
 const CLIENT_PAGES_REQUIRED_COVERAGE: &[&str] = &[
@@ -1445,6 +1600,7 @@ const CHANNEL_TELEGRAM_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "channel.dm_scope_isolation_verified",
     "channel.binding_precedence_verified",
     "channel.dual_write_failpoints_verified",
+    "dst_mark.channel.inbound_dedup_skipped",
 ];
 
 const CHANNEL_SECURITY_AND_FORMATTING_REQUIRED_COVERAGE: &[&str] = &[
@@ -1461,6 +1617,7 @@ const CHANNEL_MULTIPLATFORM_AND_ACP_MODE_REQUIRED_COVERAGE: &[&str] = &[
     "channel.untrusted_external_guardrail_under_default_auto_verified",
     "acp.mode_and_reasoning_effort_verified",
     "acp.runtime_defaults_unified_session_verified",
+    "dst_mark.channel.inbound_dedup_skipped",
 ];
 
 const AGY_SWARM_REQUIRED_COVERAGE: &[&str] = &[
@@ -1979,7 +2136,9 @@ fn run_corpus(
     seed_timeout: Option<u64>,
     trace_dir: PathBuf,
     report_json: Option<PathBuf>,
+    max_rss_mib: Option<u64>,
 ) -> Result<()> {
+    let start_rss = sample_process_rss();
     let resolved = resolve_corpus_path(&file);
     let entries = load_replay_file(&resolved, default_ops)?;
     let total = entries.len();
@@ -2071,6 +2230,7 @@ fn run_corpus(
                     failed,
                     timed_out: 1,
                     total: passed + failed + 1,
+                    rss: RssReport::from_snapshots(start_rss, sample_process_rss()),
                     coverage,
                     successful_seeds: digests.report(),
                     failures: fail_list,
@@ -2197,6 +2357,8 @@ fn run_corpus(
     let mut recorded = failures.lock().unwrap();
     recorded.sort_by_key(|f| f.index);
     let cov = total_coverage.lock().unwrap();
+    let rss = RssReport::from_snapshots(start_rss, sample_process_rss());
+    let rss_res = check_max_rss_gate(rss, max_rss_mib);
 
     let report = SimReport {
         command: "corpus",
@@ -2209,15 +2371,23 @@ fn run_corpus(
         failed,
         timed_out: 0,
         total: passed + failed,
+        rss,
         coverage: build_coverage_report(&cov, false, &[], &[], Some(&vacuous_seeds)),
         successful_seeds: digests.report(),
         failures: recorded.iter().map(|f| f.report.clone()).collect(),
     };
-    persist_optional_report(report_json.as_deref(), &report, recorded.is_empty())?;
+    persist_optional_report(
+        report_json.as_deref(),
+        &report,
+        recorded.is_empty() && rss_res.is_ok(),
+    )?;
 
     println!(
-        "\nCorpus summary ({}): {passed} passed, {failed} failed ({total} total) in {elapsed:.2}s.",
+        "\nCorpus summary ({}): {passed} passed, {failed} failed ({total} total) in {elapsed:.2}s. Peak RSS: {:.1} MiB ({} KiB, growth={:+} KiB).",
         resolved.display(),
+        rss.max_rss_kib as f64 / 1024.0,
+        rss.max_rss_kib,
+        rss.rss_growth_kib,
     );
     {
         let wire = total_wire.lock().unwrap();
@@ -2239,7 +2409,7 @@ fn run_corpus(
         }
         bail!("{failed} corpus regression seed(s) failed");
     }
-    Ok(())
+    rss_res
 }
 
 fn run_shrink_cmd(seed: u64, ops: usize) -> Result<()> {
@@ -2272,7 +2442,9 @@ fn run_suite(args: RunArgs) -> Result<()> {
         require_coverage,
         trace_dir,
         report_json,
+        max_rss_mib,
     } = args;
+    let start_rss = sample_process_rss();
     let is_full_suite = replay_file.is_none() && scenario.is_none();
     let single_scenario = match (&replay_file, &scenario) {
         (None, Some(name)) => Some(Scenario::parse(name)?),
@@ -2399,6 +2571,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
                     failed: prior_failed,
                     timed_out: 1,
                     total: passed + prior_failed + 1,
+                    rss: RssReport::from_snapshots(start_rss, sample_process_rss()),
                     coverage,
                     successful_seeds: digests.report(),
                     failures: fail_list,
@@ -2588,6 +2761,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
     let failed = recorded.len() as u64;
 
     if let Some((_, err)) = early_err.lock().unwrap().take() {
+        let rss = RssReport::from_snapshots(start_rss, sample_process_rss());
         let report = SimReport {
             command: "run",
             scenario: report_scenario,
@@ -2599,6 +2773,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
             failed,
             timed_out: 0,
             total: passed + failed,
+            rss,
             coverage: build_coverage_report(
                 &cov,
                 assert_coverage,
@@ -2630,6 +2805,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
                 item.seed, item.scenario, item.ops, item.replay
             );
         }
+        let rss = RssReport::from_snapshots(start_rss, sample_process_rss());
         let report = SimReport {
             command: "run",
             scenario: report_scenario,
@@ -2641,6 +2817,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
             failed,
             timed_out: 0,
             total: passed + failed,
+            rss,
             coverage: build_coverage_report(
                 &cov,
                 assert_coverage,
@@ -2655,9 +2832,13 @@ fn run_suite(args: RunArgs) -> Result<()> {
         bail!("{failed} deterministic simulation run(s) failed");
     }
 
+    let rss = RssReport::from_snapshots(start_rss, sample_process_rss());
     println!(
-        "\nAll {passed} deterministic simulation run(s) passed in {:.2}s.",
-        started.elapsed().as_secs_f64()
+        "\nAll {passed} deterministic simulation run(s) passed in {:.2}s. Peak RSS: {:.1} MiB ({} KiB, growth={:+} KiB).",
+        started.elapsed().as_secs_f64(),
+        rss.max_rss_kib as f64 / 1024.0,
+        rss.max_rss_kib,
+        rss.rss_growth_kib,
     );
     {
         let wire = total_wire.lock().unwrap();
@@ -2676,6 +2857,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
         print_cold_properties_table(&cov, COLD_PROPERTIES_TOP_N);
     }
     let cov_res = verify_coverage(&cov, assert_coverage, &require_coverage, &required);
+    let rss_res = check_max_rss_gate(rss, max_rss_mib);
     let report = SimReport {
         command: "run",
         scenario: report_scenario,
@@ -2687,6 +2869,7 @@ fn run_suite(args: RunArgs) -> Result<()> {
         failed: 0,
         timed_out: 0,
         total: passed,
+        rss,
         coverage: build_coverage_report(
             &cov,
             assert_coverage,
@@ -2697,8 +2880,13 @@ fn run_suite(args: RunArgs) -> Result<()> {
         successful_seeds: digests.report(),
         failures: Vec::new(),
     };
-    persist_optional_report(report_json.as_deref(), &report, cov_res.is_ok())?;
-    cov_res
+    persist_optional_report(
+        report_json.as_deref(),
+        &report,
+        cov_res.is_ok() && rss_res.is_ok(),
+    )?;
+    cov_res?;
+    rss_res
 }
 
 enum RandomTarget {
@@ -2810,7 +2998,9 @@ fn run_random(args: RandomArgs) -> Result<()> {
         auto_shrink,
         trace_dir,
         report_json,
+        max_rss_mib,
     } = args;
+    let start_rss = sample_process_rss();
     let target = Arc::new(RandomTarget::parse(&scenario_arg)?);
     let workers = jobs.max(1);
     let resolved_master_seed = master_seed.unwrap_or_else(|| rand::rng().random());
@@ -2891,6 +3081,7 @@ fn run_random(args: RandomArgs) -> Result<()> {
                     failed,
                     timed_out: 1,
                     total: passed + failed + 1,
+                    rss: RssReport::from_snapshots(start_rss, sample_process_rss()),
                     coverage,
                     successful_seeds: digests.report(),
                     failures: fail_list,
@@ -3071,10 +3262,14 @@ fn run_random(args: RandomArgs) -> Result<()> {
     let recorded = failures.lock().unwrap();
     let cov = total_coverage.lock().unwrap();
     let random_req = random_required_coverage(&scenario_arg, passed, &cov);
+    let rss = RssReport::from_snapshots(start_rss, sample_process_rss());
 
     println!(
-        "\nrandom-sim summary: {passed} passed, {failed} failed ({} total, master_seed={resolved_master_seed}) in {elapsed:.2}s.",
-        passed + failed
+        "\nrandom-sim summary: {passed} passed, {failed} failed ({} total, master_seed={resolved_master_seed}) in {elapsed:.2}s. Peak RSS: {:.1} MiB ({} KiB, growth={:+} KiB).",
+        passed + failed,
+        rss.max_rss_kib as f64 / 1024.0,
+        rss.max_rss_kib,
+        rss.rss_growth_kib,
     );
     print_fault_telemetry_table(&cov);
     print_cold_properties_table(&cov, COLD_PROPERTIES_TOP_N);
@@ -3113,6 +3308,7 @@ fn run_random(args: RandomArgs) -> Result<()> {
             failed,
             timed_out: 0,
             total: passed + failed,
+            rss,
             coverage: build_coverage_report(
                 &cov,
                 assert_coverage,
@@ -3128,6 +3324,7 @@ fn run_random(args: RandomArgs) -> Result<()> {
     }
 
     let cov_res = verify_coverage(&cov, assert_coverage, &require_coverage, &random_req);
+    let rss_res = check_max_rss_gate(rss, max_rss_mib);
     let report = SimReport {
         command: "random",
         scenario: scenario_arg,
@@ -3139,6 +3336,7 @@ fn run_random(args: RandomArgs) -> Result<()> {
         failed: 0,
         timed_out: 0,
         total: passed,
+        rss,
         coverage: build_coverage_report(
             &cov,
             assert_coverage,
@@ -3149,8 +3347,13 @@ fn run_random(args: RandomArgs) -> Result<()> {
         successful_seeds: digests.report(),
         failures: Vec::new(),
     };
-    persist_optional_report(report_json.as_deref(), &report, cov_res.is_ok())?;
-    cov_res
+    persist_optional_report(
+        report_json.as_deref(),
+        &report,
+        cov_res.is_ok() && rss_res.is_ok(),
+    )?;
+    cov_res?;
+    rss_res
 }
 
 fn run_perf_cmd(args: PerfArgs) -> Result<()> {
@@ -3203,7 +3406,16 @@ fn main() -> Result<()> {
             seed_timeout,
             trace_dir,
             report_json,
-        }) => run_corpus(file, jobs, ops, seed_timeout, trace_dir, report_json),
+            max_rss_mib,
+        }) => run_corpus(
+            file,
+            jobs,
+            ops,
+            seed_timeout,
+            trace_dir,
+            report_json,
+            max_rss_mib,
+        ),
     }
 }
 
@@ -3629,6 +3841,7 @@ mod tests {
             failed: 1,
             timed_out: 0,
             total: 20,
+            rss: RssReport::default(),
             coverage,
             successful_seeds: vec![SeedDigest {
                 scenario: "chaos",
