@@ -3318,7 +3318,7 @@ fn verify_pi_native_rpc_discovery_and_wire(world: &mut SimWorld) -> Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async {
-        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024); // [B-INTERNAL] in-process PiRpcSession stdio pipe
         let (client_r, client_w) = tokio::io::split(client_io);
         let (server_r, mut server_w) = tokio::io::split(server_io);
 

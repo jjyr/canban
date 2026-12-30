@@ -259,8 +259,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "Expected SlowIo fault to fire deterministically via virtual clock observer"
         );
         let env_key = format!("CANBAN_STORAGE_CHECK_{seed}");
-        let _ = world.server_call(
-            "local-server",
+        let _ = world.client_call(
             "env.save",
             json!({
                 "scope": "global",
@@ -272,6 +271,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     }
                 },
             }),
+            None,
         )?;
         world.client_sync_global_env_now()?;
         world.hit("storage.fault_slow_io_verified");

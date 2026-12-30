@@ -752,18 +752,20 @@ pub fn run(seed: u64) -> Result<u64> {
         //     must succeed (`accepted: true`) and record `blocked`, `backlog`, and `completed`
         //     transitions accurately, while preserving legacy `state`/`message`/`request_key` aliases.
         let outcome_repo_tmp = tempfile::tempdir().context("create temp repo for outcome test")?;
-        let outcome_proj = world.server_call(
-            TARGET_HOST,
+        let outcome_proj = world.client_call(
             "project.create",
             json!({
+                "host_id": TARGET_HOST,
                 "name": "MCP Outcome Project",
                 "directory": outcome_repo_tmp.path().display().to_string(),
             }),
+            None,
         )?;
-        let outcome_pid = outcome_proj["id"]
+        let qualified_outcome_pid = outcome_proj["id"]
             .as_str()
             .context("outcome project id")?
             .to_owned();
+        let outcome_pid = canban_types::unqualified_entity_id(&qualified_outcome_pid).to_owned();
         let stages = outcome_proj["workflow"]["stages"]
             .as_array()
             .context("outcome project workflow stages")?;
@@ -777,19 +779,21 @@ pub fn run(seed: u64) -> Result<u64> {
             .and_then(|s| s["id"].as_str())
             .unwrap_or("develop")
             .to_owned();
-        let outcome_card = world.server_call(
-            TARGET_HOST,
+        let outcome_card = world.client_call(
             "card.create",
             json!({
-                "project_id": outcome_pid,
+                "project_id": qualified_outcome_pid,
                 "title": "Schema-Compliant Report Outcome Card",
                 "body": "Exercises canban_report_outcome schema-to-RPC mapping.",
             }),
+            Some(&qualified_outcome_pid),
         )?;
-        let outcome_card_id = outcome_card["id"]
+        let qualified_outcome_card_id = outcome_card["id"]
             .as_str()
             .context("outcome card id")?
             .to_owned();
+        let outcome_card_id =
+            canban_types::unqualified_entity_id(&qualified_outcome_card_id).to_owned();
         let outcome_card_number = outcome_card["number"]
             .as_u64()
             .context("outcome card number")?;
@@ -797,14 +801,14 @@ pub fn run(seed: u64) -> Result<u64> {
             .as_u64()
             .context("outcome card revision")?;
         if outcome_card["stage"].as_str() != Some(active_stage.as_str()) {
-            let _ = world.server_call(
-                TARGET_HOST,
+            let _ = world.client_call(
                 "card.move",
                 json!({
-                    "card_id": outcome_card_id,
+                    "card_id": qualified_outcome_card_id,
                     "stage": active_stage,
                     "revision": outcome_card_rev,
                 }),
+                Some(&qualified_outcome_pid),
             )?;
         }
 

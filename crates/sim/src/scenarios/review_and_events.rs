@@ -3389,30 +3389,29 @@ fn verify_upstream_default_base_ref_and_numstat(world: &mut SimWorld) -> Result<
 fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Result<()> {
     let local_dir = world.client_data_dir.join("p-216-proof");
     std::fs::create_dir_all(&local_dir)?;
-    let proj = world.server_call(
-        "local",
+    let proj = world.client_call(
         "project.create",
         json!({
             "name": format!("ReviewDraft216-{seed}"),
             "directory": local_dir.to_string_lossy(),
         }),
+        None,
     )?;
     let pid = proj["id"].as_str().context("p-216 id")?.to_owned();
-    let card = world.server_call(
-        "local",
+    let card = world.client_call(
         "card.create",
         json!({
             "project_id": pid,
             "title": format!("Card 216 Unified Draft ({seed})"),
             "body": "Verify CAS, merge_findings, tombstones, bounds, and bounded resource.read",
         }),
+        Some(&pid),
     )?;
     let cid = card["id"].as_str().context("c-216 id")?.to_owned();
     let card_num = card["number"].as_u64().context("c-216 number")?;
 
     // 1. Canonical review.draft.set with Diff range + File surface + line==0 + hunk_header.
-    let set1 = world.server_call(
-        "local",
+    let set1 = world.client_call(
         "review.draft.set",
         json!({
             "card_id": cid,
@@ -3441,13 +3440,13 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
                 }
             ]
         }),
+        Some(&pid),
     )?;
     let rev1 = set1["revision"].as_u64().context("rev1")?;
     ensure!(rev1 == 1, "expected initial revision 1, got {rev1}");
 
     // Idempotent identical retry with stale expected_revision=0 succeeds with rev1.
-    let retry_ok = world.server_call(
-        "local",
+    let retry_ok = world.client_call(
         "review.draft.set",
         json!({
             "card_id": cid,
@@ -3477,6 +3476,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
                 }
             ]
         }),
+        Some(&pid),
     )?;
     ensure!(
         retry_ok["revision"].as_u64() == Some(rev1),
@@ -3485,8 +3485,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
 
     // Non-identical stale CAS must fail with draft_conflict.
     let stale_err = world
-        .server_call(
-            "local",
+        .client_call(
             "review.draft.set",
             json!({
                 "card_id": cid,
@@ -3495,6 +3494,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
                 "verdict": "comment",
                 "comments": []
             }),
+            Some(&pid),
         )
         .expect_err("stale expected_revision must fail");
     ensure!(
@@ -3504,8 +3504,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
 
     // 2. Atomic review.draft.merge_findings: preserves human notes, sorts Blocker < Nit,
     //    escalates verdict to request_changes, and preserves pre-send dismissed state on re-run.
-    let merged1 = world.server_call(
-        "local",
+    let merged1 = world.client_call(
         "review.draft.merge_findings",
         json!({
             "card_id": cid,
@@ -3537,6 +3536,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
                 }
             ]
         }),
+        Some(&pid),
     )?;
     let rev2 = merged1["revision"].as_u64().context("rev2")?;
     ensure!(
@@ -3561,8 +3561,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
         .map(|c| serde_json::to_value(c).unwrap())
         .collect();
     updated_comments[3]["status"] = json!("dismissed");
-    let dismissed_res = world.server_call(
-        "local",
+    let dismissed_res = world.client_call(
         "review.draft.set",
         json!({
             "card_id": cid,
@@ -3571,12 +3570,12 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
             "verdict": d2.verdict,
             "comments": updated_comments,
         }),
+        Some(&pid),
     )?;
     let rev3 = dismissed_res["revision"].as_u64().context("rev3")?;
     ensure!(rev3 == 3, "expected rev3 == 3, got {rev3}");
 
-    let merged2 = world.server_call(
-        "local",
+    let merged2 = world.client_call(
         "review.draft.merge_findings",
         json!({
             "card_id": cid,
@@ -3599,6 +3598,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
                 }
             ]
         }),
+        Some(&pid),
     )?;
     let d3: canban_types::ReviewDraft = serde_json::from_value(merged2["draft"].clone())?;
     ensure!(
@@ -3624,8 +3624,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
         .collect();
     ensure!(
         world
-            .server_call(
-                "local",
+            .client_call(
                 "review.draft.set",
                 json!({
                     "card_id": cid,
@@ -3633,6 +3632,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
                     "verdict": "comment",
                     "comments": too_many,
                 }),
+                Some(&pid),
             )
             .is_err(),
         "review.draft.set must reject > 100 comments"
@@ -3640,13 +3640,13 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
 
     // 4. Tombstone check: review.draft.clear writes data='null' with bumped revision (5),
     //    preventing stale expected_revision=4 from resurrecting the cleared draft.
-    let cleared = world.server_call(
-        "local",
+    let cleared = world.client_call(
         "review.draft.clear",
         json!({
             "card_id": cid,
             "expected_revision": d3.revision,
         }),
+        Some(&pid),
     )?;
     let rev5 = cleared["revision"].as_u64().context("rev5")?;
     ensure!(
@@ -3654,8 +3654,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
         "review.draft.clear must write tombstone at rev 5, got {cleared}"
     );
     let resurrect_err = world
-        .server_call(
-            "local",
+        .client_call(
             "review.draft.set",
             json!({
                 "card_id": cid,
@@ -3664,6 +3663,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
                 "verdict": "comment",
                 "comments": []
             }),
+            Some(&pid),
         )
         .expect_err("stale save must not resurrect tombstoned draft");
     ensure!(
@@ -3691,8 +3691,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
     }
     std::fs::write(&log_file, &big_log)?;
     let rel_path = canban_context::relative(&local_home, &log_file)?;
-    let tail_res = world.server_call(
-        "local",
+    let tail_res = world.client_call(
         "resource.read",
         json!({
             "card_id": cid,
@@ -3700,6 +3699,7 @@ fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Re
             "tail_bytes": 16_384,
             "tail_lines": 80,
         }),
+        Some(&pid),
     )?;
     let body = tail_res["body"].as_str().unwrap_or("");
     ensure!(

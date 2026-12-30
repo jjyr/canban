@@ -780,7 +780,9 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         if let Some(exec) = world.exec_runner("remote-a") {
             exec.register_git_repo(&remote_repo_dir, SimGitRepo::default());
         }
+        // [B-SETUP] Seed remote-a fixture directly so `remote_write_gen("remote-a")` starts at 0.
         let remote_proj: Project = serde_json::from_value(world.server_call(
+            // [B-SETUP]
             "remote-a",
             "project.create",
             json!({
@@ -790,6 +792,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
             }),
         )?)?;
         let created_wm_thread = world.server_call(
+            // [B-SETUP]
             "remote-a",
             "chat.thread.create",
             json!({
@@ -802,6 +805,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
             .context("remote-a chat.thread.create missing thread.id")?
             .to_owned();
         let created_remote_term = world.server_call(
+            // [B-SETUP]
             "remote-a",
             "terminal.create",
             json!({
@@ -853,6 +857,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
             FailpointAction::FailOnce("500".into()),
         );
         let benign_other = world.server_call(
+            // [B-PEER-FAULT] external peer write triggers pre-write push refresh
             "remote-a",
             "chat.thread.create",
             json!({
@@ -1074,6 +1079,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         //     full `app.state` refresh -> watermark advances to >= w1 and `CommittedWrites` MUST
         //     reconcile cleanly to 0 with `"Remote B"` winning!
         world.server_call(
+            // [B-PEER-FAULT] concurrent Client B rename on remote-a
             "remote-a",
             "chat.thread.update",
             json!({
