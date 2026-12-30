@@ -50,3 +50,4 @@ chaos 5208242866620282386 60 # Delivery MainCheckoutBusy flat 2s polling storm +
 chaos 16472245059035548082 60 # Principled multi-client + fault-reconnect + UI swarm app_state budget (16 faults, 2 native clients)
 chaos 18391659516444084608 60 # Principled multi-client + fault-reconnect + UI swarm app_state budget (10 faults, 2 native clients)
 chaos 4054931829649090717 60 # Accept legitimate cancel-and-reprompt fallback (cancelled_previous=true, steered=true) when codex chat.steer races with pending permission or phase transition
+chaos 10398099375957465585 60 # Prevent 1Hz StateChanged(application) WS/app.state storm when EventDelivery waits on active workflow/human decision (Store::write_silent + visible_changed)

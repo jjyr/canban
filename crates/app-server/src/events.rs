@@ -43,7 +43,23 @@ pub(super) fn pump_at_with_prune_state(
     now_ms: u64,
     last_prune_at: Option<&AtomicU64>,
 ) -> Result<()> {
+    let _ = pump_at_with_prune_state_visible(db, config, now_ms, last_prune_at)?;
+    Ok(())
+}
+
+/// Pumps workflow event subscriptions and pending deliveries, returning `true` only when
+/// user-visible application state changed (workflow reconciliation or a newly started
+/// workflow run), not when internal `event_deliveries` retry timestamps or prune tables
+/// were updated while waiting on an active workflow or human decision.
+pub(super) fn pump_at_with_prune_state_visible(
+    db: Db<'_>,
+    config: &Config,
+    now_ms: u64,
+    last_prune_at: Option<&AtomicU64>,
+) -> Result<bool> {
+    let reconcile_before = db.conn.total_changes();
     super::workflow::reconcile(db, now_ms)?;
+    let mut visible_changed = db.conn.total_changes() != reconcile_before;
     let top = highwater(db)?;
     let mut min_enabled_cursor: Option<u64> = None;
     for mut sub in db.list::<EventSubscription>()? {
@@ -229,6 +245,7 @@ pub(super) fn pump_at_with_prune_state(
                 d.workflow_run_id = Some(id);
                 d.state = "completed".into();
                 d.error = None;
+                visible_changed = true;
             }
             Err(e) => {
                 db.conn
@@ -280,7 +297,7 @@ pub(super) fn pump_at_with_prune_state(
             let _ = db.prune_token_usage(ACTIVITY_RETENTION_MS, now_ms)?;
         }
     }
-    Ok(())
+    Ok(visible_changed)
 }
 impl AppServer {
     pub(super) fn event_call(&self, method: &str, p: Value) -> Result<Value> {

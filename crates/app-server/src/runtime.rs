@@ -2044,16 +2044,17 @@ impl AppServer {
             return Ok(());
         }
 
-        let events_changed = self.store.lock().unwrap().write(|db| {
-            let before = db.conn.total_changes();
-            events::pump_at_with_prune_state(
+        let events_changed = self.store.lock().unwrap().write_silent(|db| {
+            events::pump_at_with_prune_state_visible(
                 db,
                 &self.config(),
                 self.now_ms(),
                 Some(&self.last_cardless_prune_at),
-            )?;
-            Ok(db.conn.total_changes() != before)
+            )
         })?;
+        if events_changed {
+            self.emit("application", None);
+        }
         let _ = self.pump_workflow_bot_outputs();
         let _ = self.pump_pending_action_timeouts();
         let _ = self.settle_idle_async_acp_messages();
