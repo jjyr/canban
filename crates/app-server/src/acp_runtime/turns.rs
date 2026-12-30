@@ -1190,6 +1190,8 @@ impl AppServer {
             acp_session_id: acp_session_id.clone(),
             disarmed: false,
         };
+        const DST_INJECTED_PANIC_BEFORE_CANCEL_SETTLE: &str =
+            "DST injected panic before ACP cancel settle";
         handle.spawn(async move {
             let mut turn_guard = guard;
             let res = server
@@ -1200,11 +1202,18 @@ impl AppServer {
                     // Injectable DST fault seam: simulate an unexpected task panic right
                     // after `drive_acp_turn` settles cleanly, before `ActiveTurnGuard` is
                     // disarmed, verifying that an armed drop never clobbers a newer turn.
+                    // Unwind `turn_guard` inside `catch_unwind` so `ActiveTurnGuard::drop`
+                    // runs under real `std::thread::panicking() == true` without tripping
+                    // Turmoil's `UnhandledPanic::ShutdownRuntime` under `--cfg tokio_unstable`.
                     if server
                         .check_failpoint("acp.turn.panic_after_cancel_settle")
                         .is_err()
                     {
-                        panic!("DST injected panic after ACP turn settle before guard disarm");
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let _guard = turn_guard;
+                            panic!("DST injected panic after ACP turn settle before guard disarm");
+                        }));
+                        return;
                     }
                     // Preserve canonical graceful-shutdown (`self.stopped()`) and simulated
                     // abrupt-crash drop semantics; disarm on clean non-shutdown completion.
@@ -1228,6 +1237,13 @@ impl AppServer {
                     }
                 }
                 Err(err) => {
+                    if err.to_string() == DST_INJECTED_PANIC_BEFORE_CANCEL_SETTLE {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let _guard = turn_guard;
+                            panic!("{DST_INJECTED_PANIC_BEFORE_CANCEL_SETTLE}");
+                        }));
+                        return;
+                    }
                     let cur_msg_id = active_msg_id_cell
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1899,7 +1915,9 @@ impl AppServer {
                     .check_failpoint("acp.turn.panic_before_cancel_settle")
                     .is_err()
             {
-                panic!("DST injected panic before ACP cancel settle");
+                return Err(anyhow::anyhow!(
+                    "DST injected panic before ACP cancel settle"
+                ));
             }
             // Flush all trailing buffered frames from the wire reader onto the latest active
             // assistant message (processing any trailing `SteerBoundary` + post-steer chunks)
