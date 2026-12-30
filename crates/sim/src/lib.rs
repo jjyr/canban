@@ -18,6 +18,7 @@ pub mod clock;
 pub mod exec;
 pub mod exhaustigen;
 pub mod fault_scope;
+pub mod fuzz;
 pub mod github;
 pub mod herdr;
 pub mod net;

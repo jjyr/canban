@@ -38,6 +38,19 @@ def main():
                 check=True,
             )
 
+        def run_raw(*args, expect_nonzero=False):
+            proc = subprocess.run(
+                [*command, *args],
+                env=env,
+                check=not expect_nonzero,
+            )
+            if expect_nonzero and proc.returncode == 0:
+                raise RuntimeError(
+                    f"Expected non-zero exit for {' '.join(args)}, got 0"
+                )
+
+        run_raw("fuzz", "--smoke", "--report-json", str(artifacts / "fuzz.json"))
+        run_raw("canary", expect_nonzero=True)
         run("corpus", "--jobs", "4", "--report-json", str(artifacts / "corpus.json"))
         run("run", "--seed", "2026", "--seeds", "1", "--jobs", "4", "--assert-coverage",
             "--report-json", str(artifacts / "gate-a.json"))

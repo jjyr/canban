@@ -64,6 +64,7 @@ jobs:
             echo "SOAK_ARTIFACTS=$SOAK_ARTIFACTS"
             echo "SOAK_LOG=$SOAK_ARTIFACTS/dst-soak.log"
             echo "CORPUS_REPORT=$SOAK_ARTIFACTS/reports/corpus.json"
+            echo "FUZZ_REPORT=$SOAK_ARTIFACTS/reports/fuzz.json"
             echo "GATE_A_REPORT=$SOAK_ARTIFACTS/reports/gate-a.json"
             echo "PERF_REPORT=$SOAK_ARTIFACTS/reports/perf.json"
             echo "SOAK_REPORT=$SOAK_ARTIFACTS/reports/soak.json"
@@ -104,6 +105,7 @@ jobs:
           SOAK_JOBS: ${{ inputs.jobs || '4' }}
           SOAK_MASTER_SEED: ${{ inputs.master_seed || '' }}
         run: |
+          set +e
           set -uo pipefail
           # Strip any inherited HC_* variables to guarantee full Herdr isolation.
           for var in $(env | awk -F= '/^HC_/ {print $1}'); do
@@ -135,6 +137,22 @@ jobs:
             --trace-dir "$TRACE_DIR" \
             --report-json "$CORPUS_REPORT" 2>&1 | tee -a "$SOAK_LOG"
           CORPUS_RC=${PIPESTATUS[0]}
+
+          echo "=== Phase 1.5: Subsystem Micro-Fuzzers (Smoke) & Canary Probe ===" | tee -a "$SOAK_LOG"
+          run_isolated "$SIM_BIN" fuzz \
+            --smoke \
+            --report-json "$FUZZ_REPORT" 2>&1 | tee -a "$SOAK_LOG"
+          FUZZ_RC=${PIPESTATUS[0]}
+
+          run_isolated "$SIM_BIN" canary 2>&1 | tee -a "$SOAK_LOG"
+          CANARY_RAW_RC=${PIPESTATUS[0]}
+          if [ "$CANARY_RAW_RC" -eq 0 ]; then
+            echo "ERROR: canban-sim canary unexpectedly exited 0 (failure reporting may have rotted)" | tee -a "$SOAK_LOG"
+            CANARY_RC=1
+          else
+            echo "PASS: canban-sim canary exited non-zero ($CANARY_RAW_RC) as expected" | tee -a "$SOAK_LOG"
+            CANARY_RC=0
+          fi
 
           echo "=== Phase 2: Gate A (Full Suite + Coverage) ===" | tee -a "$SOAK_LOG"
           run_isolated "$SIM_BIN" run \
@@ -178,11 +196,13 @@ jobs:
           VORTEX_RC=${PIPESTATUS[0]}
 
           FAILED="false"
-          if [ "$CORPUS_RC" -ne 0 ] || [ "$GATE_A_RC" -ne 0 ] || [ "$PERF_RC" -ne 0 ] || [ "$SOAK_RC" -ne 0 ] || [ "$VORTEX_RC" -ne 0 ]; then
+          if [ "$CORPUS_RC" -ne 0 ] || [ "$FUZZ_RC" -ne 0 ] || [ "$CANARY_RC" -ne 0 ] || [ "$GATE_A_RC" -ne 0 ] || [ "$PERF_RC" -ne 0 ] || [ "$SOAK_RC" -ne 0 ] || [ "$VORTEX_RC" -ne 0 ]; then
             FAILED="true"
           fi
           {
             echo "corpus_rc=$CORPUS_RC"
+            echo "fuzz_rc=$FUZZ_RC"
+            echo "canary_rc=$CANARY_RC"
             echo "gate_a_rc=$GATE_A_RC"
             echo "perf_rc=$PERF_RC"
             echo "soak_rc=$SOAK_RC"
@@ -276,10 +296,12 @@ jobs:
         if: steps.run_dst.outputs.failed == 'true'
         env:
           CORPUS_RC: ${{ steps.run_dst.outputs.corpus_rc }}
+          FUZZ_RC: ${{ steps.run_dst.outputs.fuzz_rc }}
+          CANARY_RC: ${{ steps.run_dst.outputs.canary_rc }}
           GATE_A_RC: ${{ steps.run_dst.outputs.gate_a_rc }}
           PERF_RC: ${{ steps.run_dst.outputs.perf_rc }}
           SOAK_RC: ${{ steps.run_dst.outputs.soak_rc }}
           VORTEX_RC: ${{ steps.run_dst.outputs.vortex_rc }}
         run: |
-          echo "DST soak failed (corpus_rc=${CORPUS_RC:-?}, gate_a_rc=${GATE_A_RC:-?}, perf_rc=${PERF_RC:-?}, soak_rc=${SOAK_RC:-?}, vortex_rc=${VORTEX_RC:-?})" >&2
+          echo "DST soak failed (corpus_rc=${CORPUS_RC:-?}, fuzz_rc=${FUZZ_RC:-?}, canary_rc=${CANARY_RC:-?}, gate_a_rc=${GATE_A_RC:-?}, perf_rc=${PERF_RC:-?}, soak_rc=${SOAK_RC:-?}, vortex_rc=${VORTEX_RC:-?})" >&2
           exit 1

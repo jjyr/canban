@@ -188,6 +188,26 @@ struct PerfArgs {
     report_json: Option<PathBuf>,
 }
 
+/// Configuration arguments for `canban-sim fuzz`.
+#[derive(clap::Args, Clone, Debug)]
+struct FuzzArgs {
+    /// Deterministic seed (default: 2026).
+    #[arg(long, default_value_t = 2026)]
+    seed: u64,
+    /// Operations per target (default: 10000).
+    #[arg(long, default_value_t = canban_sim::fuzz::DEFAULT_FUZZ_OPS)]
+    ops: usize,
+    /// Target subsystem: `all`, `committed_writes`, `sync_outbox_replay`, `transport_framing`, or `workflow_migration`.
+    #[arg(long, default_value = "all")]
+    target: String,
+    /// Fast smoke mode (uses the standard 10,000-op smoke budget per target).
+    #[arg(long)]
+    smoke: bool,
+    /// Optional path to write a structured JSON fuzz report (written on both pass and fail).
+    #[arg(long)]
+    report_json: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run one complete deterministic simulation round (all 18 scripted scenarios + chaos),
@@ -195,6 +215,11 @@ enum Command {
     Run(RunArgs),
     /// Run a fixed deterministic multi-host performance & message-amplification benchmark.
     Perf(PerfArgs),
+    /// Run sub-second deterministic subsystem micro-fuzzers (10,000+ ops/target).
+    Fuzz(FuzzArgs),
+    /// Intentionally trigger a known invariant violation and exit non-zero (`[CANARY]`)
+    /// to verify CI/soak failure detection has not silently rotted.
+    Canary,
     /// Shrink a failing `chaos` seed down to a minimal reproducing operation sequence.
     Shrink {
         /// Failing chaos seed to minimize.
@@ -3395,12 +3420,104 @@ fn run_perf_cmd(args: PerfArgs) -> Result<()> {
     Ok(())
 }
 
+fn run_fuzz_cmd(args: FuzzArgs) -> Result<()> {
+    let targets = canban_sim::fuzz::FuzzTarget::parse_selection(&args.target)?;
+    let ops = if args.smoke {
+        args.ops.min(canban_sim::fuzz::SMOKE_FUZZ_OPS)
+    } else {
+        args.ops
+    };
+    let started = Instant::now();
+    let mut results = Vec::with_capacity(targets.len());
+    let mut first_err: Option<anyhow::Error> = None;
+
+    for target in targets {
+        match canban_sim::fuzz::run_target(target, args.seed, ops) {
+            Ok(res) => {
+                println!(
+                    "PASS fuzz {:<20} seed={} ops={} digest={:#018x} elapsed={:.3}s throughput={} ops/s",
+                    res.target.name(),
+                    res.seed,
+                    res.ops,
+                    res.digest,
+                    res.elapsed_secs,
+                    res.ops_per_sec,
+                );
+                results.push(res);
+            }
+            Err(err) => {
+                eprintln!(
+                    "FAIL fuzz {:<20} seed={} ops={} error={err:#}",
+                    target.name(),
+                    args.seed,
+                    ops,
+                );
+                first_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    let elapsed_secs = started.elapsed().as_secs_f64();
+    if let Some(report_path) = &args.report_json {
+        if let Some(parent) = report_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create report directory {}", parent.display()))?;
+        }
+        let payload = serde_json::json!({
+            "command": "fuzz",
+            "seed": args.seed,
+            "ops": ops,
+            "smoke": args.smoke,
+            "target": args.target,
+            "passed": first_err.is_none(),
+            "elapsed_secs": (elapsed_secs * 1000.0).round() / 1000.0,
+            "targets": results.iter().map(|r| serde_json::json!({
+                "target": r.target.name(),
+                "seed": r.seed,
+                "ops": r.ops,
+                "digest": format!("{:#018x}", r.digest),
+                "elapsed_secs": (r.elapsed_secs * 1000.0).round() / 1000.0,
+                "ops_per_sec": r.ops_per_sec,
+            })).collect::<Vec<_>>(),
+            "error": first_err.as_ref().map(|e| format!("{e:#}")),
+        });
+        let text = serde_json::to_string_pretty(&payload).context("serialize fuzz JSON report")?;
+        std::fs::write(report_path, format!("{text}\n"))
+            .with_context(|| format!("write fuzz JSON report {}", report_path.display()))?;
+    }
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn run_canary_cmd() -> Result<()> {
+    match canban_sim::fuzz::run_canary() {
+        Err(err) => {
+            eprintln!("{err:#}");
+            Err(err)
+        }
+        Ok(()) => {
+            eprintln!(
+                "[CANARY] Unexpected pass: canary invariant check did not fail as expected (exiting 0 so CI non-zero check trips)"
+            );
+            Ok(())
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         None => run_suite(RunArgs::default()),
         Some(Command::Run(args)) => run_suite(args),
         Some(Command::Perf(args)) => run_perf_cmd(args),
+        Some(Command::Fuzz(args)) => run_fuzz_cmd(args),
+        Some(Command::Canary) => run_canary_cmd(),
         Some(Command::Shrink { seed, ops }) => run_shrink_cmd(seed, ops),
         Some(Command::Random(args)) => run_random(args),
         Some(Command::Corpus {
