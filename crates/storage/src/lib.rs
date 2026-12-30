@@ -665,6 +665,10 @@ impl Store {
             out
         };
         let after = self.conn.total_changes();
+        assert!(
+            after >= before,
+            "storage transaction invariant violated: total_changes regressed from {before} to {after}"
+        );
         if after != before
             && let Some(topic) = topic
             && let Some(hook) = &self.on_commit
@@ -703,10 +707,26 @@ impl Db<'_> {
             T::TABLE != "github_issues",
             "GitHub source bodies belong in the disposable cache"
         );
-        self.conn.execute(&format!("INSERT INTO {}(id,project_id,card_id,state,number,data) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,card_id=excluded.card_id,state=excluded.state,number=excluded.number,data=excluded.data",T::TABLE),params![record.id(),record.project(),record.card(),record.state(),record.number(),record.data()?])?;
+        let id = record.id();
+        assert!(
+            !id.is_empty(),
+            "storage save invariant violated: empty record id for table {}",
+            T::TABLE
+        );
+        let affected = self.conn.execute(&format!("INSERT INTO {}(id,project_id,card_id,state,number,data) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,card_id=excluded.card_id,state=excluded.state,number=excluded.number,data=excluded.data",T::TABLE),params![id,record.project(),record.card(),record.state(),record.number(),record.data()?])?;
+        assert!(
+            affected == 1,
+            "storage save invariant violated: expected 1 row affected for table {} id {id}, got {affected}",
+            T::TABLE
+        );
         Ok(())
     }
     pub fn get<T: Record>(&self, id: &str) -> Result<T> {
+        assert!(
+            !id.is_empty(),
+            "storage get invariant violated: empty lookup id for table {}",
+            T::TABLE
+        );
         let json: String = self
             .conn
             .query_row(
@@ -715,7 +735,15 @@ impl Db<'_> {
                 |r| r.get(0),
             )
             .with_context(|| format!("{} not found: {id}", T::TABLE))?;
-        Ok(serde_json::from_str(&json)?)
+        let record: T = serde_json::from_str(&json)?;
+        assert_eq!(
+            record.id(),
+            id,
+            "storage read/write pair invariant violated: table {} row id {id} decoded mismatched record id {}",
+            T::TABLE,
+            record.id()
+        );
+        Ok(record)
     }
     pub fn list<T: Record>(&self) -> Result<Vec<T>> {
         let mut q = self
@@ -861,16 +889,36 @@ impl Db<'_> {
         Ok(card_ids.len())
     }
     pub fn counter(&self, key: &str) -> Result<u64> {
+        assert!(
+            !key.is_empty(),
+            "storage counter invariant violated: empty counter key"
+        );
         self.conn.execute("INSERT INTO counters(id,value) VALUES(?1,1) ON CONFLICT(id) DO UPDATE SET value=value+1",[key])?;
-        Ok(self
-            .conn
-            .query_row("SELECT value FROM counters WHERE id=?1", [key], |r| {
-                r.get(0)
-            })?)
+        let value: u64 =
+            self.conn
+                .query_row("SELECT value FROM counters WHERE id=?1", [key], |r| {
+                    r.get(0)
+                })?;
+        assert!(
+            value >= 1,
+            "storage counter invariant violated: counter {key} must be >= 1 after increment, got {value}"
+        );
+        Ok(value)
     }
     pub fn append(&self, mut event: Event) -> Result<Event> {
+        assert!(
+            !event.id.is_empty(),
+            "storage append invariant violated: empty event id"
+        );
         if !event.card_id.is_empty() {
             event.sequence = self.counter(&format!("timeline:{}", event.card_id))?;
+            assert!(
+                event.sequence >= 1,
+                "storage append invariant violated: card event {} for card {} must have sequence >= 1, got {}",
+                event.id,
+                event.card_id,
+                event.sequence
+            );
             if let Ok(card) = self.get::<Card>(&event.card_id)
                 && event.data.is_object()
             {
@@ -921,10 +969,15 @@ impl Db<'_> {
             event.data["card_revision"] = revision;
         }
         self.save(&event)?;
-        self.conn.execute(
+        let journal_rows = self.conn.execute(
             "INSERT INTO event_journal(event_id) VALUES(?1)",
             [&event.id],
         )?;
+        assert!(
+            journal_rows == 1,
+            "storage append invariant violated: expected 1 event_journal row for event {}, got {journal_rows}",
+            event.id
+        );
         Ok(event)
     }
     /// The scheduler's admission inputs, excluding unrelated content/history.

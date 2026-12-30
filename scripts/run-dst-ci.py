@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the release DST regression and coverage gates in isolation."""
+"""Run the sim-release DST regression and coverage gates in isolation."""
 
 import os
 from pathlib import Path
@@ -28,7 +28,7 @@ def main():
             XDG_STATE_HOME=str(isolated / "state"),
         )
         command = [
-            "cargo", "run", "--release", "--locked", "-p", "canban-sim", "--bin", "canban-sim", "--",
+            "cargo", "run", "--profile", "sim-release", "--locked", "-p", "canban-sim", "--bin", "canban-sim", "--",
         ]
 
         def run(*args):

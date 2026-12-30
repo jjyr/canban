@@ -251,6 +251,10 @@ impl<T> Default for EntityJournal<T> {
 impl<T: JournalEntity> EntityJournal<T> {
     fn record_upsert(&mut self, entity: T, host: &str) {
         let id = entity.journal_id();
+        assert!(
+            !id.is_empty(),
+            "EntityJournal upsert invariant violated: empty entity id"
+        );
         let replace = match self.entries.get(id) {
             None | Some(JournalEntry::Tombstone) => true,
             Some(JournalEntry::Upsert(prev, _)) => T::accept_upsert(prev, &entity),
@@ -262,7 +266,15 @@ impl<T: JournalEntity> EntityJournal<T> {
     }
 
     fn record_delete(&mut self, id: &str) {
+        assert!(
+            !id.is_empty(),
+            "EntityJournal delete invariant violated: empty entity id"
+        );
         self.entries.insert(id.to_owned(), JournalEntry::Tombstone);
+        assert!(
+            matches!(self.entries.get(id), Some(JournalEntry::Tombstone)),
+            "EntityJournal delete pair invariant violated: id {id} is not tombstoned"
+        );
     }
 
     fn retain_non_tombstoned<U>(&self, items: &mut Vec<U>, key: impl Fn(&U) -> &str) {
@@ -389,6 +401,11 @@ impl CommittedWrites {
     fn alloc_write_stamp(&mut self, host: &str, remote_write_gen: Option<u64>) -> WriteStamp {
         let epoch = self.write_epoch;
         self.write_epoch = self.write_epoch.saturating_add(1);
+        assert!(
+            self.write_epoch >= epoch,
+            "CommittedWrites write_epoch invariant violated: epoch regressed from {epoch} to {}",
+            self.write_epoch
+        );
         let effective_remote_gen = if host.is_empty() || host == "local" {
             None
         } else {
@@ -622,20 +639,35 @@ impl CommittedWrites {
     }
 
     fn record_card(&mut self, card: Card) {
-        if card.removed_at.is_none() {
-            self.removed_cards.remove(&card.id);
+        assert!(
+            !card.id.is_empty(),
+            "CommittedWrites record_card invariant violated: empty card id"
+        );
+        let card_id = card.id.clone();
+        let incoming_rev = card.revision;
+        let is_live = card.removed_at.is_none();
+        if is_live {
+            self.removed_cards.remove(&card_id);
         }
         self.card_revisions
-            .entry(card.id.clone())
-            .and_modify(|cur| *cur = (*cur).max(card.revision))
-            .or_insert(card.revision);
+            .entry(card_id.clone())
+            .and_modify(|cur| *cur = (*cur).max(incoming_rev))
+            .or_insert(incoming_rev);
         let replace = self
             .cards
-            .get(&card.id)
-            .is_none_or(|prev| prev.revision <= card.revision);
+            .get(&card_id)
+            .is_none_or(|prev| prev.revision <= incoming_rev);
         if replace {
-            self.cards.insert(card.id.clone(), card);
+            self.cards.insert(card_id.clone(), card);
         }
+        let tracked_rev = self.card_revisions.get(&card_id).copied();
+        let stored_rev = self.cards.get(&card_id).map(|c| c.revision);
+        assert!(
+            tracked_rev.is_some_and(|r| r >= incoming_rev)
+                && stored_rev.is_some_and(|r| r >= incoming_rev)
+                && (!is_live || !self.removed_cards.contains(&card_id)),
+            "CommittedWrites record_card pair invariant violated for card {card_id}: tracked_rev={tracked_rev:?} stored_rev={stored_rev:?} incoming={incoming_rev} is_live={is_live}"
+        );
     }
 
     fn record_chat_thread(
@@ -724,6 +756,12 @@ impl CommittedWrites {
                 self.comments.retain(|_, event| event.card_id != id);
                 self.card_reads.remove(id);
                 self.removed_cards.insert(id.to_owned());
+                assert!(
+                    !self.cards.contains_key(id)
+                        && !self.card_revisions.contains_key(id)
+                        && self.removed_cards.contains(id),
+                    "CommittedWrites card.remove pair invariant violated for card {id}"
+                );
             }
             return;
         }
@@ -1157,6 +1195,10 @@ impl CommittedWrites {
     }
 
     fn record_card_revision(&mut self, card_id: &str, rev: u64) {
+        assert!(
+            !card_id.is_empty(),
+            "CommittedWrites record_card_revision invariant violated: empty card_id"
+        );
         self.card_revisions
             .entry(card_id.to_owned())
             .and_modify(|cur| *cur = (*cur).max(rev))
@@ -1166,6 +1208,14 @@ impl CommittedWrites {
         {
             saved.revision = rev;
         }
+        assert!(
+            self.card_revisions
+                .get(card_id)
+                .copied()
+                .is_some_and(|r| r >= rev)
+                && self.cards.get(card_id).is_none_or(|c| c.revision >= rev),
+            "CommittedWrites record_card_revision pair invariant violated for card {card_id}: incoming rev={rev}"
+        );
     }
 
     pub fn overlay(&self, snapshot: &mut Snapshot) {
@@ -1574,6 +1624,9 @@ impl CommittedWrites {
                     .iter()
                     .any(|t| &t.id == id && &t.name != name)
         });
+        let cards_before = self.cards.len();
+        let card_revs_before = self.card_revisions.len();
+        let removed_before = self.removed_cards.len();
         self.cards.retain(|id, card| {
             !snapshot
                 .cards
@@ -1593,6 +1646,16 @@ impl CommittedWrites {
                 .any(|c| &c.id == id && c.revision < *rev)
                 || self.cards.contains_key(id)
         });
+        assert!(
+            self.cards.len() <= cards_before
+                && self.card_revisions.len() <= card_revs_before
+                && self.removed_cards.len() <= removed_before
+                && self.card_revisions.len() >= self.cards.len(),
+            "CommittedWrites reconcile_at card pair invariant violated: cards={} (before={cards_before}), card_revisions={} (before={card_revs_before}), removed_cards={} (before={removed_before})",
+            self.cards.len(),
+            self.card_revisions.len(),
+            self.removed_cards.len()
+        );
         self.card_reads.retain(|id, read| {
             !snapshot
                 .card_reads
@@ -2102,6 +2165,7 @@ pub(crate) fn ensure_thread_summary_mut<'a>(
 
 impl InFlightMutations {
     pub fn begin(&mut self, entity_id: impl Into<String>, kind: InFlightMutationKind) -> u64 {
+        let prev_len = self.entries.len();
         self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
         let op_id = self.next_op_id;
         self.entries.push(InFlightMutation {
@@ -2109,12 +2173,25 @@ impl InFlightMutations {
             entity_id: entity_id.into(),
             kind,
         });
+        assert!(
+            op_id >= 1 && self.entries.len() == prev_len + 1,
+            "InFlightMutations begin invariant violated: op_id={op_id}, len={} (prev={prev_len})",
+            self.entries.len()
+        );
         op_id
     }
 
     pub fn finish(&mut self, op_id: u64) -> Option<InFlightMutation> {
         let pos = self.entries.iter().position(|e| e.op_id == op_id)?;
-        Some(self.entries.remove(pos))
+        let prev_len = self.entries.len();
+        let removed = self.entries.remove(pos);
+        assert!(
+            removed.op_id == op_id && self.entries.len() == prev_len - 1,
+            "InFlightMutations finish pair invariant violated for op_id={op_id}: removed={}, len={} (prev={prev_len})",
+            removed.op_id,
+            self.entries.len()
+        );
+        Some(removed)
     }
 
     pub fn is_entity_pending(&self, entity_id: &str) -> bool {
@@ -2668,6 +2745,10 @@ impl SnapshotProjection {
             self.base_snapshot = Some(current_snapshot.clone());
         }
         let op_id = self.in_flight.begin(entity_id, kind);
+        assert!(
+            self.base_snapshot.is_some() && !self.in_flight.is_empty(),
+            "SnapshotProjection begin_in_flight pair invariant violated: base_snapshot must be Some while in_flight is non-empty"
+        );
         InFlightTransition {
             op_id,
             signals: self.in_flight_snapshot(),
@@ -2684,6 +2765,11 @@ impl SnapshotProjection {
         if self.in_flight.is_empty() {
             self.base_snapshot = None;
         }
+        assert_eq!(
+            self.base_snapshot.is_some(),
+            !self.in_flight.is_empty(),
+            "SnapshotProjection finish_in_flight pair invariant violated: base_snapshot presence diverged from in_flight"
+        );
         InFlightTransition {
             op_id,
             signals: self.in_flight_snapshot(),
@@ -2695,6 +2781,11 @@ impl SnapshotProjection {
     /// and reprojects with active in-flight overlays, or overlays directly onto a clone of
     /// `current_snapshot` when quiescent.
     pub fn overlay_committed(&mut self, current_snapshot: &Snapshot) -> Snapshot {
+        assert_eq!(
+            self.base_snapshot.is_some(),
+            !self.in_flight.is_empty(),
+            "SnapshotProjection overlay_committed pair invariant violated: base_snapshot presence diverged from in_flight"
+        );
         if let Some(base) = self.base_snapshot.as_mut() {
             self.committed.overlay(base);
             let mut projected = base.clone();
@@ -2710,6 +2801,10 @@ impl SnapshotProjection {
     fn commit_base_and_overlay(&mut self, mut snapshot: Snapshot) -> AppliedSnapshot {
         if self.in_flight.is_empty() {
             self.base_snapshot = None;
+            assert!(
+                self.base_snapshot.is_none(),
+                "SnapshotProjection commit_base_and_overlay invariant violated: base_snapshot must be None when quiescent"
+            );
             AppliedSnapshot {
                 reconciled_base: None,
                 projected: snapshot,
@@ -2718,6 +2813,10 @@ impl SnapshotProjection {
             let base = snapshot.clone();
             self.base_snapshot = Some(base.clone());
             self.in_flight.overlay(&mut snapshot);
+            assert!(
+                self.base_snapshot.is_some(),
+                "SnapshotProjection commit_base_and_overlay invariant violated: base_snapshot must be Some while in_flight is non-empty"
+            );
             AppliedSnapshot {
                 reconciled_base: Some(base),
                 projected: snapshot,

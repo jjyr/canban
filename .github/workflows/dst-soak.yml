@@ -89,11 +89,11 @@ jobs:
           # GStreamer, librsvg, zstd CLI, and Herdr Core are not required for DST.
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libgtk-4-dev
-      - name: Build canban-sim (release)
+      - name: Build canban-sim (sim-release)
         run: |
           set -euo pipefail
           mise run terminal-deps 2>&1 | tee -a "$SOAK_LOG"
-          mise exec -- cargo build --release --locked -p canban-sim --bin canban-sim 2>&1 | tee -a "$SOAK_LOG"
+          mise exec -- cargo build --profile sim-release --locked -p canban-sim --bin canban-sim 2>&1 | tee -a "$SOAK_LOG"
       - name: Run DST soak phases
         id: run_dst
         env:
@@ -108,7 +108,7 @@ jobs:
             unset "$var"
           done
 
-          SIM_BIN="./target/release/canban-sim"
+          SIM_BIN="./target/sim-release/canban-sim"
           DURATION="${SOAK_DURATION:-300}"
           OPS="${SOAK_OPS:-60}"
           JOBS="${SOAK_JOBS:-4}"

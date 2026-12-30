@@ -1030,11 +1030,19 @@ impl MultiHostClient {
     }
 
     fn replace_host_entity_owners(&self, host_id: &str, snap_entities: &BTreeMap<String, String>) {
+        assert!(
+            !host_id.is_empty() && host_id != "local",
+            "client entity_hosts invariant violated: replace_host_entity_owners called with invalid remote host_id '{host_id}'"
+        );
         self.entity_ownership
             .replace_host_owners(host_id, snap_entities);
     }
 
     fn qualify_remote_response(&self, host_id: &str, val: &mut Value) {
+        assert!(
+            !host_id.is_empty() && host_id != "local",
+            "client entity_hosts invariant violated: qualify_remote_response called with invalid remote host_id '{host_id}'"
+        );
         self.entity_ownership.qualify_remote_response(host_id, val);
     }
 
@@ -2761,12 +2769,22 @@ impl MultiHostClient {
         ops: &[EntityOwnershipOp],
         res: &mut Value,
     ) {
+        assert!(
+            !host_id.is_empty(),
+            "client entity_ownership invariant violated: empty host_id in apply_entity_ownership_ops"
+        );
         for &op in ops {
             match op {
                 EntityOwnershipOp::ClaimPath(path) => {
                     if let Some(id) = json_str_at_path(res, path).map(str::to_owned) {
                         let (tracked_id, qualified) =
                             self.entity_ownership.claim_entity_id(host_id, &id);
+                        assert!(
+                            !tracked_id.is_empty()
+                                && (qualified && tracked_id != id
+                                    || !qualified && tracked_id == id),
+                            "client entity_ownership claim pair invariant violated for host '{host_id}' raw_id '{id}': tracked_id='{tracked_id}' qualified={qualified}"
+                        );
                         if qualified {
                             set_json_str_at_path(res, path, tracked_id);
                         }
@@ -2774,6 +2792,10 @@ impl MultiHostClient {
                 }
                 EntityOwnershipOp::ForgetPath(path) => {
                     if let Some(id) = json_str_at_path(res, path) {
+                        assert!(
+                            !id.is_empty(),
+                            "client entity_ownership forget invariant violated: empty entity id for host '{host_id}'"
+                        );
                         self.entity_ownership.forget_acknowledged(host_id, id);
                     }
                 }
@@ -2787,6 +2809,12 @@ impl MultiHostClient {
                     {
                         let (tracked_cid, qualified) =
                             self.entity_ownership.claim_entity_id(host_id, &cid);
+                        assert!(
+                            !tracked_cid.is_empty()
+                                && (qualified && tracked_cid != cid
+                                    || !qualified && tracked_cid == cid),
+                            "client entity_ownership workflow card claim pair invariant violated for host '{host_id}' raw_id '{cid}': tracked_id='{tracked_cid}' qualified={qualified}"
+                        );
                         if qualified {
                             if res["card"].is_object() {
                                 res["card"]["id"] = json!(&tracked_cid);
@@ -2801,6 +2829,12 @@ impl MultiHostClient {
                     if let Some(rid) = json_str_at_path(res, &["run", "id"]).map(str::to_owned) {
                         let (tracked_rid, qualified) =
                             self.entity_ownership.claim_entity_id(host_id, &rid);
+                        assert!(
+                            !tracked_rid.is_empty()
+                                && (qualified && tracked_rid != rid
+                                    || !qualified && tracked_rid == rid),
+                            "client entity_ownership workflow run claim pair invariant violated for host '{host_id}' raw_id '{rid}': tracked_id='{tracked_rid}' qualified={qualified}"
+                        );
                         if qualified {
                             res["run"]["id"] = json!(tracked_rid);
                         }
@@ -2811,6 +2845,12 @@ impl MultiHostClient {
                     if let Some(id) = json_str_at_path(res, &["bot", "id"]).map(str::to_owned) {
                         let (tracked_id, qualified) =
                             self.entity_ownership.claim_entity_id(host_id, &id);
+                        assert!(
+                            !tracked_id.is_empty()
+                                && (qualified && tracked_id != id
+                                    || !qualified && tracked_id == id),
+                            "client entity_ownership bot claim pair invariant violated for host '{host_id}' raw_id '{id}': tracked_id='{tracked_id}' qualified={qualified}"
+                        );
                         if qualified {
                             res["bot"]["id"] = json!(&tracked_id);
                             qualified_bot_id = Some((id, tracked_id));
@@ -2836,6 +2876,12 @@ impl MultiHostClient {
                     if let Some(id) = json_str_at_path(res, &["thread", "id"]).map(str::to_owned) {
                         let (tracked_id, qualified) =
                             self.entity_ownership.claim_entity_id(host_id, &id);
+                        assert!(
+                            !tracked_id.is_empty()
+                                && (qualified && tracked_id != id
+                                    || !qualified && tracked_id == id),
+                            "client entity_ownership bot thread claim pair invariant violated for host '{host_id}' raw_id '{id}': tracked_id='{tracked_id}' qualified={qualified}"
+                        );
                         if qualified {
                             res["thread"]["id"] = json!(tracked_id);
                         }
@@ -2999,6 +3045,10 @@ impl MultiHostClient {
             MutationKind::CreateCard | MutationKind::ChatThreadCreate
         ) && !card_id.is_empty()
         {
+            assert!(
+                !host_id.is_empty() && host_id != "local",
+                "client entity_ownership invariant violated: offline mutation acknowledged on invalid remote host '{host_id}'"
+            );
             self.entity_ownership
                 .record_acknowledged(card_id.clone(), host_id);
         }

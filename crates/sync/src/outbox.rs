@@ -192,12 +192,11 @@ fn is_legal_transition(from: &MutationState, to: &MutationState) -> bool {
     }
 }
 
-/// Applies `next` to `op`, asserting (under `dst-assert`) that the transition is legal and that
-/// `attempts` never regresses.
+/// Applies `next` to `op`, enforcing the outbox state transition pair invariant.
 pub(crate) fn set_state(op: &mut Mutation, next: MutationState) {
-    crate::dst_assert!(
+    assert!(
         is_legal_transition(&op.state, &next),
-        "illegal outbox transition for mutation {}: {:?} -> {:?}",
+        "outbox state transition invariant violated for mutation {}: {:?} -> {:?}",
         op.id,
         op.state,
         next
@@ -207,9 +206,9 @@ pub(crate) fn set_state(op: &mut Mutation, next: MutationState) {
 
 /// A mutation being finished by the replay engine must have been sent (`InFlight`) in this drain.
 pub(crate) fn assert_in_flight_at_finish(op: &Mutation) {
-    crate::dst_assert!(
+    assert!(
         matches!(op.state, MutationState::InFlight),
-        "outbox mutation {} finished while {:?} (expected InFlight)",
+        "outbox finish invariant violated: mutation {} finished while {:?} (expected InFlight)",
         op.id,
         op.state
     );
@@ -224,6 +223,12 @@ fn normalize_recovered_ops(ops: &mut [Mutation]) {
             if op.attempts > 0 && !op.sent_params.is_null() {
                 op.retry_same_params = true;
             }
+            assert!(
+                matches!(op.state, MutationState::Queued),
+                "outbox recovery invariant violated: mutation {} remained {:?} after normalization",
+                op.id,
+                op.state
+            );
         }
     }
 }
@@ -388,6 +393,11 @@ impl Outbox {
             self.ops = prev_ops;
             return Err(err);
         }
+        assert!(
+            self.ops.is_empty(),
+            "outbox clear invariant violated: {} ops remained after clear",
+            self.ops.len()
+        );
         Ok(())
     }
 
@@ -431,6 +441,15 @@ impl Outbox {
     /// Enqueue `mutation`, coalescing an update into a queued `CreateCard` for the same Card.
     /// Duplicate `mutation.id` returns the existing op without adding a second copy.
     pub fn enqueue(&mut self, mut mutation: Mutation) -> Result<(Mutation, bool)> {
+        assert!(
+            !mutation.id.is_empty(),
+            "outbox enqueue invariant violated: empty mutation id"
+        );
+        assert!(
+            !mutation.host_id.is_empty(),
+            "outbox enqueue invariant violated: empty host_id for mutation {}",
+            mutation.id
+        );
         if let Some(existing) = self.ops.iter().find(|m| m.id == mutation.id) {
             return Ok((existing.clone(), false));
         }
@@ -621,13 +640,20 @@ impl Outbox {
             canban_types::dst_mark!("outbox.queue_cap_enforced");
             ensure!(self.ops.len() < MAX_OUTBOX_OPS, "Offline queue is full");
         }
+        let prev_len = self.ops.len();
         self.ops.push(mutation.clone());
-        crate::dst_assert!(
-            self.ops.len() <= MAX_OUTBOX_OPS
-                && self.ops.iter().filter(|m| m.id == mutation.id).count() == 1,
-            "outbox invariant violated after enqueue of {}: len={} (cap {MAX_OUTBOX_OPS}) or duplicate id",
+        assert!(
+            self.ops.len() == prev_len + 1
+                && self.ops.len() <= MAX_OUTBOX_OPS
+                && self.ops.last().is_some_and(|m| m.id == mutation.id),
+            "outbox enqueue pair invariant violated for {}: len={} (prev={prev_len}, cap={MAX_OUTBOX_OPS})",
             mutation.id,
             self.ops.len()
+        );
+        crate::dst_assert!(
+            self.ops.iter().filter(|m| m.id == mutation.id).count() == 1,
+            "outbox invariant violated after enqueue of {}: duplicate id",
+            mutation.id
         );
         save_or_rollback(self)?;
         Ok((mutation, false))
@@ -637,8 +663,15 @@ impl Outbox {
         let Some(pos) = self.ops.iter().position(|m| m.id == mutation_id) else {
             return Ok(None);
         };
+        let prev_len = self.ops.len();
         let prev_ops = self.ops.clone();
         let removed = self.ops.remove(pos);
+        assert!(
+            removed.id == mutation_id && self.ops.len() == prev_len - 1,
+            "outbox remove_by_id pair invariant violated for {mutation_id}: removed={}, len={} (prev={prev_len})",
+            removed.id,
+            self.ops.len()
+        );
         let was_blocked = matches!(
             removed.state,
             MutationState::Conflict { .. } | MutationState::Failed { .. }
