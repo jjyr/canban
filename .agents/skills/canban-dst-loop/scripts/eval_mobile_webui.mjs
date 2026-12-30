@@ -143,6 +143,13 @@ function loadPlaywright() {
     candidates.push(process.env.PLAYWRIGHT_PATH);
   }
   candidates.push('playwright');
+  candidates.push('playwright-core');
+  candidates.push(
+    path.join(os.homedir(), '.cache', 'canban-playwright', 'node_modules', 'playwright-core')
+  );
+  candidates.push(
+    path.join(os.homedir(), '.cache', 'canban-playwright', 'node_modules', 'playwright')
+  );
 
   try {
     const npmRoot = execFileSync('npm', ['root', '-g'], {
