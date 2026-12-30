@@ -67,6 +67,7 @@ jobs:
             echo "GATE_A_REPORT=$SOAK_ARTIFACTS/reports/gate-a.json"
             echo "PERF_REPORT=$SOAK_ARTIFACTS/reports/perf.json"
             echo "SOAK_REPORT=$SOAK_ARTIFACTS/reports/soak.json"
+            echo "VORTEX_LITE_REPORT=$SOAK_ARTIFACTS/reports/vortex-lite.json"
             echo "TRACE_DIR=$SOAK_ARTIFACTS/traces"
             echo "ARTIFACT_NAME=dst-soak-logs-${{ github.run_number }}-${{ github.run_attempt }}"
           } >> "$GITHUB_ENV"
@@ -89,11 +90,12 @@ jobs:
           # GStreamer, librsvg, zstd CLI, and Herdr Core are not required for DST.
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libgtk-4-dev
-      - name: Build canban-sim (sim-release)
+      - name: Build canban-sim (sim-release) and canban CLI (vortex-lite)
         run: |
           set -euo pipefail
           mise run terminal-deps 2>&1 | tee -a "$SOAK_LOG"
           mise exec -- cargo build --profile sim-release --locked -p canban-sim --bin canban-sim 2>&1 | tee -a "$SOAK_LOG"
+          mise exec -- cargo build --locked -p canban-cli --bin canban 2>&1 | tee -a "$SOAK_LOG"
       - name: Run DST soak phases
         id: run_dst
         env:
@@ -168,8 +170,15 @@ jobs:
           run_isolated "$SIM_BIN" "${SOAK_ARGS[@]}" 2>&1 | tee -a "$SOAK_LOG"
           SOAK_RC=${PIPESTATUS[0]}
 
+          echo "=== Phase 4: Vortex-Lite Real-Process Calibration ===" | tee -a "$SOAK_LOG"
+          run_isolated python3 scripts/vortex-lite.py \
+            --bin ./target/debug/canban \
+            --ops 16 \
+            --report-json "$VORTEX_LITE_REPORT" 2>&1 | tee -a "$SOAK_LOG"
+          VORTEX_RC=${PIPESTATUS[0]}
+
           FAILED="false"
-          if [ "$CORPUS_RC" -ne 0 ] || [ "$GATE_A_RC" -ne 0 ] || [ "$PERF_RC" -ne 0 ] || [ "$SOAK_RC" -ne 0 ]; then
+          if [ "$CORPUS_RC" -ne 0 ] || [ "$GATE_A_RC" -ne 0 ] || [ "$PERF_RC" -ne 0 ] || [ "$SOAK_RC" -ne 0 ] || [ "$VORTEX_RC" -ne 0 ]; then
             FAILED="true"
           fi
           {
@@ -177,6 +186,7 @@ jobs:
             echo "gate_a_rc=$GATE_A_RC"
             echo "perf_rc=$PERF_RC"
             echo "soak_rc=$SOAK_RC"
+            echo "vortex_rc=$VORTEX_RC"
             echo "failed=$FAILED"
           } >> "$GITHUB_OUTPUT"
       - name: Write step summary
@@ -269,6 +279,7 @@ jobs:
           GATE_A_RC: ${{ steps.run_dst.outputs.gate_a_rc }}
           PERF_RC: ${{ steps.run_dst.outputs.perf_rc }}
           SOAK_RC: ${{ steps.run_dst.outputs.soak_rc }}
+          VORTEX_RC: ${{ steps.run_dst.outputs.vortex_rc }}
         run: |
-          echo "DST soak failed (corpus_rc=${CORPUS_RC:-?}, gate_a_rc=${GATE_A_RC:-?}, perf_rc=${PERF_RC:-?}, soak_rc=${SOAK_RC:-?})" >&2
+          echo "DST soak failed (corpus_rc=${CORPUS_RC:-?}, gate_a_rc=${GATE_A_RC:-?}, perf_rc=${PERF_RC:-?}, soak_rc=${SOAK_RC:-?}, vortex_rc=${VORTEX_RC:-?})" >&2
           exit 1

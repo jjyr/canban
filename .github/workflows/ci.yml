@@ -151,6 +151,9 @@ jobs:
       - name: Run Deterministic Simulation Testing (DST)
         if: ${{ !cancelled() }}
         run: mise exec -- python3 scripts/run-dst-ci.py
+      - name: Run Vortex-Lite real-process calibration
+        if: ${{ !cancelled() }}
+        run: mise run vortex-lite
       - name: Upload CI failure logs
         if: failure()
         uses: actions/upload-artifact@v7

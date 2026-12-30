@@ -4,14 +4,17 @@
 Inspired by TigerBeetle's `src/vortex.zig`, this harness complements in-process
 `canban-sim` DST by driving a real compiled `canban` AppServer binary backed by
 real SQLite WAL files on disk through:
-  - A local TCP fault-injecting proxy (latency + pre-forward & mid-response TCP RST)
+  - A local TCP fault-injecting proxy (latency + pre-forward, mid-request, and
+    mid-response TCP RST/truncation during active traffic + reconnect verification)
   - Real OS process freeze/thaw (`SIGSTOP` -> pause -> `SIGCONT`)
-  - Real abrupt crash (`SIGKILL`) + restart on the same isolated data directory
+  - Real concurrent active-write crash (`SIGKILL` while writer threads are actively
+    committing SQLite WAL writes) + restart on the same isolated data directory
 
 Post-fault verification confirms that every acknowledged write (projects, cards,
 edits, notes, comments) survives crash/restart with exact IDs and revisions via
-live read RPCs, and that on-disk SQLite passes `PRAGMA quick_check` and
-`PRAGMA foreign_key_check`.
+live read RPCs (`DurabilityViolation` on loss/mismatch), and that on-disk SQLite
+passes `PRAGMA quick_check` and `PRAGMA foreign_key_check` (`IntegrityViolation`
+on corruption).
 """
 
 from __future__ import annotations
@@ -152,6 +155,7 @@ class TcpFaultProxy:
             "connections": 0,
             "latency_injections": 0,
             "pre_forward_resets": 0,
+            "mid_request_resets": 0,
             "mid_response_resets": 0,
         }
 
@@ -173,7 +177,7 @@ class TcpFaultProxy:
                 self._next_forced_fault = None
 
     def force_next_fault(self, kind: str) -> None:
-        """Schedule a guaranteed fault ('pre_forward_rst' or 'mid_response_rst') on the next request."""
+        """Schedule a guaranteed fault ('pre_forward_rst', 'mid_request_rst', or 'mid_response_rst')."""
         with self._lock:
             self._next_forced_fault = kind
 
@@ -188,10 +192,13 @@ class TcpFaultProxy:
                 return (forced, 0.0)
             roll = self._rng.random()
             if self._consecutive_resets < 2:
-                if roll < 0.10:
+                if roll < 0.08:
                     self._consecutive_resets += 1
                     return ("pre_forward_rst", 0.0)
-                if roll < 0.20:
+                if roll < 0.16:
+                    self._consecutive_resets += 1
+                    return ("mid_request_rst", 0.0)
+                if roll < 0.24:
                     self._consecutive_resets += 1
                     return ("mid_response_rst", 0.0)
             self._consecutive_resets = 0
@@ -237,6 +244,20 @@ class TcpFaultProxy:
             if action == "pre_forward_rst":
                 with self._lock:
                     self.stats["pre_forward_resets"] += 1
+                _send_tcp_rst(client_sock)
+                return
+
+            if action == "mid_request_rst":
+                with self._lock:
+                    self.stats["mid_request_resets"] += 1
+                upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                upstream.settimeout(5.0)
+                upstream.connect(str(self.upstream_sock))
+                raw_req = bytes(req_buf).rstrip(b"\n")
+                split = max(1, len(raw_req) // 2)
+                upstream.sendall(raw_req[:split])
+                upstream.close()
+                upstream = None
                 _send_tcp_rst(client_sock)
                 return
 
@@ -403,7 +424,9 @@ def verify_durability(
     acked_cards: dict[str, dict[str, Any]],
     acked_notes: dict[str, dict[str, Any]],
     acked_comments: dict[str, dict[str, Any]],
+    in_flight_card_updates: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, int]:
+    in_flight_committed = 0
     projects_list = tcp_rpc(proxy.host, proxy.port, "project.list")
     projects_by_id = {item["id"]: item for item in projects_list}
     for pid, expected in acked_projects.items():
@@ -422,11 +445,31 @@ def verify_durability(
             raise DurabilityViolation(
                 f"DURABILITY VIOLATION: acknowledged card {cid} (expected rev {expected['revision']}) missing after recovery: {exc}"
             ) from exc
-        if actual.get("revision") != expected["revision"]:
-            raise DurabilityViolation(
-                f"DURABILITY VIOLATION: card {cid} revision mismatch: got {actual.get('revision')}, expected {expected['revision']}"
-            )
-        if actual.get("title") != expected["title"] or actual.get("body") != expected["body"]:
+        candidate = in_flight_card_updates.get(cid) if in_flight_card_updates else None
+        matches_acked = (
+            actual.get("revision") == expected["revision"]
+            and actual.get("title") == expected["title"]
+            and actual.get("body") == expected["body"]
+        )
+        matches_in_flight = (
+            candidate is not None
+            and actual.get("revision") == candidate["revision"]
+            and actual.get("title") == candidate["title"]
+            and actual.get("body") == candidate["body"]
+        )
+        if matches_in_flight:
+            acked_cards[cid] = {
+                "id": actual["id"],
+                "revision": actual["revision"],
+                "title": actual["title"],
+                "body": actual["body"],
+            }
+            in_flight_committed += 1
+        elif not matches_acked:
+            if actual.get("revision") != expected["revision"]:
+                raise DurabilityViolation(
+                    f"DURABILITY VIOLATION: card {cid} revision mismatch: got {actual.get('revision')}, expected {expected['revision']}"
+                )
             raise DurabilityViolation(
                 f"DURABILITY VIOLATION: card {cid} payload mismatch after recovery: "
                 f"got title={actual.get('title')!r} body={actual.get('body')!r}, "
@@ -478,6 +521,7 @@ def verify_durability(
         "cards": len(acked_cards),
         "notes": len(acked_notes),
         "comments": len(acked_comments),
+        "in_flight_committed": in_flight_committed,
     }
 
 
@@ -514,6 +558,7 @@ def run_vortex_lite(
     binary: Path,
     seed: int,
     ops: int,
+    active_writers: int = 3,
     report_json: Path | None = None,
 ) -> dict[str, Any]:
     started_at = time.monotonic()
@@ -533,6 +578,10 @@ def run_vortex_lite(
     sigkill_restarts = 0
     transport_retries = 0
     ambiguous_writes_reconciled = 0
+    mid_stream_reset_burst_survived = 0
+    active_write_acked = 0
+    active_write_aborted = 0
+    phases_passed: list[str] = []
 
     try:
         proxy.start()
@@ -553,9 +602,10 @@ def run_vortex_lite(
 
         # Enable TCP proxy fault injection for the main workload.
         proxy.set_faults_enabled(True)
-        # Guarantee at least one pre-forward reset and one mid-response reset occur.
+        # Guarantee pre-forward, mid-request, and mid-response resets occur.
         forced_pre_rst_at = max(1, ops // 4)
-        forced_mid_rst_at = max(2, ops // 2)
+        forced_mid_req_rst_at = max(2, ops // 2)
+        forced_mid_resp_rst_at = max(3, (ops * 3) // 4)
         sigstop_at = max(2, (ops * 2) // 3)
 
         def call_with_recovery(
@@ -621,7 +671,9 @@ def run_vortex_lite(
         for step in range(1, ops + 1):
             if step == forced_pre_rst_at:
                 proxy.force_next_fault("pre_forward_rst")
-            elif step == forced_mid_rst_at:
+            elif step == forced_mid_req_rst_at:
+                proxy.force_next_fault("mid_request_rst")
+            elif step == forced_mid_resp_rst_at:
                 proxy.force_next_fault("mid_response_rst")
 
             if step == sigstop_at:
@@ -764,27 +816,223 @@ def run_vortex_lite(
                     "body": body,
                 }
 
-        # Disable proxy faults during crash/restart and deterministic read verification.
+        # Explicit mid-stream TCP reset burst during active traffic: verify bounded
+        # failure (no hung client), clean reconnect, and exact state consistency.
+        proxy.set_faults_enabled(True)
+        for forced_kind in ("pre_forward_rst", "mid_request_rst", "mid_response_rst"):
+            proxy.force_next_fault(forced_kind)
+            reset_observed = False
+            try:
+                tcp_rpc(proxy.host, proxy.port, "project.list", timeout=3.0)
+            except TransportFaultError:
+                reset_observed = True
+            if not reset_observed:
+                raise RuntimeError(f"Expected {forced_kind} to trigger TransportFaultError during active burst")
+            mid_stream_reset_burst_survived += 1
+            # Clean reconnect immediately after mid-stream reset.
+            proxy.set_faults_enabled(False)
+            reconnect_ping = tcp_rpc(proxy.host, proxy.port, "app.ping", timeout=3.0)
+            if reconnect_ping.get("pid") != initial_pid:
+                raise RuntimeError(f"Server PID unexpectedly changed during TCP reset burst: {reconnect_ping}")
+            proxy.set_faults_enabled(True)
+
         proxy.set_faults_enabled(False)
-
-        # Real abrupt crash: SIGKILL the entire server process group, then restart on same data dir.
-        kill_process_group(server, signal.SIGKILL)
-        server = None
-        sigkill_restarts += 1
-
-        server = spawn_server(binary, canban_home, env, log_path)
-        ping2 = wait_server_ready(proxy, server, canban_home)
-        if ping2["pid"] == initial_pid:
-            raise RuntimeError("Restarted server unexpectedly reused the exact same PID")
-
-        # Verify every acknowledged write survived SIGKILL + restart via live read RPCs.
-        verified_after_crash = verify_durability(
+        if (
+            proxy.stats["pre_forward_resets"] < 1
+            or proxy.stats["mid_request_resets"] < 1
+            or proxy.stats["mid_response_resets"] < 1
+        ):
+            raise RuntimeError(f"TCP proxy did not exercise all reset modes: {proxy.stats}")
+        verify_durability(
             proxy,
             acked_projects,
             acked_cards,
             acked_notes,
             acked_comments,
         )
+        phases_passed.append("noise_tcp_resets")
+        if sigstop_events >= 1:
+            phases_passed.append("sigstop_cont")
+
+        # Phase 2: Real concurrent active-write SIGKILL recovery.
+        # Provision one dedicated card per concurrent writer so threads never race on
+        # the same card's optimistic revision while hammering SQLite WAL concurrently.
+        worker_count = max(2, active_writers)
+        base_project_id = next(iter(acked_projects))
+        worker_cards: list[str] = []
+        for idx in range(worker_count):
+            seed_title = f"Active-Write Seed Card {seed}-{idx}"
+            seed_body = f"Initial active-write body {idx}"
+            created = tcp_rpc(
+                proxy.host,
+                proxy.port,
+                "card.create",
+                {
+                    "project_id": base_project_id,
+                    "title": seed_title,
+                    "body": seed_body,
+                },
+                timeout=5.0,
+            )
+            acked_cards[created["id"]] = {
+                "id": created["id"],
+                "revision": created["revision"],
+                "title": created.get("title", seed_title),
+                "body": created.get("body", seed_body),
+            }
+            worker_cards.append(created["id"])
+
+        state_lock = threading.Lock()
+        in_flight_card_updates: dict[str, dict[str, Any]] = {}
+        storm_stop = threading.Event()
+        enough_acked = threading.Event()
+        min_acked_before_kill = worker_count
+        worker_errors: list[BaseException] = []
+
+        def active_writer_loop(worker_idx: int, owned_cid: str) -> None:
+            nonlocal active_write_acked, active_write_aborted
+            seq = 0
+            while not storm_stop.is_set() and seq < 40:
+                seq += 1
+                mode = seq % 3
+                try:
+                    if mode == 1:
+                        with state_lock:
+                            cur = dict(acked_cards[owned_cid])
+                            new_title = f"Active-Write Card {seed}-w{worker_idx}-s{seq}"
+                            new_body = f"Concurrent WAL write w={worker_idx} seq={seq} prev_rev={cur['revision']}"
+                            in_flight_card_updates[owned_cid] = {
+                                "revision": cur["revision"] + 1,
+                                "title": new_title,
+                                "body": new_body,
+                            }
+                        res = tcp_rpc(
+                            proxy.host,
+                            proxy.port,
+                            "card.update",
+                            {
+                                "card_id": owned_cid,
+                                "revision": cur["revision"],
+                                "title": new_title,
+                                "body": new_body,
+                            },
+                            timeout=3.0,
+                        )
+                        with state_lock:
+                            in_flight_card_updates.pop(owned_cid, None)
+                            acked_cards[owned_cid] = {
+                                "id": res["id"],
+                                "revision": res["revision"],
+                                "title": res.get("title", new_title),
+                                "body": res.get("body", new_body),
+                            }
+                            active_write_acked += 1
+                            if active_write_acked >= min_acked_before_kill:
+                                enough_acked.set()
+                    elif mode == 2:
+                        title = f"Active-Write New Card {seed}-w{worker_idx}-s{seq}"
+                        body = f"Concurrent create w={worker_idx} seq={seq}"
+                        res = tcp_rpc(
+                            proxy.host,
+                            proxy.port,
+                            "card.create",
+                            {
+                                "project_id": base_project_id,
+                                "title": title,
+                                "body": body,
+                            },
+                            timeout=3.0,
+                        )
+                        with state_lock:
+                            acked_cards[res["id"]] = {
+                                "id": res["id"],
+                                "revision": res["revision"],
+                                "title": res.get("title", title),
+                                "body": res.get("body", body),
+                            }
+                            active_write_acked += 1
+                            if active_write_acked >= min_acked_before_kill:
+                                enough_acked.set()
+                    else:
+                        cbody = f"Concurrent comment w={worker_idx} seq={seq} seed={seed}"
+                        res = tcp_rpc(
+                            proxy.host,
+                            proxy.port,
+                            "comment.add",
+                            {"card_id": owned_cid, "body": cbody},
+                            timeout=3.0,
+                        )
+                        with state_lock:
+                            acked_comments[res["id"]] = {
+                                "id": res["id"],
+                                "card_id": owned_cid,
+                                "body": cbody,
+                            }
+                            active_write_acked += 1
+                            if active_write_acked >= min_acked_before_kill:
+                                enough_acked.set()
+                except (TransportFaultError, RuntimeError):
+                    with state_lock:
+                        active_write_aborted += 1
+                    if storm_stop.is_set():
+                        break
+                    # Connection failed due to SIGKILL; stop writing.
+                    break
+                except BaseException as exc:  # pragma: no cover - defensive
+                    with state_lock:
+                        worker_errors.append(exc)
+                    break
+
+        writer_threads = [
+            threading.Thread(
+                target=active_writer_loop,
+                args=(idx, cid),
+                name=f"vortex-active-writer-{idx}",
+                daemon=True,
+            )
+            for idx, cid in enumerate(worker_cards)
+        ]
+        for thread in writer_threads:
+            thread.start()
+
+        # Wait until concurrent writes are actively committing, then SIGKILL mid-storm.
+        if not enough_acked.wait(timeout=10.0):
+            storm_stop.set()
+            for thread in writer_threads:
+                thread.join(timeout=5.0)
+            raise RuntimeError(
+                f"Active-write storm did not acknowledge >= {min_acked_before_kill} writes before SIGKILL "
+                f"(got {active_write_acked})"
+            )
+
+        kill_process_group(server, signal.SIGKILL)
+        server = None
+        sigkill_restarts += 1
+        storm_stop.set()
+
+        for thread in writer_threads:
+            thread.join(timeout=8.0)
+            if thread.is_alive():
+                raise RuntimeError(f"Active writer thread {thread.name} hung after SIGKILL")
+        if worker_errors:
+            raise RuntimeError(f"Unexpected error in active writer thread: {worker_errors[0]}")
+
+        server = spawn_server(binary, canban_home, env, log_path)
+        ping2 = wait_server_ready(proxy, server, canban_home)
+        if ping2["pid"] == initial_pid:
+            raise RuntimeError("Restarted server unexpectedly reused the exact same PID")
+
+        # Verify every acknowledged write (including all writes acked right before
+        # active-write SIGKILL) survived crash + restart via live read RPCs.
+        verified_after_crash = verify_durability(
+            proxy,
+            acked_projects,
+            acked_cards,
+            acked_notes,
+            acked_comments,
+            in_flight_card_updates=in_flight_card_updates,
+        )
+        phases_passed.append("active_write_sigkill")
 
         # Post-restart liveness: issue one edit + one comment and verify they commit cleanly.
         if acked_cards:
@@ -828,6 +1076,7 @@ def run_vortex_lite(
             acked_notes,
             acked_comments,
         )
+        phases_passed.append("post_recovery_liveness")
 
         # Graceful shutdown before direct on-disk SQLite integrity verification.
         tcp_rpc(proxy.host, proxy.port, "app.shutdown", {"expected_pid": server.pid})
@@ -835,6 +1084,7 @@ def run_vortex_lite(
         server = None
 
         sqlite_report = verify_sqlite_integrity(canban_home / "canban.sqlite")
+        phases_passed.append("sqlite_integrity")
         elapsed_s = round(time.monotonic() - started_at, 3)
 
         report = {
@@ -843,14 +1093,23 @@ def run_vortex_lite(
             "ops": ops,
             "binary": str(binary),
             "elapsed_seconds": elapsed_s,
+            "phases_passed": phases_passed,
             "faults": {
                 "latency_injections": proxy.stats["latency_injections"],
                 "pre_forward_resets": proxy.stats["pre_forward_resets"],
+                "mid_request_resets": proxy.stats["mid_request_resets"],
                 "mid_response_resets": proxy.stats["mid_response_resets"],
+                "mid_stream_reset_burst_survived": mid_stream_reset_burst_survived,
                 "transport_retries": transport_retries,
                 "ambiguous_writes_reconciled": ambiguous_writes_reconciled,
                 "sigstop_cont_cycles": sigstop_events,
                 "sigkill_restarts": sigkill_restarts,
+            },
+            "active_write_sigkill": {
+                "writers": worker_count,
+                "acked_before_sigkill": active_write_acked,
+                "in_flight_aborted": active_write_aborted,
+                "in_flight_committed": verified_after_crash["in_flight_committed"],
             },
             "verified_after_crash": verified_after_crash,
             "verified_final": verified_final,
@@ -886,6 +1145,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=2026, help="Deterministic PRNG seed (default: 2026).")
     parser.add_argument("--ops", type=int, default=12, help="Number of workload operations (default: 12).")
     parser.add_argument(
+        "--active-writers",
+        type=int,
+        default=3,
+        help="Concurrent writer threads during the active-write SIGKILL phase (default: 3).",
+    )
+    parser.add_argument(
         "--report-json",
         type=Path,
         default=None,
@@ -901,7 +1166,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         binary = resolve_binary(args.binary)
-        report = run_vortex_lite(binary=binary, seed=args.seed, ops=args.ops, report_json=args.report_json)
+        report = run_vortex_lite(
+            binary=binary,
+            seed=args.seed,
+            ops=args.ops,
+            active_writers=args.active_writers,
+            report_json=args.report_json,
+        )
     except (DurabilityViolation, IntegrityViolation) as exc:
         print(f"[vortex-lite] FAIL: {exc}", file=sys.stderr, flush=True)
         return 1
@@ -910,11 +1181,18 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     f = report["faults"]
+    aw = report["active_write_sigkill"]
     v = report["verified_final"]
+    phases = ",".join(report["phases_passed"])
     print(
         f"[vortex-lite] PASS seed={report['seed']} ops={report['ops']} elapsed={report['elapsed_seconds']}s | "
+        f"phases=[{phases}] | "
         f"faults(latency={f['latency_injections']}, pre_rst={f['pre_forward_resets']}, "
-        f"mid_rst={f['mid_response_resets']}, sigstop={f['sigstop_cont_cycles']}, sigkill={f['sigkill_restarts']}) | "
+        f"mid_req_rst={f['mid_request_resets']}, mid_resp_rst={f['mid_response_resets']}, "
+        f"burst_resets={f['mid_stream_reset_burst_survived']}, sigstop={f['sigstop_cont_cycles']}, "
+        f"sigkill={f['sigkill_restarts']}) | "
+        f"active_sigkill(writers={aw['writers']}, acked={aw['acked_before_sigkill']}, "
+        f"aborted={aw['in_flight_aborted']}, in_flight_committed={aw['in_flight_committed']}) | "
         f"verified(projects={v['projects']}, cards={v['cards']}, notes={v['notes']}, comments={v['comments']}) | "
         f"sqlite(quick_check={report['sqlite']['quick_check']}, fk={report['sqlite']['foreign_key_check']})",
         flush=True,
