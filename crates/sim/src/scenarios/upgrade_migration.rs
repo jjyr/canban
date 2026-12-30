@@ -260,6 +260,80 @@ fn seed_legacy_v1_sqlite_fixture(home: &std::path::Path, project_dir: &str) -> R
     Ok(())
 }
 
+/// Runs real sequential Workflow YAML migrations (`schema: 1 -> CURRENT`) on
+/// [`LEGACY_V1_WORKFLOW_YAML`], verifies header preservation, idempotency, and every structural
+/// rewrite across v1..=CURRENT, and returns the migrated YAML string.
+pub fn migrate_and_verify_legacy_v1_workflow() -> Result<String> {
+    let upgraded_yaml = canban_workflow_engine::migrations::upgrade_yaml(LEGACY_V1_WORKFLOW_YAML)?
+        .context("Legacy schema: 1 workflow YAML must require migration to CURRENT")?;
+    ensure!(
+        upgraded_yaml.starts_with("# Legacy v1 workflow header\n"),
+        "Workflow YAML migration must preserve leading header comments"
+    );
+    let migrated_doc = canban_workflow_engine::source::parse(&upgraded_yaml)
+        .context("Migrated workflow YAML must parse cleanly under CURRENT schema")?;
+    ensure!(
+        migrated_doc.schema == canban_workflow_engine::migrations::CURRENT,
+        "Migrated workflow schema must equal CURRENT ({}), got {}",
+        canban_workflow_engine::migrations::CURRENT,
+        migrated_doc.schema
+    );
+    ensure!(
+        canban_workflow_engine::migrations::upgrade_yaml(&upgraded_yaml)?.is_none(),
+        "Migrated workflow YAML must be idempotent (second upgrade_yaml returns None)"
+    );
+
+    // Verify key sequential step rewrites across v1 -> CURRENT.
+    let step_script = migrated_doc
+        .steps
+        .iter()
+        .find(|s| s.id == "script:verify")
+        .context("script:verify step missing after migration")?;
+    ensure!(
+        step_script.run.as_deref() == Some("echo migrated-ok")
+            && !step_script.with.contains_key("run")
+            && step_script.continue_on_error.is_none(),
+        "v6 migration did not normalize script:verify: {step_script:?}"
+    );
+    let step_dev = migrated_doc
+        .steps
+        .iter()
+        .find(|s| s.id == "agent:develop")
+        .context("agent:develop step missing after migration")?;
+    ensure!(
+        !step_dev.with.contains_key("instruction")
+            && !step_dev.with.contains_key("profile")
+            && !step_dev.with.contains_key("default_agent")
+            && !step_dev.with.contains_key("override"),
+        "v2/v13/v15 migrations did not strip default prompt & legacy developer profile: {step_dev:?}"
+    );
+    let step_custom = migrated_doc
+        .steps
+        .iter()
+        .find(|s| s.id == "agent:custom")
+        .context("agent:custom step missing after migration")?;
+    ensure!(
+        step_custom.with.get("instruction").and_then(|v| v.as_str())
+            == Some("Verify upgraded workflow invariants.")
+            && !step_custom.with.contains_key("profile")
+            && !step_custom.with.contains_key("override"),
+        "v2/v15 migrations must preserve custom instruction while dropping legacy reviewer profile: {step_custom:?}"
+    );
+    let step_deliver = migrated_doc
+        .steps
+        .iter()
+        .find(|s| s.id == "deliver:ship")
+        .context("deliver:ship step missing after migration")?;
+    ensure!(
+        !step_deliver.with.contains_key("profile")
+            && !step_deliver.with.contains_key("strategy")
+            && !step_deliver.with.contains_key("batch_size")
+            && !step_deliver.with.contains_key("test_command"),
+        "v4/v5/v7 migrations did not strip default deliver options: {step_deliver:?}"
+    );
+    Ok(upgraded_yaml)
+}
+
 pub fn run(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::desktop_default(seed, "upgrade_migration");
     cfg.framed_local_transport = true;
@@ -273,74 +347,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // =========================================================================
         // 1. Sequential Workflow YAML Schema Migration (`upgrade.workflow_schema_migrated`)
         // =========================================================================
-        let upgraded_yaml =
-            canban_workflow_engine::migrations::upgrade_yaml(LEGACY_V1_WORKFLOW_YAML)?
-                .context("Legacy schema: 1 workflow YAML must require migration to CURRENT")?;
-        ensure!(
-            upgraded_yaml.starts_with("# Legacy v1 workflow header\n"),
-            "Workflow YAML migration must preserve leading header comments"
-        );
-        let migrated_doc = canban_workflow_engine::source::parse(&upgraded_yaml)
-            .context("Migrated workflow YAML must parse cleanly under CURRENT schema")?;
-        ensure!(
-            migrated_doc.schema == canban_workflow_engine::migrations::CURRENT,
-            "Migrated workflow schema must equal CURRENT ({}), got {}",
-            canban_workflow_engine::migrations::CURRENT,
-            migrated_doc.schema
-        );
-        ensure!(
-            canban_workflow_engine::migrations::upgrade_yaml(&upgraded_yaml)?.is_none(),
-            "Migrated workflow YAML must be idempotent (second upgrade_yaml returns None)"
-        );
-
-        // Verify key sequential step rewrites across v1 -> CURRENT.
-        let step_script = migrated_doc
-            .steps
-            .iter()
-            .find(|s| s.id == "script:verify")
-            .context("script:verify step missing after migration")?;
-        ensure!(
-            step_script.run.as_deref() == Some("echo migrated-ok")
-                && !step_script.with.contains_key("run")
-                && step_script.continue_on_error.is_none(),
-            "v6 migration did not normalize script:verify: {step_script:?}"
-        );
-        let step_dev = migrated_doc
-            .steps
-            .iter()
-            .find(|s| s.id == "agent:develop")
-            .context("agent:develop step missing after migration")?;
-        ensure!(
-            !step_dev.with.contains_key("instruction")
-                && !step_dev.with.contains_key("profile")
-                && !step_dev.with.contains_key("default_agent")
-                && !step_dev.with.contains_key("override"),
-            "v2/v13/v15 migrations did not strip default prompt & legacy developer profile: {step_dev:?}"
-        );
-        let step_custom = migrated_doc
-            .steps
-            .iter()
-            .find(|s| s.id == "agent:custom")
-            .context("agent:custom step missing after migration")?;
-        ensure!(
-            step_custom.with.get("instruction").and_then(|v| v.as_str())
-                == Some("Verify upgraded workflow invariants.")
-                && !step_custom.with.contains_key("profile")
-                && !step_custom.with.contains_key("override"),
-            "v2/v15 migrations must preserve custom instruction while dropping legacy reviewer profile: {step_custom:?}"
-        );
-        let step_deliver = migrated_doc
-            .steps
-            .iter()
-            .find(|s| s.id == "deliver:ship")
-            .context("deliver:ship step missing after migration")?;
-        ensure!(
-            !step_deliver.with.contains_key("profile")
-                && !step_deliver.with.contains_key("strategy")
-                && !step_deliver.with.contains_key("batch_size")
-                && !step_deliver.with.contains_key("test_command"),
-            "v4/v5/v7 migrations did not strip default deliver options: {step_deliver:?}"
-        );
+        let upgraded_yaml = migrate_and_verify_legacy_v1_workflow()?;
 
         // Save the migrated workflow on `remote-a`, bounce with WAL truncate, and execute it.
         let dir_a = world.project_dir(&format!("upgrade-wf-{seed}"))?;

@@ -5,7 +5,7 @@ use super::WEB_CHAOS_THEMES;
 use crate::prng::{Prng, Ratio};
 use std::collections::BTreeMap;
 
-const NUM_CHAOS_OP_KINDS: usize = 50;
+const NUM_CHAOS_OP_KINDS: usize = 51;
 /// Op kinds whose base weight is seed-randomized; later kinds are weighted deterministically so
 /// adding a kind never shifts the profile RNG stream.
 const RANDOMIZED_OP_KINDS: usize = 46;
@@ -13,6 +13,7 @@ const HOST_FREEZE_OP_KIND: usize = RANDOMIZED_OP_KINDS;
 const PROMPT_SNIPPET_OP_KIND: usize = 47;
 const WORKFLOW_QUEUE_TRIGGER_OP_KIND: usize = 48;
 const AUTOPILOT_OP_KIND: usize = 49;
+const API_OR_SCHEMA_UPGRADE_OP_KIND: usize = 50;
 
 /// exact determinism for `(seed, ops)` replay and `chaos::shrink`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,6 +331,7 @@ impl ChaosProfile {
         weights[PROMPT_SNIPPET_OP_KIND] = 4;
         weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 4 } else { 0 };
         weights[AUTOPILOT_OP_KIND] = 4;
+        weights[API_OR_SCHEMA_UPGRADE_OP_KIND] = 3;
 
         if !enable_env_sync {
             weights[10] = 0;
@@ -878,6 +880,7 @@ impl ChaosProfile {
         weights[PROMPT_SNIPPET_OP_KIND] = 4;
         weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 4 } else { 0 };
         weights[AUTOPILOT_OP_KIND] = 4;
+        weights[API_OR_SCHEMA_UPGRADE_OP_KIND] = 4;
 
         // Zero out weights for disabled subsystems so op selection never wastes steps.
         if !enable_env_sync {
@@ -1324,6 +1327,13 @@ pub enum ChaosOp {
         host_idx: usize,
         tag: u32,
     },
+    /// Rolling `DESKTOP_API` mismatch/upgrade and/or live Workflow YAML schema migration
+    /// (`schema: 1 -> CURRENT`) under concurrent writes and partitions.
+    ApiOrSchemaUpgrade {
+        kind: u8,
+        remote_idx: usize,
+        tag: u32,
+    },
 }
 
 /// Deterministic materialized operation for the full-stack WebUI participant in Chaos DST.
@@ -1523,6 +1533,9 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
     // Appended capability ops (`PromptSnippetOp`, `WorkflowQueueTriggerOp`, `AutopilotOp`) use
     // their own deterministic zero-float `Prng` stream.
     let mut capability_prng = Prng::from_seed(seed ^ 0x541F_C4A0_5000_2026);
+    // `ApiOrSchemaUpgrade` uses its own independent zero-float `Prng` stream so adding/tuning it
+    // never shifts `prng`, `capability_prng`, `freeze_prng`, or `idle_prng`.
+    let mut upgrade_prng = Prng::from_seed(seed ^ 0xA910_5C4E_BA00_2026);
     // Burst/idle cadence uses its own zero-float `Prng` stream (`idle_on_probability > 0` across
     // all sub-profiles).
     let mut idle_prng = Prng::from_seed(seed ^ 0x1D1E_B057_CA05_2026);
@@ -1530,7 +1543,9 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
     let mut in_idle_phase = false;
     let mut emitted_idle_phase = false;
     let freeze_weight = profile.weights[HOST_FREEZE_OP_KIND];
-    let capability_weights = &profile.weights[PROMPT_SNIPPET_OP_KIND..NUM_CHAOS_OP_KINDS];
+    let upgrade_weight = profile.weights[API_OR_SCHEMA_UPGRADE_OP_KIND];
+    let capability_weights =
+        &profile.weights[PROMPT_SNIPPET_OP_KIND..API_OR_SCHEMA_UPGRADE_OP_KIND];
     let capability_weight_total: u32 = capability_weights.iter().sum();
     let total_weight: u32 = profile.weights[..RANDOMIZED_OP_KINDS]
         .iter()
@@ -1820,6 +1835,25 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
                     host_idx: capability_prng.index(16),
                     tag,
                 },
+            }
+        } else {
+            op
+        };
+        let op = if !matches!(
+            op,
+            ChaosOp::BotChaos(_)
+                | ChaosOp::HalfOpenBlackhole { .. }
+                | ChaosOp::PromptSnippetOp { .. }
+                | ChaosOp::WorkflowQueueTriggerOp { .. }
+                | ChaosOp::AutopilotOp { .. }
+        ) && upgrade_weight > 0
+            && (upgrade_prng.index(total_weight.saturating_add(upgrade_weight) as usize) as u32)
+                < upgrade_weight
+        {
+            ChaosOp::ApiOrSchemaUpgrade {
+                kind: upgrade_prng.index(3) as u8,
+                remote_idx: upgrade_prng.index(16),
+                tag,
             }
         } else {
             op

@@ -1019,6 +1019,7 @@ impl<'a> ChaosRunner<'a> {
                 | ChaosOp::HostFreeze { .. }
                 | ChaosOp::AuthRevokeRecover { .. }
                 | ChaosOp::DualWriteFailpoint { .. }
+                | ChaosOp::ApiOrSchemaUpgrade { .. }
         );
         if connectivity_op {
             self.faults.last_conn_fault_ms = Some(world.now_ms());
@@ -1063,7 +1064,8 @@ impl<'a> ChaosRunner<'a> {
             | ChaosOp::AgentSessionOp { .. }
             | ChaosOp::WorkflowHotUpdate { .. }
             | ChaosOp::ReviewAndPrOp { .. }
-            | ChaosOp::GitHubPollingOp { .. } => {
+            | ChaosOp::GitHubPollingOp { .. }
+            | ChaosOp::ApiOrSchemaUpgrade { .. } => {
                 self.exec_workflow_delivery_op(world, step_idx, op)
             }
 
@@ -3648,6 +3650,9 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             }
         }
 
+        for r in &runner.core.remotes {
+            let _ = world.set_desktop_api_override(r, None);
+        }
         runner.run_safety_extreme_to_liveness_core(world, ops.len())?;
         runner.repair_all_and_recover_auth(world)?;
         runner.cleanup_schedules_and_github_before_quiesce(world)?;

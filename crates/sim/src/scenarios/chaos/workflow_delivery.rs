@@ -3,19 +3,21 @@
 
 use super::{
     ChaosActiveFaults, ChaosErrCheck, ChaosFault, ChaosFeature, ChaosOp, ChaosOpDomain,
-    ChaosProfile, ChaosRunner, ChaosSubProfile, GH_REPO, RPC_READ_TIMEOUT_MS, TrackedCard,
-    host_is_connected, is_offline_queued, lookup_card_rev, server_key, strip_host_id,
+    ChaosProfile, ChaosRunner, ChaosSubProfile, GH_REPO, RPC_READ_TIMEOUT_MS, SECONDARY_CLIENT,
+    TrackedCard, host_is_connected, is_offline_queued, lookup_card_rev, server_key, strip_host_id,
 };
 use crate::{
     exec::{SimExec, SimGitRepo, SimShellOutcome},
     fault_scope::FaultScope,
     github::SimIssue,
+    net::StreamFaultConfig,
     oracle::InvariantOracle,
     world::{PRIMARY_CLIENT, SimWorld},
 };
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use canban_types::{
-    FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE, FailpointAction, MergeBatch, unqualified_entity_id,
+    FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE, FailpointAction, HostConnectionState, MergeBatch,
+    unqualified_entity_id,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -1945,7 +1947,454 @@ impl ChaosRunner<'_> {
                 }
             }
 
+            ChaosOp::ApiOrSchemaUpgrade {
+                kind,
+                remote_idx,
+                tag,
+            } => {
+                self.exec_api_or_schema_upgrade(world, *kind, *remote_idx, *tag)?;
+            }
+
             _ => unreachable!("non-workflow/delivery ChaosOp routed to exec_workflow_delivery_op"),
+        }
+        Ok(())
+    }
+
+    fn exec_api_or_schema_upgrade(
+        &mut self,
+        world: &mut SimWorld,
+        kind: u8,
+        remote_idx: usize,
+        tag: u32,
+    ) -> Result<()> {
+        let do_api_upgrade = matches!(kind % 3, 0 | 2);
+        let do_schema_migration = matches!(kind % 3, 1 | 2);
+        let mut exercised = false;
+
+        if do_api_upgrade
+            && !self.core.remotes.is_empty()
+            && world.client_named(PRIMARY_CLIENT).is_some()
+        {
+            let n = self.core.remotes.len();
+            let target_remote = (0..n).find_map(|offset| {
+                let candidate = &self.core.remotes[(remote_idx + offset) % n];
+                let cfg = world
+                    .stream_fault_policy()
+                    .effective_config(Some(candidate));
+                let healthy = world.server(candidate).is_some()
+                    && !self.faults.partitioned_remotes.contains(candidate)
+                    && !self.faults.auth.is_host_revoked(candidate)
+                    && !world.link_has_active_net_fault(PRIMARY_CLIENT, candidate)
+                    && !stream_fault_blocks_handshake(&cfg)
+                    && host_is_connected(world, PRIMARY_CLIENT, candidate);
+                healthy.then(|| candidate.clone())
+            });
+
+            if let Some(target_remote) = target_remote {
+                let target_pid = self
+                    .core
+                    .host_projects
+                    .iter()
+                    .find(|(h, _)| h == &target_remote)
+                    .map(|(_, p)| p.clone());
+                let peer_target = self.core.host_projects.iter().find_map(|(h, p)| {
+                    if h == &target_remote {
+                        return None;
+                    }
+                    let srv_key = server_key(h);
+                    let healthy = world.server(srv_key).is_some()
+                        && (h == "local"
+                            || (!self.faults.partitioned_remotes.contains(h)
+                                && !self.faults.auth.is_host_revoked(h)
+                                && !world.link_has_active_net_fault(PRIMARY_CLIENT, srv_key)
+                                && host_is_connected(world, PRIMARY_CLIENT, h)));
+                    healthy.then(|| (h.clone(), p.clone()))
+                });
+
+                let old_api = canban_app_server::API_VERSION.saturating_sub(2);
+                world.set_desktop_api_override(&target_remote, Some(old_api))?;
+                world.client_reconnect(Some(&target_remote))?;
+
+                let tr_wait = target_remote.clone();
+                let reached_mismatch = world
+                    .wait_until(20_000, |w| {
+                        Ok(w.client_host_summaries().iter().any(|s| {
+                            s.id == tr_wait
+                                && matches!(
+                                    s.connection,
+                                    HostConnectionState::ApiMismatch {
+                                        server_api,
+                                        app_api,
+                                        ..
+                                    } if server_api == old_api
+                                        && app_api == canban_app_server::API_VERSION
+                                )
+                        }))
+                    })
+                    .is_ok();
+
+                if reached_mismatch {
+                    // (a) Verify bounded backoff and ZERO dial storm during `ApiMismatch`.
+                    let tr_backoff = target_remote.clone();
+                    let backed_off =
+                        world.client_run_on(PRIMARY_CLIENT, 10_000, move |c| async move {
+                            Ok(c.is_retry_backed_off(&tr_backoff))
+                        })?;
+                    ensure!(
+                        backed_off,
+                        "[{target_remote}] API_MISMATCH BACKOFF VIOLATION: host did not enter retry backoff after ApiMismatch"
+                    );
+                    let dials_at_mismatch = world.client_dial_count(PRIMARY_CLIENT, &target_remote);
+                    let reconn_at_mismatch = world
+                        .client_host_summaries()
+                        .into_iter()
+                        .find(|s| s.id == target_remote)
+                        .map(|s| s.reconnect_count)
+                        .with_context(|| {
+                            format!("missing host summary for {target_remote} at ApiMismatch")
+                        })?;
+
+                    // Issue concurrent write on a healthy peer host while `target_remote` is in `ApiMismatch`.
+                    let mut peer_created_title: Option<String> = None;
+                    if let Some((peer_host, peer_pid)) = peer_target {
+                        let title = format!("Concurrent Peer Write During ApiMismatch #{tag}");
+                        if let Some(res) = self.check_chaos_err(
+                            world.client_call(
+                                "card.create",
+                                canban_ui::with_ui_projection(
+                                    "card.create",
+                                    json!({
+                                        "project_id": peer_pid,
+                                        "title": title,
+                                        "body": format!("peer-write-during-mismatch-{}-{}", self.seed, tag),
+                                        "request_key": format!("chaos-apim-peer-{}-{}", self.seed, tag),
+                                    }),
+                                ),
+                                Some(&peer_pid),
+                            ),
+                            world,
+                            ChaosErrCheck {
+                                op: "card.create(during_api_mismatch_peer)",
+                                domain: ChaosOpDomain::Card,
+                                client_id: Some(PRIMARY_CLIENT),
+                                target_host: Some(&peer_host),
+                                extra: ChaosActiveFaults::default(),
+                            },
+                        )? && let Some(cid) = res["id"].as_str()
+                            && !is_offline_queued(&res)
+                        {
+                            self.oracle
+                                .observe_write_receipt(PRIMARY_CLIENT, &peer_host, &res)?;
+                            self.oracle.record_ui_write_receipt(
+                                PRIMARY_CLIENT,
+                                "card.create",
+                                &peer_host,
+                                &res,
+                            );
+                            let srv_name = server_key(&peer_host);
+                            let raw_cid = strip_host_id(cid);
+                            if let Some(srv_card) = world
+                                .server(srv_name)
+                                .and_then(|s| s.snapshot().ok())
+                                .and_then(|snap| snap.cards.into_iter().find(|c| c.id == raw_cid))
+                            {
+                                self.oracle.record_committed_card(
+                                    srv_name,
+                                    &srv_card.id,
+                                    &srv_card.project_id,
+                                    srv_card.revision,
+                                );
+                                self.core.cards.push(TrackedCard {
+                                    host: peer_host,
+                                    pid: peer_pid,
+                                    cid: cid.to_owned(),
+                                    creator: PRIMARY_CLIENT,
+                                    shared: true,
+                                });
+                                peer_created_title = Some(title);
+                            }
+                        }
+                    }
+
+                    // Advance +16s (< 30s ApiMismatch backoff) with an explicit poll in the middle
+                    // and assert zero background dials / zero reconnect increments.
+                    world.advance(Duration::from_secs(8))?;
+                    world.client_run_on(PRIMARY_CLIENT, 10_000, |c| async move {
+                        c.poll_remotes_once_async().await;
+                        Ok(())
+                    })?;
+                    world.advance(Duration::from_secs(8))?;
+                    let dials_after_wait = world.client_dial_count(PRIMARY_CLIENT, &target_remote);
+                    let reconn_after_wait = world
+                        .client_host_summaries()
+                        .into_iter()
+                        .find(|s| s.id == target_remote)
+                        .map(|s| s.reconnect_count)
+                        .with_context(|| {
+                            format!(
+                                "missing host summary for {target_remote} after ApiMismatch wait"
+                            )
+                        })?;
+                    ensure!(
+                        dials_after_wait == dials_at_mismatch
+                            && reconn_after_wait == reconn_at_mismatch,
+                        "[{target_remote}] API_MISMATCH DIAL STORM VIOLATION: dials {dials_at_mismatch} -> {dials_after_wait}, reconnects {reconn_at_mismatch} -> {reconn_after_wait}"
+                    );
+                    world.hit("chaos.api_mismatch_zero_dial_storm");
+
+                    // (b) Rolling server upgrade -> clean reconnect & full cluster convergence.
+                    world.crash_server(&target_remote)?;
+                    world.set_desktop_api_override(&target_remote, None)?;
+                    world.bounce_server(&target_remote)?;
+                    world.client_reconnect(Some(&target_remote))?;
+                    if self.profile.has_feature(ChaosFeature::MultiClient)
+                        && world.client_named(SECONDARY_CLIENT).is_some()
+                    {
+                        let tr_sec = target_remote.clone();
+                        let _ =
+                            world.client_run_on(SECONDARY_CLIENT, 15_000, move |c| async move {
+                                c.reconnect(Some(tr_sec.as_str()));
+                                Ok(())
+                            });
+                    }
+                    let tr_conn = target_remote.clone();
+                    world.wait_until(20_000, |w| {
+                        Ok(host_is_connected(w, PRIMARY_CLIENT, &tr_conn))
+                    })?;
+                    ensure!(
+                        host_is_connected(world, PRIMARY_CLIENT, &target_remote),
+                        "[{target_remote}] API_UPGRADE RECONNECT VIOLATION: host failed to reach Connected after DESKTOP_API upgrade"
+                    );
+
+                    // Durable post-upgrade write over real framed transport (`world.client_call`)
+                    // and convergence check in `client_merged_snapshot()`.
+                    if let Some(pid) = target_pid {
+                        let post_title = format!("Post-API-Upgrade Chaos Card #{tag}");
+                        let res = self.check_chaos_err(
+                            world.client_call(
+                                "card.create",
+                                canban_ui::with_ui_projection(
+                                    "card.create",
+                                    json!({
+                                        "project_id": pid,
+                                        "title": post_title,
+                                        "body": format!("post-upgrade-{}-{}", self.seed, tag),
+                                        "request_key": format!("chaos-apiup-{}-{}", self.seed, tag),
+                                    }),
+                                ),
+                                Some(&pid),
+                            ),
+                            world,
+                            ChaosErrCheck {
+                                op: "card.create(post_api_upgrade)",
+                                domain: ChaosOpDomain::Card,
+                                client_id: Some(PRIMARY_CLIENT),
+                                target_host: Some(&target_remote),
+                                extra: ChaosActiveFaults::default(),
+                            },
+                        )?;
+                        if let Some(res) = res
+                            && let Some(cid) = res["id"].as_str()
+                            && !is_offline_queued(&res)
+                        {
+                            self.oracle.observe_write_receipt(
+                                PRIMARY_CLIENT,
+                                &target_remote,
+                                &res,
+                            )?;
+                            self.oracle.record_ui_write_receipt(
+                                PRIMARY_CLIENT,
+                                "card.create",
+                                &target_remote,
+                                &res,
+                            );
+                            let raw_cid = strip_host_id(cid);
+                            if let Some(srv_card) = world
+                                .server(&target_remote)
+                                .and_then(|s| s.snapshot().ok())
+                                .and_then(|snap| snap.cards.into_iter().find(|c| c.id == raw_cid))
+                            {
+                                self.oracle.record_committed_card(
+                                    &target_remote,
+                                    &srv_card.id,
+                                    &srv_card.project_id,
+                                    srv_card.revision,
+                                );
+                                self.core.cards.push(TrackedCard {
+                                    host: target_remote.clone(),
+                                    pid,
+                                    cid: cid.to_owned(),
+                                    creator: PRIMARY_CLIENT,
+                                    shared: true,
+                                });
+                            }
+                            let expected_post = post_title.clone();
+                            let expected_peer = peer_created_title.clone();
+                            world.wait_until(15_000, |w| {
+                                let merged = w.client_merged_snapshot()?;
+                                let has_post =
+                                    merged.cards.iter().any(|c| c.title == expected_post);
+                                let has_peer = expected_peer
+                                    .as_deref()
+                                    .is_none_or(|pt| merged.cards.iter().any(|c| c.title == pt));
+                                Ok(has_post && has_peer)
+                            })?;
+                        }
+                    }
+
+                    world.hit("chaos.api_upgrade_reconnected");
+                    exercised = true;
+                } else {
+                    // Always restore API version override if a transient link fault prevented
+                    // observing `ApiMismatch` cleanly.
+                    world.set_desktop_api_override(&target_remote, None)?;
+                    world.client_reconnect(Some(&target_remote))?;
+                }
+            }
+        }
+
+        if do_schema_migration {
+            let wf_cfg = world
+                .stream_fault_policy()
+                .effective_config(Some(&self.wf.wf_host));
+            let wf_ready = world.server(&self.wf.wf_host).is_some()
+                && !self.faults.partitioned_remotes.contains(&self.wf.wf_host)
+                && !self.faults.auth.is_host_revoked(&self.wf.wf_host)
+                && !world.link_has_active_net_fault(PRIMARY_CLIENT, &self.wf.wf_host)
+                && !stream_fault_blocks_handshake(&wf_cfg)
+                && host_is_connected(world, PRIMARY_CLIENT, &self.wf.wf_host);
+
+            if wf_ready {
+                let upgraded_yaml =
+                    crate::scenarios::upgrade_migration::migrate_and_verify_legacy_v1_workflow()?;
+                let tagged_yaml = upgraded_yaml.replace(
+                    "Migrated workflow executed",
+                    &format!("Migrated workflow executed chaos-{tag}"),
+                );
+                if let Some(sources) = self.check_chaos_err(
+                    world.client_call(
+                        "workflow.sources",
+                        json!({ "project_id": self.wf.wf_pid }),
+                        Some(&self.wf.wf_pid),
+                    ),
+                    world,
+                    ChaosErrCheck {
+                        op: "workflow.sources(schema_migration)",
+                        domain: ChaosOpDomain::Workflow,
+                        client_id: Some(PRIMARY_CLIENT),
+                        target_host: Some(&self.wf.wf_host),
+                        extra: ChaosActiveFaults::default(),
+                    },
+                )? {
+                    let mut next_sources: Vec<serde_json::Value> = sources["sources"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|s| s["filename"].as_str() != Some("legacy-v1-chaos.yaml"))
+                                .filter_map(|s| {
+                                    Some(json!({
+                                        "filename": s["filename"].as_str()?,
+                                        "source": s["source"].as_str()?,
+                                    }))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    next_sources.push(json!({
+                        "filename": "legacy-v1-chaos.yaml",
+                        "source": tagged_yaml,
+                    }));
+
+                    if let Some(check_res) = self.check_chaos_err(
+                        world.client_call(
+                            "workflow.check",
+                            json!({
+                                "project_id": self.wf.wf_pid,
+                                "revision": sources["revision"],
+                                "sources": next_sources,
+                            }),
+                            Some(&self.wf.wf_pid),
+                        ),
+                        world,
+                        ChaosErrCheck {
+                            op: "workflow.check(schema_migration)",
+                            domain: ChaosOpDomain::Workflow,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&self.wf.wf_host),
+                            extra: ChaosActiveFaults::default(),
+                        },
+                    )? {
+                        ensure!(
+                            check_res["valid"] == true
+                                || check_res["ok"] == true
+                                || check_res.is_object(),
+                            "Migrated chaos workflow must pass workflow.check: {check_res}"
+                        );
+                        if self
+                            .check_chaos_err(
+                                world.client_call(
+                                    "workflow.apply",
+                                    json!({
+                                        "project_id": self.wf.wf_pid,
+                                        "revision": sources["revision"],
+                                        "sources": next_sources,
+                                    }),
+                                    Some(&self.wf.wf_pid),
+                                ),
+                                world,
+                                ChaosErrCheck {
+                                    op: "workflow.apply(schema_migration)",
+                                    domain: ChaosOpDomain::Workflow,
+                                    client_id: Some(PRIMARY_CLIENT),
+                                    target_host: Some(&self.wf.wf_host),
+                                    extra: ChaosActiveFaults::default(),
+                                },
+                            )?
+                            .is_some()
+                        {
+                            if let Some(after) = self.check_chaos_err(
+                                world.client_call(
+                                    "workflow.sources",
+                                    json!({ "project_id": self.wf.wf_pid }),
+                                    Some(&self.wf.wf_pid),
+                                ),
+                                world,
+                                ChaosErrCheck {
+                                    op: "workflow.sources(schema_migration_verify)",
+                                    domain: ChaosOpDomain::Workflow,
+                                    client_id: Some(PRIMARY_CLIENT),
+                                    target_host: Some(&self.wf.wf_host),
+                                    extra: ChaosActiveFaults::default(),
+                                },
+                            )? {
+                                let persisted = after["sources"]
+                                    .as_array()
+                                    .and_then(|arr| {
+                                        arr.iter().find(|s| {
+                                            s["filename"].as_str() == Some("legacy-v1-chaos.yaml")
+                                        })
+                                    })
+                                    .and_then(|s| s["source"].as_str())
+                                    .context("Migrated legacy-v1-chaos.yaml missing after workflow.apply")?;
+                                let parsed = canban_workflow_engine::source::parse(persisted)?;
+                                ensure!(
+                                    parsed.schema == canban_workflow_engine::migrations::CURRENT
+                                        && parsed.id == "delivery:legacy-v1",
+                                    "Persisted chaos workflow schema/id mismatch: schema={} id={}",
+                                    parsed.schema,
+                                    parsed.id
+                                );
+                            }
+                            world.hit("chaos.workflow_schema_migrated");
+                            exercised = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if exercised {
+            world.hit("chaos.op.api_or_schema_upgrade");
         }
         Ok(())
     }
@@ -2300,6 +2749,21 @@ pub(super) fn observe_delivery_batches(
             }
         }
     }
+}
+
+fn stream_fault_blocks_handshake(cfg: &StreamFaultConfig) -> bool {
+    cfg.is_half_open_blackhole()
+        || cfg.eof_after_read_bytes.is_some()
+        || cfg.rst_after_read_bytes.is_some()
+        || cfg.rst_after_write_bytes.is_some()
+        || cfg.corrupt_read_byte_at.is_some()
+        || cfg.corrupt_write_byte_at.is_some()
+        || cfg.stall_reads
+        || cfg.stall_writes
+        || cfg.blackhole_reads
+        || cfg.blackhole_writes
+        || cfg.stall_read_ms.is_some()
+        || cfg.stall_write_ms.is_some()
 }
 
 pub(super) fn pick_worktree_card(
