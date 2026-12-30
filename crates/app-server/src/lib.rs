@@ -435,10 +435,12 @@ pub(crate) fn resolve_card(db: Db<'_>, p: &Value) -> Result<Card> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Ok(card) = db.get::<Card>(raw_id) {
-            return Ok(card);
+        match db.get::<Card>(raw_id) {
+            Ok(card) => return Ok(card),
+            Err(err) if canban_storage::is_not_found(&err) => {}
+            Err(err) => return Err(err),
         }
-        let migrated: Option<String> = db
+        let migrated: Option<String> = match db
             .conn
             .query_row(
                 "SELECT new_id FROM id_migrations WHERE kind='card' AND old_id=?1",
@@ -446,11 +448,21 @@ pub(crate) fn resolve_card(db: Db<'_>, p: &Value) -> Result<Card> {
                 |r| r.get(0),
             )
             .optional()
-            .unwrap_or(None);
-        if let Some(new_id) = migrated
-            && let Ok(card) = db.get::<Card>(&new_id)
         {
-            return Ok(card);
+            Ok(migrated) => migrated,
+            Err(rusqlite::Error::SqliteFailure(_, Some(msg)))
+                if msg.contains("no such table: id_migrations") =>
+            {
+                None
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if let Some(new_id) = migrated {
+            match db.get::<Card>(&new_id) {
+                Ok(card) => return Ok(card),
+                Err(err) if canban_storage::is_not_found(&err) => {}
+                Err(err) => return Err(err),
+            }
         }
         if raw_id.len() >= 4 && raw_id.chars().all(|c| c.is_ascii_hexdigit()) {
             let needle = raw_id.to_ascii_lowercase();
