@@ -969,6 +969,228 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("multihost_chat_fastpath.remote_channel_rpc_routing");
 
+        // -----------------------------------------------------------------
+        // 8. Cellular Bandwidth Cap (32–128 KB/s) + Transient `path_clog`
+        //    Backpressure on Multi-Host Streaming Chat Burst & Large `app.state`
+        //    (real Noise + yamux/1 + Turmoil + `FaultyStream`, zero bypass).
+        // -----------------------------------------------------------------
+        world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
+        world.heal_and_quiesce(15_000)?;
+
+        // Seed 18 cards on `devpc_proj` so `app.state` is a realistic multi-KB payload.
+        let mut seeded_card_ids = Vec::with_capacity(18);
+        for i in 0..18 {
+            let body = format!(
+                "Bandwidth/clog payload card #{i:02} (seed={seed}): {}",
+                "telemetry-block-0123456789abcdef-".repeat(12)
+            );
+            let created_card = world.client_call(
+                "card.create",
+                json!({
+                    "host_id": "devpc",
+                    "project_id": devpc_proj,
+                    "title": format!("Cellular Card {i:02} ({seed})"),
+                    "body": body,
+                }),
+                Some(&local_proj),
+            )?;
+            let cid = created_card["id"]
+                .as_str()
+                .context("seeded cellular card.create missing id")?
+                .to_owned();
+            seeded_card_ids.push(cid);
+        }
+
+        let bw_thread = world.client_call(
+            "chat.thread.create",
+            json!({
+                "host_id": "devpc",
+                "scope_id": devpc_proj,
+                "title": "Cellular Bandwidth + Path-Clog Stream Thread",
+            }),
+            Some(&local_proj),
+        )?;
+        let bw_tid = bw_thread["thread"]["id"]
+            .as_str()
+            .context("bw chat.thread.create missing thread.id")?
+            .to_owned();
+
+        let bw_chunks: Vec<Value> = (0..24)
+            .map(|i| {
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": format!(
+                            "Chunk {i:02}: multi-host cellular streaming payload under token-bucket cap & path_clog (seed={seed}) {}\n",
+                            "payload-segment-".repeat(18)
+                        ),
+                    }
+                })
+            })
+            .collect();
+        world
+            .acp("devpc")
+            .context("missing devpc acp")?
+            .enqueue_turn(SimAcpScriptedTurn {
+                updates: bw_chunks,
+                inter_chunk_delay_ms: 15,
+                ..SimAcpScriptedTurn::default()
+            });
+
+        // Deterministic cellular bandwidth cap in [32, 128] KB/s + 1_200ms transient path_clog.
+        let bw_kbps = 32 + (seed % 4) * 32;
+        let bw_bps = bw_kbps * 1024;
+        let clog_ms = 1_200u64;
+        let bw_events_before = world.stream_fault_policy().bandwidth_throttle_events();
+        let clog_events_before = world.stream_fault_policy().path_clog_events();
+
+        world
+            .stream_fault_policy()
+            .arm_bandwidth_cap("devpc", bw_bps, Some(2048), Some(clog_ms));
+
+        let t_bw_start = world.now_ms();
+        let bw_send_res = world.client_call(
+            "chat.send",
+            json!({
+                "thread_id": bw_tid,
+                "text": "Stream 24 chunks under cellular bandwidth cap and transient path_clog.",
+                "client_request_key": format!("multihost-bw-clog-{seed}"),
+                "trigger_turn": true,
+            }),
+            Some(&local_proj),
+        )?;
+        let bw_asst_id = bw_send_res["assistant_message_id"]
+            .as_str()
+            .context("bw chat.send missing assistant_message_id")?
+            .to_owned();
+
+        // Pull large `app.state` over the constrained + clogged `FaultyStream`.
+        let large_state = world.client_call(
+            "app.state",
+            json!({ "host_id": "devpc" }),
+            Some(&local_proj),
+        )?;
+        let large_state_bytes = serde_json::to_vec(&large_state)?.len();
+        ensure!(
+            large_state_bytes >= 8_192,
+            "expected large devpc app.state >= 8 KiB under bandwidth cap, got {large_state_bytes} B"
+        );
+        let state_cards = large_state["snapshot"]["cards"]
+            .as_array()
+            .or_else(|| large_state["cards"].as_array())
+            .context("devpc app.state missing cards array")?;
+        for cid in &seeded_card_ids {
+            ensure!(
+                state_cards
+                    .iter()
+                    .any(|c| c["id"].as_str() == Some(cid.as_str())),
+                "large devpc app.state missing seeded card '{cid}'"
+            );
+        }
+
+        // Wait for the 24-chunk streaming turn to complete cleanly over the throttled link.
+        let bw_deadline = world.now_ms() + 25_000;
+        loop {
+            let list = world.client_call(
+                "chat.messages.list",
+                json!({ "thread_id": bw_tid, "limit": 50 }),
+                Some(&local_proj),
+            )?;
+            let done = list["messages"].as_array().is_some_and(|msgs| {
+                msgs.iter().any(|m| {
+                    m["id"].as_str() == Some(bw_asst_id.as_str())
+                        && m["status"].as_str() == Some("completed")
+                })
+            });
+            if done {
+                break;
+            }
+            ensure!(
+                world.now_ms() < bw_deadline,
+                "timed out waiting for devpc 24-chunk streaming turn under cellular bandwidth cap + path_clog"
+            );
+            world.advance(Duration::from_millis(100))?;
+        }
+        let bw_elapsed_ms = world.now_ms().saturating_sub(t_bw_start);
+
+        let bw_events_after = world.stream_fault_policy().bandwidth_throttle_events();
+        let clog_events_after = world.stream_fault_policy().path_clog_events();
+        ensure!(
+            bw_elapsed_ms >= clog_ms && bw_elapsed_ms < 25_000,
+            "expected cellular bandwidth+clog burst elapsed_ms in {clog_ms}..25000ms, got {bw_elapsed_ms}ms"
+        );
+        ensure!(
+            bw_events_after > bw_events_before
+                && crate::trace::coverage_hit_count("net.fault.bandwidth_cap") > 0,
+            "expected FaultyStream token-bucket bandwidth throttling to fire (before={bw_events_before}, after={bw_events_after})"
+        );
+        ensure!(
+            clog_events_after > clog_events_before
+                && crate::trace::coverage_hit_count("net.fault.path_clog") > 0,
+            "expected FaultyStream path_clog backpressure to fire (before={clog_events_before}, after={clog_events_after})"
+        );
+
+        // Verify complete message parity between client RPC view and authoritative `devpc` DB.
+        let client_bw_msgs = world.client_call(
+            "chat.messages.list",
+            json!({ "thread_id": bw_tid, "limit": 50 }),
+            Some(&local_proj),
+        )?;
+        let server_bw_msgs = world.server_call(
+            "devpc",
+            "chat.messages.list",
+            json!({ "thread_id": bw_tid, "limit": 50 }),
+        )?;
+        ensure!(
+            client_bw_msgs["messages"] == server_bw_msgs["messages"],
+            "client vs server message parity diverged after bandwidth cap + path_clog"
+        );
+        let asst_text: String = client_bw_msgs["messages"]
+            .as_array()
+            .context("bw messages array")?
+            .iter()
+            .find(|m| m["id"].as_str() == Some(bw_asst_id.as_str()))
+            .context("completed assistant message missing")?["parts"]
+            .as_array()
+            .context("assistant parts array")?
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect();
+        ensure!(
+            asst_text.contains("Chunk 00:") && asst_text.contains("Chunk 23:"),
+            "streamed assistant message missing head/tail chunks after bandwidth cap + path_clog"
+        );
+
+        // Heal bandwidth cap + clog and verify immediate clean recovery + zero parked wakers.
+        world.stream_fault_policy().heal_host("devpc");
+        ensure!(
+            world.stream_fault_policy().parked_waker_count() == 0,
+            "expected 0 parked stream wakers after healing devpc, got {}",
+            world.stream_fault_policy().parked_waker_count()
+        );
+        let t_post_heal = world.now_ms();
+        let post_heal_res = world.client_call(
+            "chat.send",
+            json!({
+                "thread_id": bw_tid,
+                "text": "post-heal recovery probe",
+                "client_request_key": format!("multihost-bw-post-heal-{seed}"),
+                "trigger_turn": false,
+            }),
+            Some(&local_proj),
+        )?;
+        let post_heal_elapsed = world.now_ms().saturating_sub(t_post_heal);
+        ensure!(
+            post_heal_res["message"]["id"].is_string() && post_heal_elapsed < 500,
+            "post-heal recovery RPC failed or remained throttled: elapsed={post_heal_elapsed}ms resp={post_heal_res}"
+        );
+
+        world.wire_dedup_audit().assert_all_clean().map_err(|msg| {
+            anyhow::anyhow!("multihost_chat_fastpath WireDedupAudit violation: {msg}")
+        })?;
+        world.hit("multihost_chat_fastpath.bandwidth_cap_and_path_clog_verified");
+
         // Restore low latency and quiesce to verify full client-server convergence & invariants.
         world.set_link_latency(PRIMARY_CLIENT, "devpc", Duration::from_millis(5));
         world.heal_and_quiesce(15_000)?;

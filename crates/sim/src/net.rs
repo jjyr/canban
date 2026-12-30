@@ -62,6 +62,19 @@ pub struct StreamFaultConfig {
     /// Flip all bits (`^= 0xFF`) of the written byte at this exact offset (per policy generation)
     /// to simulate wire tampering / AEAD authentication failure.
     pub corrupt_write_byte_at: Option<u64>,
+    /// Deterministic virtual-clock token-bucket read bandwidth cap in bytes per second
+    /// (e.g. `Some(32 * 1024)`..=`Some(128 * 1024)` for cellular links). `Some(0)` disables capping.
+    pub read_bandwidth_bytes_per_sec: Option<u64>,
+    /// Deterministic virtual-clock token-bucket write bandwidth cap in bytes per second
+    /// (e.g. `Some(32 * 1024)`..=`Some(128 * 1024)` for cellular links). `Some(0)` disables capping.
+    pub write_bandwidth_bytes_per_sec: Option<u64>,
+    /// Optional token-bucket burst capacity in bytes (defaults to ~100ms of bandwidth clamped to
+    /// `[512, 4096]` bytes when `None` or `Some(0)`).
+    pub bandwidth_burst_bytes: Option<u64>,
+    /// Transient `path_clog` backpressure duration in virtual milliseconds: holds `poll_read`,
+    /// `poll_write`, and `poll_flush` pending until the virtual clog window expires (or the
+    /// policy is cleared/updated), then resumes cleanly with zero lost bytes.
+    pub path_clog_ms: Option<u64>,
 }
 
 impl StreamFaultConfig {
@@ -117,6 +130,36 @@ impl StreamFaultConfig {
         self.stall_writes || self.blackhole_writes || self.half_open_blackhole
     }
 
+    /// Cellular-link token-bucket bandwidth cap (symmetric read/write bytes per second) with an
+    /// optional transient `path_clog` backpressure window in virtual milliseconds.
+    pub fn cellular_bandwidth_cap(bytes_per_sec: u64, path_clog_ms: Option<u64>) -> Self {
+        Self {
+            read_bandwidth_bytes_per_sec: Some(bytes_per_sec),
+            write_bandwidth_bytes_per_sec: Some(bytes_per_sec),
+            path_clog_ms,
+            ..Self::default()
+        }
+    }
+
+    /// Transient bidirectional `path_clog` backpressure lasting `duration_ms` virtual milliseconds.
+    pub fn path_clog_for_ms(duration_ms: u64) -> Self {
+        Self {
+            path_clog_ms: Some(duration_ms),
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when either read or write token-bucket bandwidth capping is enabled.
+    pub fn has_bandwidth_cap(&self) -> bool {
+        self.read_bandwidth_bytes_per_sec.is_some_and(|b| b > 0)
+            || self.write_bandwidth_bytes_per_sec.is_some_and(|b| b > 0)
+    }
+
+    /// Returns `true` when a transient `path_clog` backpressure window is enabled.
+    pub fn has_path_clog(&self) -> bool {
+        self.path_clog_ms.is_some_and(|ms| ms > 0)
+    }
+
     /// Returns `true` when any half-open blackhole or timed stall is active.
     pub fn is_half_open_blackhole(&self) -> bool {
         self.reads_blackholed()
@@ -156,6 +199,8 @@ impl PolicyState {
 struct PolicyInner {
     state: Mutex<PolicyState>,
     next_waker_id: AtomicU64,
+    bandwidth_throttle_events: AtomicU64,
+    path_clog_events: AtomicU64,
 }
 
 impl Default for PolicyInner {
@@ -163,12 +208,15 @@ impl Default for PolicyInner {
         Self {
             state: Mutex::new(PolicyState::default()),
             next_waker_id: AtomicU64::new(1),
+            bandwidth_throttle_events: AtomicU64::new(0),
+            path_clog_events: AtomicU64::new(0),
         }
     }
 }
 
 impl StreamFaultPolicy {
     pub fn new(default_cfg: StreamFaultConfig) -> Self {
+        Self::record_armed_faults(&default_cfg);
         Self {
             inner: Arc::new(PolicyInner {
                 state: Mutex::new(PolicyState {
@@ -179,7 +227,18 @@ impl StreamFaultPolicy {
                     wakers: BTreeMap::new(),
                 }),
                 next_waker_id: AtomicU64::new(1),
+                bandwidth_throttle_events: AtomicU64::new(0),
+                path_clog_events: AtomicU64::new(0),
             }),
+        }
+    }
+
+    fn record_armed_faults(cfg: &StreamFaultConfig) {
+        if cfg.has_bandwidth_cap() {
+            crate::trace::record_fault_armed("net.bandwidth_cap");
+        }
+        if cfg.has_path_clog() {
+            crate::trace::record_fault_armed("net.path_clog");
         }
     }
 
@@ -214,6 +273,7 @@ impl StreamFaultPolicy {
     }
 
     pub fn set_default(&self, cfg: StreamFaultConfig) {
+        Self::record_armed_faults(&cfg);
         self.update_and_wake(|st| {
             st.default_cfg = cfg;
         });
@@ -221,9 +281,45 @@ impl StreamFaultPolicy {
 
     pub fn set_for_host(&self, host_id: impl Into<String>, cfg: StreamFaultConfig) {
         let host_id = host_id.into();
+        Self::record_armed_faults(&cfg);
         self.update_and_wake(|st| {
             st.host_cfgs.insert(host_id, cfg);
         });
+    }
+
+    /// Arms a deterministic virtual-clock token-bucket bandwidth cap (symmetric read/write
+    /// `bytes_per_sec`) and optional transient `path_clog_ms` backpressure on `host_id`.
+    pub fn arm_bandwidth_cap(
+        &self,
+        host_id: impl Into<String>,
+        bytes_per_sec: u64,
+        burst_bytes: Option<u64>,
+        path_clog_ms: Option<u64>,
+    ) {
+        let cfg = StreamFaultConfig {
+            read_bandwidth_bytes_per_sec: Some(bytes_per_sec),
+            write_bandwidth_bytes_per_sec: Some(bytes_per_sec),
+            bandwidth_burst_bytes: burst_bytes,
+            path_clog_ms,
+            ..StreamFaultConfig::default()
+        };
+        self.set_for_host(host_id, cfg);
+    }
+
+    /// Arms a transient bidirectional `path_clog` backpressure window lasting `duration_ms`
+    /// virtual milliseconds on `host_id` (waking immediately if cleared earlier).
+    pub fn arm_path_clog(&self, host_id: impl Into<String>, duration_ms: u64) {
+        self.set_for_host(host_id, StreamFaultConfig::path_clog_for_ms(duration_ms));
+    }
+
+    /// Total token-bucket refill-wait throttle events fired across streams using this policy.
+    pub fn bandwidth_throttle_events(&self) -> u64 {
+        self.inner.bandwidth_throttle_events.load(Ordering::Relaxed)
+    }
+
+    /// Total `path_clog` backpressure activations fired across streams using this policy.
+    pub fn path_clog_events(&self) -> u64 {
+        self.inner.path_clog_events.load(Ordering::Relaxed)
     }
 
     /// Arms a bidirectional half-open blackhole on `host_id` (indefinite if `duration_ms` is `None`,
@@ -280,6 +376,107 @@ impl StreamFaultPolicy {
     }
 }
 
+/// Deterministic clock source for [`TokenBucket`]: uses `turmoil::sim_elapsed()` inside
+/// simulated hosts (100% pure discrete virtual milliseconds) and falls back to
+/// `tokio::time::Instant::now()` only outside Turmoil (e.g. standalone async tests).
+#[derive(Clone, Copy, Debug)]
+enum BucketClock {
+    SimMs(u64),
+    Tokio(tokio::time::Instant),
+}
+
+impl BucketClock {
+    fn now() -> Self {
+        match turmoil::sim_elapsed() {
+            Some(d) => Self::SimMs(d.as_millis() as u64),
+            None => Self::Tokio(tokio::time::Instant::now()),
+        }
+    }
+
+    fn elapsed_ms_since(self, earlier: Self) -> u128 {
+        match (self, earlier) {
+            (Self::SimMs(now), Self::SimMs(prev)) => now.saturating_sub(prev) as u128,
+            (Self::Tokio(now), Self::Tokio(prev)) => {
+                now.saturating_duration_since(prev).as_millis()
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// Pure-integer deterministic virtual-clock token bucket (zero floats).
+///
+/// Tracks whole byte tokens plus `rem_milli_bytes` (`0..1_000` in units of `1/1000` byte)
+/// so `rate_bps * elapsed_ms / 1_000` never drifts or truncates sub-byte progress.
+#[derive(Debug)]
+struct TokenBucket {
+    tokens: u64,
+    rem_milli_bytes: u64,
+    last_refill: BucketClock,
+    rate_bps: u64,
+    burst_bytes: u64,
+}
+
+impl TokenBucket {
+    fn effective_burst_bytes(rate_bps: u64, configured_burst: Option<u64>) -> u64 {
+        match configured_burst {
+            Some(b) if b > 0 => b,
+            _ => (rate_bps / 10).clamp(512, 4096),
+        }
+    }
+
+    fn new(rate_bps: u64, configured_burst: Option<u64>, now: BucketClock) -> Self {
+        let burst_bytes = Self::effective_burst_bytes(rate_bps, configured_burst);
+        Self {
+            tokens: burst_bytes,
+            rem_milli_bytes: 0,
+            last_refill: now,
+            rate_bps: rate_bps.max(1),
+            burst_bytes,
+        }
+    }
+
+    fn refill(&mut self, now: BucketClock) {
+        let elapsed_ms = now.elapsed_ms_since(self.last_refill);
+        if elapsed_ms == 0 {
+            return;
+        }
+        self.last_refill = now;
+        let total_milli = (self.rate_bps as u128)
+            .saturating_mul(elapsed_ms)
+            .saturating_add(self.rem_milli_bytes as u128);
+        let added_bytes = (total_milli / 1_000).min(u64::MAX as u128) as u64;
+        let new_rem = (total_milli % 1_000) as u64;
+        let updated = self.tokens.saturating_add(added_bytes);
+        if updated >= self.burst_bytes {
+            self.tokens = self.burst_bytes;
+            self.rem_milli_bytes = 0;
+        } else {
+            self.tokens = updated;
+            self.rem_milli_bytes = new_rem;
+        }
+    }
+
+    /// Computes virtual milliseconds needed to accrue a pacing slice (up to ~20ms of tokens,
+    /// bounded by `want` and `burst_bytes`) when `self.tokens == 0`.
+    fn wait_ms_for(&self, want: usize) -> u64 {
+        let slice_target = (self.rate_bps / 50).max(1) as usize;
+        let target = want
+            .max(1)
+            .min(self.burst_bytes as usize)
+            .min(slice_target)
+            .max(1);
+        let needed_milli = (target as u128)
+            .saturating_mul(1_000)
+            .saturating_sub(self.rem_milli_bytes as u128);
+        needed_milli.div_ceil(self.rate_bps as u128).max(1) as u64
+    }
+
+    fn consume(&mut self, bytes: usize) {
+        self.tokens = self.tokens.saturating_sub(bytes as u64);
+    }
+}
+
 /// Deterministic fault-injecting wrapper around any `AsyncRead + AsyncWrite + Unpin` byte stream
 /// (including `turmoil::net::TcpStream`).
 pub struct FaultyStream<S> {
@@ -299,6 +496,18 @@ pub struct FaultyStream<S> {
     write_stall_completed: bool,
     read_blackhole_recorded: bool,
     write_blackhole_recorded: bool,
+    read_clog_sleep: Option<Pin<Box<Sleep>>>,
+    write_clog_sleep: Option<Pin<Box<Sleep>>>,
+    read_clog_completed: bool,
+    write_clog_completed: bool,
+    read_clog_recorded: bool,
+    write_clog_recorded: bool,
+    read_bucket: Option<TokenBucket>,
+    write_bucket: Option<TokenBucket>,
+    read_bw_sleep: Option<Pin<Box<Sleep>>>,
+    write_bw_sleep: Option<Pin<Box<Sleep>>>,
+    read_bw_recorded: bool,
+    write_bw_recorded: bool,
 }
 
 impl<S> Drop for FaultyStream<S> {
@@ -330,6 +539,18 @@ impl<S> FaultyStream<S> {
             write_stall_completed: false,
             read_blackhole_recorded: false,
             write_blackhole_recorded: false,
+            read_clog_sleep: None,
+            write_clog_sleep: None,
+            read_clog_completed: false,
+            write_clog_completed: false,
+            read_clog_recorded: false,
+            write_clog_recorded: false,
+            read_bucket: None,
+            write_bucket: None,
+            read_bw_sleep: None,
+            write_bw_sleep: None,
+            read_bw_recorded: false,
+            write_bw_recorded: false,
         }
     }
 
@@ -369,6 +590,18 @@ impl<S> FaultyStream<S> {
             self.write_stall_completed = false;
             self.read_blackhole_recorded = false;
             self.write_blackhole_recorded = false;
+            self.read_clog_sleep = None;
+            self.write_clog_sleep = None;
+            self.read_clog_completed = false;
+            self.write_clog_completed = false;
+            self.read_clog_recorded = false;
+            self.write_clog_recorded = false;
+            self.read_bucket = None;
+            self.write_bucket = None;
+            self.read_bw_sleep = None;
+            self.write_bw_sleep = None;
+            self.read_bw_recorded = false;
+            self.write_bw_recorded = false;
         }
     }
 
@@ -491,6 +724,225 @@ impl<S> FaultyStream<S> {
             }
         }
     }
+
+    /// Enforces transient `path_clog` read backpressure: parks `poll_read` until `path_clog_ms`
+    /// expires (or the policy changes/clears), then resumes cleanly with zero lost bytes.
+    /// Returns `Poll::Ready(true)` if the policy generation changed while waiting.
+    fn poll_read_path_clog(
+        &mut self,
+        cfg: &StreamFaultConfig,
+        current_gen: u64,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<bool> {
+        let Some(ms) = cfg.path_clog_ms.filter(|&ms| ms > 0) else {
+            self.read_clog_sleep = None;
+            return Poll::Ready(false);
+        };
+        if self.read_clog_completed {
+            return Poll::Ready(false);
+        }
+        if !self.read_clog_recorded {
+            self.read_clog_recorded = true;
+            self.policy
+                .inner
+                .path_clog_events
+                .fetch_add(1, Ordering::Relaxed);
+            crate::trace::record_coverage_hit("net.fault.path_clog");
+            crate::trace::record_fault_fired("net.path_clog");
+        }
+        if self.read_clog_sleep.is_none() {
+            self.read_clog_sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
+        }
+        match self.read_clog_sleep.as_mut().unwrap().as_mut().poll(cx) {
+            Poll::Pending => {
+                if self.register_waker_if_gen(self.read_waker_id, current_gen, cx) {
+                    Poll::Pending
+                } else {
+                    self.read_clog_sleep = None;
+                    Poll::Ready(true)
+                }
+            }
+            Poll::Ready(()) => {
+                self.read_clog_sleep = None;
+                self.read_clog_completed = true;
+                self.policy.unregister_waker(self.read_waker_id);
+                Poll::Ready(self.policy.generation() != current_gen)
+            }
+        }
+    }
+
+    /// Enforces transient `path_clog` write/flush backpressure: parks `poll_write` / `poll_flush`
+    /// until `path_clog_ms` expires (or the policy changes/clears), then resumes cleanly with zero
+    /// lost bytes. Returns `Poll::Ready(true)` if the policy generation changed while waiting.
+    fn poll_write_path_clog(
+        &mut self,
+        cfg: &StreamFaultConfig,
+        current_gen: u64,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<bool> {
+        let Some(ms) = cfg.path_clog_ms.filter(|&ms| ms > 0) else {
+            self.write_clog_sleep = None;
+            return Poll::Ready(false);
+        };
+        if self.write_clog_completed {
+            return Poll::Ready(false);
+        }
+        if !self.write_clog_recorded {
+            self.write_clog_recorded = true;
+            self.policy
+                .inner
+                .path_clog_events
+                .fetch_add(1, Ordering::Relaxed);
+            crate::trace::record_coverage_hit("net.fault.path_clog");
+            crate::trace::record_fault_fired("net.path_clog");
+        }
+        if self.write_clog_sleep.is_none() {
+            self.write_clog_sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
+        }
+        match self.write_clog_sleep.as_mut().unwrap().as_mut().poll(cx) {
+            Poll::Pending => {
+                if self.register_waker_if_gen(self.write_waker_id, current_gen, cx) {
+                    Poll::Pending
+                } else {
+                    self.write_clog_sleep = None;
+                    Poll::Ready(true)
+                }
+            }
+            Poll::Ready(()) => {
+                self.write_clog_sleep = None;
+                self.write_clog_completed = true;
+                self.policy.unregister_waker(self.write_waker_id);
+                Poll::Ready(self.policy.generation() != current_gen)
+            }
+        }
+    }
+
+    /// Enforces deterministic virtual-clock token-bucket read bandwidth capping.
+    /// Returns `Poll::Ready(Ok(Some(cap)))` with permitted bytes, `Poll::Ready(Ok(None))` when
+    /// uncapped, or `Poll::Ready(Err(()))` if the policy generation changed while waiting.
+    fn poll_read_bandwidth(
+        &mut self,
+        cfg: &StreamFaultConfig,
+        current_gen: u64,
+        want: usize,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::result::Result<Option<usize>, ()>> {
+        let Some(rate_bps) = cfg.read_bandwidth_bytes_per_sec.filter(|&r| r > 0) else {
+            self.read_bucket = None;
+            self.read_bw_sleep = None;
+            return Poll::Ready(Ok(None));
+        };
+        if want == 0 {
+            return Poll::Ready(Ok(Some(0)));
+        }
+
+        loop {
+            if let Some(sleep) = self.read_bw_sleep.as_mut() {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        if self.register_waker_if_gen(self.read_waker_id, current_gen, cx) {
+                            return Poll::Pending;
+                        }
+                        self.read_bw_sleep = None;
+                        return Poll::Ready(Err(()));
+                    }
+                    Poll::Ready(()) => {
+                        self.read_bw_sleep = None;
+                        self.policy.unregister_waker(self.read_waker_id);
+                        if self.policy.generation() != current_gen {
+                            return Poll::Ready(Err(()));
+                        }
+                    }
+                }
+            }
+
+            let now = BucketClock::now();
+            let bucket = self
+                .read_bucket
+                .get_or_insert_with(|| TokenBucket::new(rate_bps, cfg.bandwidth_burst_bytes, now));
+            bucket.refill(now);
+            if bucket.tokens > 0 {
+                let allowed = want.min(bucket.tokens as usize).max(1);
+                return Poll::Ready(Ok(Some(allowed)));
+            }
+
+            let wait_ms = bucket.wait_ms_for(want);
+            self.policy
+                .inner
+                .bandwidth_throttle_events
+                .fetch_add(1, Ordering::Relaxed);
+            if !self.read_bw_recorded {
+                self.read_bw_recorded = true;
+                crate::trace::record_coverage_hit("net.fault.bandwidth_cap");
+                crate::trace::record_fault_fired("net.bandwidth_cap");
+            }
+            self.read_bw_sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(wait_ms))));
+        }
+    }
+
+    /// Enforces deterministic virtual-clock token-bucket write bandwidth capping.
+    /// Returns `Poll::Ready(Ok(Some(cap)))` with permitted bytes, `Poll::Ready(Ok(None))` when
+    /// uncapped, or `Poll::Ready(Err(()))` if the policy generation changed while waiting.
+    fn poll_write_bandwidth(
+        &mut self,
+        cfg: &StreamFaultConfig,
+        current_gen: u64,
+        want: usize,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::result::Result<Option<usize>, ()>> {
+        let Some(rate_bps) = cfg.write_bandwidth_bytes_per_sec.filter(|&r| r > 0) else {
+            self.write_bucket = None;
+            self.write_bw_sleep = None;
+            return Poll::Ready(Ok(None));
+        };
+        if want == 0 {
+            return Poll::Ready(Ok(Some(0)));
+        }
+
+        loop {
+            if let Some(sleep) = self.write_bw_sleep.as_mut() {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        if self.register_waker_if_gen(self.write_waker_id, current_gen, cx) {
+                            return Poll::Pending;
+                        }
+                        self.write_bw_sleep = None;
+                        return Poll::Ready(Err(()));
+                    }
+                    Poll::Ready(()) => {
+                        self.write_bw_sleep = None;
+                        self.policy.unregister_waker(self.write_waker_id);
+                        if self.policy.generation() != current_gen {
+                            return Poll::Ready(Err(()));
+                        }
+                    }
+                }
+            }
+
+            let now = BucketClock::now();
+            let bucket = self
+                .write_bucket
+                .get_or_insert_with(|| TokenBucket::new(rate_bps, cfg.bandwidth_burst_bytes, now));
+            bucket.refill(now);
+            if bucket.tokens > 0 {
+                let allowed = want.min(bucket.tokens as usize).max(1);
+                return Poll::Ready(Ok(Some(allowed)));
+            }
+
+            let wait_ms = bucket.wait_ms_for(want);
+            self.policy
+                .inner
+                .bandwidth_throttle_events
+                .fetch_add(1, Ordering::Relaxed);
+            if !self.write_bw_recorded {
+                self.write_bw_recorded = true;
+                crate::trace::record_coverage_hit("net.fault.bandwidth_cap");
+                crate::trace::record_fault_fired("net.bandwidth_cap");
+            }
+            self.write_bw_sleep =
+                Some(Box::pin(tokio::time::sleep(Duration::from_millis(wait_ms))));
+        }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
@@ -504,12 +956,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
             return Poll::Ready(Ok(()));
         }
 
-        // 1. Half-open read blackhole / timed stall + 2. Extra virtual read latency.
-        let cfg = loop {
+        // 1. Half-open read blackhole / timed stall + 2. Transient `path_clog` backpressure +
+        // 3. Extra virtual read latency + 4. Token-bucket read bandwidth cap.
+        let (cfg, bw_cap) = loop {
             let (cfg, current_gen) = match this.poll_read_blackhole(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(pair) => pair,
             };
+
+            match this.poll_read_path_clog(&cfg, current_gen, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(true) => continue,
+                Poll::Ready(false) => {}
+            }
 
             if cfg.extra_read_latency_ms > 0 {
                 if this.read_sleep.is_none() {
@@ -530,10 +989,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
                     }
                 }
             }
-            break cfg;
+
+            let bw_cap = match this.poll_read_bandwidth(&cfg, current_gen, buf.remaining(), cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(())) => continue,
+                Poll::Ready(Ok(cap)) => cap,
+            };
+            break (cfg, bw_cap);
         };
 
-        // 3. RST / EOF truncation limits.
+        // 5. RST / EOF truncation limits.
         if let Some(limit) = cfg.rst_after_read_bytes
             && this.bytes_read >= limit
         {
@@ -550,8 +1015,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
             return Poll::Ready(Ok(()));
         }
 
-        // 4. Compute effective read cap (chunking + remaining bytes before EOF/RST).
+        // 6. Compute effective read cap (bandwidth token bucket + chunking + remaining bytes before EOF/RST).
         let mut cap = buf.remaining();
+        if let Some(bw) = bw_cap {
+            cap = cap.min(bw.max(1));
+        }
         let chunk_limited = cfg.max_read_chunk.is_some_and(|chunk| chunk < cap);
         if let Some(chunk) = cfg.max_read_chunk {
             cap = cap.min(chunk.max(1));
@@ -576,6 +1044,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(())) => {
                     let n = sub.filled().len();
+                    if let Some(bucket) = this.read_bucket.as_mut() {
+                        bucket.consume(n);
+                    }
                     if chunk_limited && n > 0 {
                         crate::trace::record_coverage_hit("net.fault.read_chunk");
                     }
@@ -602,6 +1073,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for FaultyStream<S> {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(())) => {
                     let n = buf.filled().len().saturating_sub(before);
+                    if let Some(bucket) = this.read_bucket.as_mut() {
+                        bucket.consume(n);
+                    }
                     if let Some(tap) = this.policy.wire_tap_for(this.host_id.as_deref()) {
                         tap.lock()
                             .unwrap()
@@ -633,12 +1107,19 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FaultyStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
 
-        // 1. Half-open write blackhole / timed stall + 2. Extra virtual write latency.
-        let cfg = loop {
+        // 1. Half-open write blackhole / timed stall + 2. Transient `path_clog` backpressure +
+        // 3. Extra virtual write latency + 4. Token-bucket write bandwidth cap.
+        let (cfg, bw_cap) = loop {
             let (cfg, current_gen) = match this.poll_write_blackhole(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(pair) => pair,
             };
+
+            match this.poll_write_path_clog(&cfg, current_gen, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(true) => continue,
+                Poll::Ready(false) => {}
+            }
 
             if cfg.extra_write_latency_ms > 0 {
                 if this.write_sleep.is_none() {
@@ -659,10 +1140,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FaultyStream<S> {
                     }
                 }
             }
-            break cfg;
+
+            let bw_cap = match this.poll_write_bandwidth(&cfg, current_gen, buf.len(), cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(())) => continue,
+                Poll::Ready(Ok(cap)) => cap,
+            };
+            break (cfg, bw_cap);
         };
 
-        // 3. RST limit on write.
+        if buf.is_empty() {
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
+
+        // 5. RST limit on write.
         if let Some(limit) = cfg.rst_after_write_bytes
             && this.bytes_written >= limit
         {
@@ -674,6 +1165,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FaultyStream<S> {
         }
 
         let mut max_len = buf.len();
+        if let Some(bw) = bw_cap {
+            max_len = max_len.min(bw.max(1));
+        }
         if let Some(chunk) = cfg.max_write_chunk {
             max_len = max_len.min(chunk.max(1));
         }
@@ -712,6 +1206,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FaultyStream<S> {
         match write_res {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(n)) => {
+                if let Some(bucket) = this.write_bucket.as_mut() {
+                    bucket.consume(n);
+                }
                 this.bytes_written = this.bytes_written.saturating_add(n as u64);
                 Poll::Ready(Ok(n))
             }
@@ -721,8 +1218,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FaultyStream<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.poll_write_blackhole(cx).is_pending() {
-            return Poll::Pending;
+        loop {
+            let (cfg, current_gen) = match this.poll_write_blackhole(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(pair) => pair,
+            };
+            match this.poll_write_path_clog(&cfg, current_gen, cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(true) => continue,
+                Poll::Ready(false) => break,
+            }
         }
         Pin::new(&mut this.inner).poll_flush(cx)
     }

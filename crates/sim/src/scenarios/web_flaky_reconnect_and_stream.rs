@@ -2092,10 +2092,313 @@ pub fn run(seed: u64) -> Result<u64> {
         // =====================================================================
         verify_mounted_webui_live_steer_dom_parity(world, seed)?;
 
+        // =====================================================================
+        // Test 11: Cellular Bandwidth Cap (32–128 KB/s) + Transient `path_clog`
+        //          Backpressure on Large `app.state` & Streaming Chat Burst
+        //          (real Noise + yamux/1 + Turmoil + `FaultyStream` + WebUI WS)
+        // =====================================================================
+        verify_cellular_bandwidth_cap_and_path_clog(world, seed, &session_token)?;
+
         world.heal_and_quiesce(10_000)?;
+        world.wire_dedup_audit().assert_all_clean().map_err(|msg| {
+            anyhow::anyhow!("web_flaky_reconnect_and_stream WireDedupAudit violation: {msg}")
+        })?;
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))
     })
+}
+
+fn verify_cellular_bandwidth_cap_and_path_clog(
+    world: &mut crate::world::SimWorld,
+    seed: u64,
+    session_token: &str,
+) -> Result<()> {
+    // 1. Seed a rich project + 20 cards (~16 KiB `app.state`) + 24-chunk ACP streaming turn
+    //    on `remote-a`, which `ui-client` accesses over REAL Noise + yamux/1 + Turmoil + `FaultyStream`.
+    let remote_dir = world.project_dir("cellular-remote-a")?;
+    let remote_proj_res = world.client_call(
+        "project.create",
+        json!({
+            "host_id": "remote-a",
+            "name": "Cellular Remote-A Project",
+            "directory": remote_dir,
+        }),
+        None,
+    )?;
+    let remote_proj = remote_proj_res["id"]
+        .as_str()
+        .context("remote-a project.create missing id")?
+        .to_owned();
+
+    let mut seeded_cards = Vec::with_capacity(20);
+    for i in 0..20 {
+        let body = format!(
+            "Cellular large app.state card #{i:02} (seed={seed}): {}",
+            "frame-chunk-0123456789abcdef-".repeat(14)
+        );
+        let c = world.client_call(
+            "card.create",
+            json!({
+                "host_id": "remote-a",
+                "project_id": remote_proj,
+                "title": format!("Cellular State Card {i:02} ({seed})"),
+                "body": body,
+            }),
+            None,
+        )?;
+        seeded_cards.push(
+            c["id"]
+                .as_str()
+                .context("remote-a card.create missing id")?
+                .to_owned(),
+        );
+    }
+
+    let bw_thread = world.client_call(
+        "chat.thread.create",
+        json!({
+            "host_id": "remote-a",
+            "scope_id": remote_proj,
+            "title": "Cellular Bandwidth + Clog Stream",
+        }),
+        None,
+    )?;
+    let bw_tid = bw_thread["thread"]["id"]
+        .as_str()
+        .context("remote-a chat.thread.create missing thread.id")?
+        .to_owned();
+
+    let stream_updates: Vec<Value> = (0..24)
+        .map(|i| {
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": format!(
+                        "CellularStream {i:02}: constrained link token-bucket + path_clog burst (seed={seed}) {}\n",
+                        "delta-bytes-".repeat(18)
+                    ),
+                }
+            })
+        })
+        .collect();
+    world
+        .acp("remote-a")
+        .context("missing remote-a acp")?
+        .enqueue_turn(SimAcpScriptedTurn {
+            updates: stream_updates,
+            inter_chunk_delay_ms: 15,
+            ..SimAcpScriptedTurn::default()
+        });
+
+    // Deterministic cellular bandwidth cap in [32, 128] KB/s + 1_000ms transient `path_clog`.
+    let bw_kbps = 32 + (seed % 3) * 32;
+    let bw_bps = bw_kbps * 1024;
+    let clog_ms = 1_000u64;
+    let bw_before = world.stream_fault_policy().bandwidth_throttle_events();
+    let clog_before = world.stream_fault_policy().path_clog_events();
+
+    world
+        .stream_fault_policy()
+        .arm_bandwidth_cap("remote-a", bw_bps, Some(2048), Some(clog_ms));
+
+    let t_start = world.now_ms();
+    let send_res = world.client_call(
+        "chat.send",
+        json!({
+            "thread_id": bw_tid,
+            "text": "Run 24-chunk cellular streaming burst with large app.state.",
+            "client_request_key": format!("web-flaky-cellular-stream-{seed}"),
+            "trigger_turn": true,
+        }),
+        None,
+    )?;
+    let asst_id = send_res["assistant_message_id"]
+        .as_str()
+        .context("remote-a chat.send missing assistant_message_id")?
+        .to_owned();
+
+    // Pull large `app.state` over the bandwidth-capped + clogged `FaultyStream`.
+    let state_resp = world.client_call("app.state", json!({ "host_id": "remote-a" }), None)?;
+    let state_bytes = serde_json::to_vec(&state_resp)?.len();
+    ensure!(
+        state_bytes >= 10_240,
+        "expected large remote-a app.state >= 10 KiB under cellular cap, got {state_bytes} B"
+    );
+    let cards = state_resp["snapshot"]["cards"]
+        .as_array()
+        .or_else(|| state_resp["cards"].as_array())
+        .context("remote-a app.state missing cards")?;
+    for cid in &seeded_cards {
+        ensure!(
+            cards.iter().any(|c| c["id"].as_str() == Some(cid.as_str())),
+            "large remote-a app.state missing seeded card '{cid}'"
+        );
+    }
+
+    // Wait for the streaming turn to complete cleanly with zero deadlock.
+    let bw_deadline = world.now_ms() + 25_000;
+    loop {
+        let list = world.client_call(
+            "chat.messages.list",
+            json!({ "thread_id": bw_tid, "limit": 50 }),
+            None,
+        )?;
+        let done = list["messages"].as_array().is_some_and(|msgs| {
+            msgs.iter().any(|m| {
+                m["id"].as_str() == Some(asst_id.as_str())
+                    && m["status"].as_str() == Some("completed")
+            })
+        });
+        if done {
+            break;
+        }
+        ensure!(
+            world.now_ms() < bw_deadline,
+            "timed out waiting for remote-a 24-chunk streaming turn under cellular bandwidth cap + path_clog"
+        );
+        world.advance(Duration::from_millis(100))?;
+    }
+    let elapsed_ms = world.now_ms().saturating_sub(t_start);
+
+    let bw_after = world.stream_fault_policy().bandwidth_throttle_events();
+    let clog_after = world.stream_fault_policy().path_clog_events();
+    ensure!(
+        elapsed_ms >= clog_ms && elapsed_ms < 25_000,
+        "expected cellular bandwidth+clog elapsed_ms in {clog_ms}..25000ms, got {elapsed_ms}ms"
+    );
+    ensure!(
+        bw_after > bw_before && crate::trace::coverage_hit_count("net.fault.bandwidth_cap") > 0,
+        "expected FaultyStream bandwidth_cap to fire on remote-a (before={bw_before}, after={bw_after})"
+    );
+    ensure!(
+        clog_after > clog_before && crate::trace::coverage_hit_count("net.fault.path_clog") > 0,
+        "expected FaultyStream path_clog to fire on remote-a (before={clog_before}, after={clog_after})"
+    );
+
+    // Complete client vs authoritative server message parity.
+    let client_msgs = world.client_call(
+        "chat.messages.list",
+        json!({ "thread_id": bw_tid, "limit": 50 }),
+        None,
+    )?;
+    let server_msgs = world.server_call(
+        "remote-a",
+        "chat.messages.list",
+        json!({ "thread_id": bw_tid, "limit": 50 }),
+    )?;
+    ensure!(
+        client_msgs["messages"] == server_msgs["messages"],
+        "remote-a client vs server message parity diverged after cellular bandwidth cap + path_clog"
+    );
+
+    // Heal `remote-a` and verify immediate clean recovery + zero parked wakers.
+    world.stream_fault_policy().heal_host("remote-a");
+    ensure!(
+        world.stream_fault_policy().parked_waker_count() == 0,
+        "expected 0 parked stream wakers after healing remote-a, got {}",
+        world.stream_fault_policy().parked_waker_count()
+    );
+    let t_heal = world.now_ms();
+    let heal_send = world.client_call(
+        "chat.send",
+        json!({
+            "thread_id": bw_tid,
+            "text": "post-heal cellular probe",
+            "client_request_key": format!("web-flaky-cellular-post-heal-{seed}"),
+            "trigger_turn": false,
+        }),
+        None,
+    )?;
+    let heal_elapsed = world.now_ms().saturating_sub(t_heal);
+    ensure!(
+        heal_send["message"]["id"].is_string() && heal_elapsed < 500,
+        "post-heal recovery RPC failed or remained throttled: elapsed={heal_elapsed}ms resp={heal_send}"
+    );
+
+    // 2. Also verify WebUI HTTP `/api/rpc` large `app.state` + real WS `/api/events` streaming
+    //    burst over cellular Turmoil latency on `local-server`.
+    world.set_link_latency(WEB_CLIENT_HOST, "local-server", Duration::from_millis(45));
+    let mut ws = SimWebWsClient::connect(world, "local-server", session_token)?;
+    let mut engine = WebSyncEngine::new();
+    let ws_updates: Vec<Value> = (0..12)
+        .map(|i| {
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": format!("WebCellular {i:02}: constrained WS burst (seed={seed}).\n"),
+                }
+            })
+        })
+        .collect();
+    world
+        .acp("local-server")
+        .context("local-server acp")?
+        .enqueue_turn(SimAcpScriptedTurn {
+            updates: ws_updates,
+            inter_chunk_delay_ms: 15,
+            ..SimAcpScriptedTurn::default()
+        });
+    let web_send = world.web_rpc(
+        "local-server",
+        session_token,
+        "chat.send",
+        json!({
+            "thread_id": MAIN_THREAD_ID,
+            "client_request_key": format!("web-flaky-ws-cellular-{seed}"),
+            "text": "Run 12-chunk WebUI cellular WS burst.",
+            "trigger_turn": true,
+        }),
+    )?;
+    let web_asst_id = web_send["assistant_message_id"]
+        .as_str()
+        .context("web cellular chat.send missing assistant_message_id")?
+        .to_owned();
+    let web_state = world.web_rpc(
+        "local-server",
+        session_token,
+        "app.state",
+        json!({ "view": "mobile" }),
+    )?;
+    ensure!(
+        web_state["snapshot"].is_object(),
+        "WebUI cellular app.state missing snapshot"
+    );
+    let mut acc = StreamDeltaAccumulator::new(web_asst_id.clone());
+    world.wait_until(15_000, |w| {
+        acc.drain(&mut ws, &mut engine, w.now_ms())?;
+        Ok(acc.completed)
+    })?;
+    acc.drain(&mut ws, &mut engine, world.now_ms())?;
+    ws.close();
+    world.set_link_latency(WEB_CLIENT_HOST, "local-server", Duration::from_millis(10));
+
+    let persisted_list = world.web_rpc(
+        "local-server",
+        session_token,
+        "chat.messages.list",
+        json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 }),
+    )?;
+    let persisted_msgs: Vec<ChatMessage> =
+        serde_json::from_value(persisted_list["messages"].clone())?;
+    let persisted_asst = persisted_msgs
+        .iter()
+        .find(|m| m.id == web_asst_id)
+        .context("web cellular persisted assistant message missing")?;
+    let reconstructed_asst = acc
+        .client_messages
+        .iter()
+        .find(|m| m.id == web_asst_id)
+        .context("web cellular reconstructed assistant message missing")?;
+    ensure!(
+        reconstructed_asst == persisted_asst && acc.append_text_count == 12,
+        "web cellular WS stream parity failed (append_text_count={})",
+        acc.append_text_count
+    );
+
+    world.hit("web_flaky.bandwidth_cap_and_path_clog_verified");
+    Ok(())
 }
 
 fn verify_mounted_webui_live_steer_dom_parity(
