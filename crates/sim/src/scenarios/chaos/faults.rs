@@ -491,6 +491,8 @@ impl ChaosRunner<'_> {
                                 && (host == "local"
                                     || (!self.faults.partitioned_remotes.contains(&host)
                                         && !self.faults.auth.is_host_revoked(&host)
+                                        && !world
+                                            .link_has_active_net_fault(PRIMARY_CLIENT, &srv_name)
                                         && host_is_connected(world, PRIMARY_CLIENT, &host)));
                             if !self.faults.offline_herdr_hosts.contains(&host)
                                 && host_reachable
@@ -511,6 +513,11 @@ impl ChaosRunner<'_> {
                                             .find(|t| t.id == raw_tid)
                                             .and_then(|t| t.runtime)
                                             .and_then(|r| r.terminal)
+                                    })
+                                    .filter(|addr| {
+                                        herdr
+                                            .terminal_record(addr)
+                                            .is_some_and(|r| !r["pid"].is_null())
                                     });
                                 if let Some(addr) = target_addr {
                                     let kills_before = herdr.killed_terminals().len();

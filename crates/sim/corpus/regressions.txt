@@ -51,3 +51,6 @@ chaos 16472245059035548082 60 # Principled multi-client + fault-reconnect + UI s
 chaos 18391659516444084608 60 # Principled multi-client + fault-reconnect + UI swarm app_state budget (10 faults, 2 native clients)
 chaos 4054931829649090717 60 # Accept legitimate cancel-and-reprompt fallback (cancelled_previous=true, steered=true) when codex chat.steer races with pending permission or phase transition
 chaos 10398099375957465585 60 # Prevent 1Hz StateChanged(application) WS/app.state storm when EventDelivery waits on active workflow/human decision (Store::write_silent + visible_changed)
+chaos 14956034637300193631 60 # Scale ApiOrSchemaUpgrade TCP+Noise_XX handshake wait budget proportionally to active WAN max one-way latency (3.7s one-way)
+chaos 10815351953274351287 60 # Pin WireDedupAudit server_boot_generation to client in-order host/resync lifecycle under 1-3s WAN latency
+chaos 18002811862493495555 60 # Pin WireDedupAudit server_boot_generation to client in-order host/resync lifecycle across multi-bounce remote-b

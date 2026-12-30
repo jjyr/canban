@@ -2015,9 +2015,19 @@ impl ChaosRunner<'_> {
                 world.set_desktop_api_override(&target_remote, Some(old_api))?;
                 world.client_reconnect(Some(&target_remote))?;
 
+                // Scale TCP + Noise_XX + Hello handshake budget proportionally to the active
+                // WAN one-way ceiling (e.g. 3.7s one-way => ~7.4s RTT, ~3-4 RTTs to connect),
+                // bounded at 60s so genuine reconnect hangs still fail RED.
+                let max_one_way_ms = self
+                    .profile
+                    .max_latency_ms
+                    .max(self.profile.wan_rtt_max_ms / 2);
+                let handshake_wait_ms = 20_000u64
+                    .saturating_add(max_one_way_ms.saturating_mul(10))
+                    .clamp(20_000, 60_000);
                 let tr_wait = target_remote.clone();
                 let reached_mismatch = world
-                    .wait_until(20_000, |w| {
+                    .wait_until(handshake_wait_ms, |w| {
                         Ok(w.client_host_summaries().iter().any(|s| {
                             s.id == tr_wait
                                 && matches!(
@@ -2164,7 +2174,7 @@ impl ChaosRunner<'_> {
                             });
                     }
                     let tr_conn = target_remote.clone();
-                    world.wait_until(20_000, |w| {
+                    world.wait_until(handshake_wait_ms, |w| {
                         Ok(host_is_connected(w, PRIMARY_CLIENT, &tr_conn))
                     })?;
                     ensure!(

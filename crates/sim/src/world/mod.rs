@@ -1184,8 +1184,55 @@ impl SimWorld {
                 let ev_sink = Arc::clone(&events_sink);
                 let ev_total = Arc::clone(&total_events_ctr);
                 tokio::spawn(async move {
+                    // Pin each host's observed `server_boot_generation` to the client's in-order
+                    // connection lifecycle (`topic == "host" | "resync"`). Under high WAN latency
+                    // (1–3s), trailing frames from an old TCP connection (`s2`) can arrive after
+                    // the server has already bounced to `s3`, before the client's push stream sees
+                    // disconnect/reconnect (`connect_host_async` emits `topic: "resync"` on the
+                    // new connection). Refreshing on `"host" | "resync"` keeps old-stream frames
+                    // attributed to `s2` while preserving strict per-connection monotonic
+                    // `frame_seq` enforcement.
+                    let mut pinned_srv_gens: BTreeMap<String, u64> = ev_server_boot_gens
+                        .iter()
+                        .map(|(k, g)| (k.clone(), g.load(Ordering::SeqCst)))
+                        .collect();
                     while let Some(ev) = ev_rx.recv().await {
                         match &ev {
+                            ClientEvent::Host {
+                                host_id,
+                                event:
+                                    canban_types::AppEvent::Changed {
+                                        topic: topic @ ("host" | "hosts" | "resync"),
+                                        card_id,
+                                    },
+                            } => {
+                                let srv_key = if host_id == "local" {
+                                    "local-server"
+                                } else {
+                                    host_id.as_str()
+                                };
+                                let srv_gen = if let Some(g) = ev_server_boot_gens.get(srv_key) {
+                                    let latest = g.load(Ordering::SeqCst);
+                                    pinned_srv_gens.insert(srv_key.to_owned(), latest);
+                                    latest
+                                } else {
+                                    for (k, g) in &ev_server_boot_gens {
+                                        pinned_srv_gens.insert(k.clone(), g.load(Ordering::SeqCst));
+                                    }
+                                    0
+                                };
+                                if *topic != "hosts" {
+                                    let conn_id = format!(
+                                        "{ev_client_name}->{srv_key}#c{ev_client_boot_gen}:s{srv_gen}"
+                                    );
+                                    ev_wire_dedup.record_state_changed(
+                                        WireChannel::NodeSync,
+                                        &conn_id,
+                                        topic,
+                                        card_id.as_deref(),
+                                    );
+                                }
+                            }
                             ClientEvent::ChatDelta {
                                 host_id,
                                 seq,
@@ -1198,10 +1245,14 @@ impl SimWorld {
                                 } else {
                                     host_id.as_str()
                                 };
-                                let srv_gen = ev_server_boot_gens
-                                    .get(srv_key)
-                                    .map(|g| g.load(Ordering::SeqCst))
-                                    .unwrap_or(0);
+                                let srv_gen = *pinned_srv_gens
+                                    .entry(srv_key.to_owned())
+                                    .or_insert_with(|| {
+                                        ev_server_boot_gens
+                                            .get(srv_key)
+                                            .map(|g| g.load(Ordering::SeqCst))
+                                            .unwrap_or(0)
+                                    });
                                 let conn_id = format!(
                                     "{ev_client_name}->{srv_key}#c{ev_client_boot_gen}:s{srv_gen}"
                                 );
@@ -1217,16 +1268,20 @@ impl SimWorld {
                             ClientEvent::Host {
                                 host_id,
                                 event: canban_types::AppEvent::Changed { topic, card_id },
-                            } if *topic != "hosts" => {
+                            } => {
                                 let srv_key = if host_id == "local" {
                                     "local-server"
                                 } else {
                                     host_id.as_str()
                                 };
-                                let srv_gen = ev_server_boot_gens
-                                    .get(srv_key)
-                                    .map(|g| g.load(Ordering::SeqCst))
-                                    .unwrap_or(0);
+                                let srv_gen = *pinned_srv_gens
+                                    .entry(srv_key.to_owned())
+                                    .or_insert_with(|| {
+                                        ev_server_boot_gens
+                                            .get(srv_key)
+                                            .map(|g| g.load(Ordering::SeqCst))
+                                            .unwrap_or(0)
+                                    });
                                 let conn_id = format!(
                                     "{ev_client_name}->{srv_key}#c{ev_client_boot_gen}:s{srv_gen}"
                                 );
