@@ -2801,6 +2801,7 @@ impl AppServer {
             .unwrap()
             .remove(thread_id);
         if let Some(old) = removed {
+            canban_types::dst_mark!("acp.live_session_evicted");
             self.cleanup_evicted_live_session(old, true);
         }
     }

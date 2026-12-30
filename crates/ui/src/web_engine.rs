@@ -1182,6 +1182,7 @@ impl WsConnectionMachine {
                     actions.push(WsAction::CloseSocket { socket_gen });
                 }
                 WsLinkPhase::Connecting { socket_gen } => {
+                    canban_types::dst_mark!("web_engine.ws_connecting_offline_close");
                     self.phase = WsLinkPhase::Idle;
                     self.active_socket_gen = self.active_socket_gen.wrapping_add(1);
                     actions.push(WsAction::CloseSocket { socket_gen });

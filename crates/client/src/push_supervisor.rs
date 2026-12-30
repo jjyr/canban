@@ -601,6 +601,7 @@ impl HostSupervisor {
     }
 
     async fn wait_scheduled_retry(&mut self, delay: Duration) -> WaitOutcome {
+        canban_types::dst_mark!("push_supervisor.retry_scheduled");
         if let Some(rc) = self.weak_client.upgrade() {
             rc.schedule_host_retry(&self.host_id, self.epoch, delay);
         }
