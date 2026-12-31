@@ -3,7 +3,9 @@
 use anyhow::{Context, Result, bail};
 use canban_app_server::AppServer;
 use canban_client::{ConnectFuture, ConnectedTransport, HostConnector};
-use canban_transport::{ClientTransport, NoiseKeypair, NoiseRngFactory, TcpAuthMode};
+use canban_transport::{
+    ClientTransport, DeterministicNoiseRng, NoiseKeypair, NoiseRngFactory, TcpAuthMode,
+};
 use canban_types::HostTransport;
 use std::{
     collections::BTreeMap,
@@ -18,9 +20,39 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
     time::Sleep,
 };
+
+/// Message-type-selective frame filter applied on simulated multiplexed JSON-RPC links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkFilter {
+    /// Selectively drops server-to-client `app.subscribe` push notification frames
+    /// (`event`, `chat.delta`, `orchestration.delta`, `update.changed`, `utilities.changed`,
+    /// `usage.changed`, `herdr.install`, and optionally `heartbeat`) while letting all other
+    /// RPC requests and responses flow normally over the same multiplexed connection.
+    ///
+    /// When `per_connection_once` is `true`, only the first connection to hit this armed policy
+    /// generation has its `app.subscribe` push frames dropped, allowing a subsequent reconnect
+    /// (e.g. after `HeartbeatTimeout`) to resync cleanly without manual filter clearing.
+    DropSubscribePush {
+        drop_heartbeats: bool,
+        max_drops: Option<usize>,
+        per_connection_once: bool,
+    },
+    /// Selectively stalls server-to-client `app.subscribe` push notification frames for
+    /// `stall_ms` virtual milliseconds while letting other RPC streams flow normally.
+    StallSubscribePush {
+        stall_ms: u64,
+        include_heartbeats: bool,
+    },
+    /// Selectively drops server-to-client responses for a specific JSON-RPC `method` (resetting
+    /// only that logical yamux stream) while letting other RPCs and `app.subscribe` flow normally.
+    DropRpcResponse {
+        method: String,
+        max_drops: Option<usize>,
+    },
+}
 
 /// Deterministic byte-stream fault profile applied by [`FaultyStream`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -83,6 +115,13 @@ pub struct StreamFaultConfig {
     /// `poll_write`, and `poll_flush` pending until the virtual clog window expires (or the
     /// policy is cleared/updated), then resumes cleanly with zero lost bytes.
     pub path_clog_ms: Option<u64>,
+    /// Message-type-selective frame filter applied on the multiplexed JSON-RPC link (e.g.
+    /// dropping/stalling `app.subscribe` push frames while letting other RPCs flow normally).
+    pub link_filter: Option<LinkFilter>,
+    /// Bounded in-flight byte queue capacity on the simulated stream path. When burst writes
+    /// exceed this capacity before draining, deterministically resets the stream and records
+    /// `fault.path_capacity_drop` + `net.path_capacity` fired telemetry. `Some(0)` disables.
+    pub path_maximum_capacity: Option<u64>,
 }
 
 impl StreamFaultConfig {
@@ -201,6 +240,62 @@ impl StreamFaultConfig {
             || self.stall_read_ms.is_some_and(|ms| ms > 0)
             || self.stall_write_ms.is_some_and(|ms| ms > 0)
     }
+
+    /// Message-type-selective `LinkFilter` dropping `app.subscribe` push notifications.
+    pub fn drop_subscribe_push(
+        drop_heartbeats: bool,
+        max_drops: Option<usize>,
+        per_connection_once: bool,
+    ) -> Self {
+        Self {
+            link_filter: Some(LinkFilter::DropSubscribePush {
+                drop_heartbeats,
+                max_drops,
+                per_connection_once,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Message-type-selective `LinkFilter` stalling `app.subscribe` push notifications.
+    pub fn stall_subscribe_push(stall_ms: u64, include_heartbeats: bool) -> Self {
+        Self {
+            link_filter: Some(LinkFilter::StallSubscribePush {
+                stall_ms,
+                include_heartbeats,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Message-type-selective `LinkFilter` dropping responses for a specific JSON-RPC method.
+    pub fn drop_rpc_response(method: impl Into<String>, max_drops: Option<usize>) -> Self {
+        Self {
+            link_filter: Some(LinkFilter::DropRpcResponse {
+                method: method.into(),
+                max_drops,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Bounded in-flight byte capacity on the simulated stream path.
+    pub fn path_capacity(max_bytes: u64) -> Self {
+        Self {
+            path_maximum_capacity: Some(max_bytes),
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when a message-type-selective [`LinkFilter`] is armed.
+    pub fn has_link_filter(&self) -> bool {
+        self.link_filter.is_some()
+    }
+
+    /// Returns `true` when a bounded `path_maximum_capacity` queue limit is enabled.
+    pub fn has_path_capacity(&self) -> bool {
+        self.path_maximum_capacity.is_some_and(|c| c > 0)
+    }
 }
 
 /// Shared, live-mutable controller for [`FaultyStream`] instances across one or more hosts.
@@ -214,6 +309,7 @@ struct PolicyState {
     default_cfg: StreamFaultConfig,
     host_cfgs: BTreeMap<String, StreamFaultConfig>,
     wire_taps: BTreeMap<String, Arc<Mutex<Vec<u8>>>>,
+    server_keypairs: BTreeMap<String, Arc<NoiseKeypair>>,
     generation: u64,
     wakers: BTreeMap<u64, Waker>,
 }
@@ -233,12 +329,17 @@ impl PolicyState {
 struct PolicyInner {
     state: Mutex<PolicyState>,
     next_waker_id: AtomicU64,
+    next_conn_id: AtomicU64,
     bandwidth_throttle_events: AtomicU64,
     path_clog_events: AtomicU64,
     corrupt_byte_events: AtomicU64,
     duplicate_frame_events: AtomicU64,
+    link_filter_events: AtomicU64,
+    path_capacity_drop_events: AtomicU64,
     corrupt_byte_fired_gen: AtomicU64,
     duplicate_frame_fired_gen: AtomicU64,
+    link_filter_claimed: Mutex<(u64, u64)>,
+    link_filter_gen_drops: Mutex<(u64, usize)>,
 }
 
 impl Default for PolicyInner {
@@ -246,12 +347,17 @@ impl Default for PolicyInner {
         Self {
             state: Mutex::new(PolicyState::default()),
             next_waker_id: AtomicU64::new(1),
+            next_conn_id: AtomicU64::new(1),
             bandwidth_throttle_events: AtomicU64::new(0),
             path_clog_events: AtomicU64::new(0),
             corrupt_byte_events: AtomicU64::new(0),
             duplicate_frame_events: AtomicU64::new(0),
+            link_filter_events: AtomicU64::new(0),
+            path_capacity_drop_events: AtomicU64::new(0),
             corrupt_byte_fired_gen: AtomicU64::new(u64::MAX),
             duplicate_frame_fired_gen: AtomicU64::new(u64::MAX),
+            link_filter_claimed: Mutex::new((u64::MAX, 0)),
+            link_filter_gen_drops: Mutex::new((u64::MAX, 0)),
         }
     }
 }
@@ -265,16 +371,22 @@ impl StreamFaultPolicy {
                     default_cfg,
                     host_cfgs: BTreeMap::new(),
                     wire_taps: BTreeMap::new(),
+                    server_keypairs: BTreeMap::new(),
                     generation: 0,
                     wakers: BTreeMap::new(),
                 }),
                 next_waker_id: AtomicU64::new(1),
+                next_conn_id: AtomicU64::new(1),
                 bandwidth_throttle_events: AtomicU64::new(0),
                 path_clog_events: AtomicU64::new(0),
                 corrupt_byte_events: AtomicU64::new(0),
                 duplicate_frame_events: AtomicU64::new(0),
+                link_filter_events: AtomicU64::new(0),
+                path_capacity_drop_events: AtomicU64::new(0),
                 corrupt_byte_fired_gen: AtomicU64::new(u64::MAX),
                 duplicate_frame_fired_gen: AtomicU64::new(u64::MAX),
+                link_filter_claimed: Mutex::new((u64::MAX, 0)),
+                link_filter_gen_drops: Mutex::new((u64::MAX, 0)),
             }),
         }
     }
@@ -291,6 +403,12 @@ impl StreamFaultPolicy {
         }
         if cfg.has_duplicate_frame() {
             crate::trace::record_fault_armed("net.duplicate_frame");
+        }
+        if cfg.has_link_filter() {
+            crate::trace::record_fault_armed("net.link_filter");
+        }
+        if cfg.has_path_capacity() {
+            crate::trace::record_fault_armed("net.path_capacity");
         }
     }
 
@@ -428,6 +546,93 @@ impl StreamFaultPolicy {
     /// Total one-shot `duplicate_frame` replays fired across streams using this policy.
     pub fn duplicate_frame_events(&self) -> u64 {
         self.inner.duplicate_frame_events.load(Ordering::Relaxed)
+    }
+
+    /// Arms a message-type-selective [`LinkFilter`] on `host_id`.
+    pub fn arm_link_filter(&self, host_id: impl Into<String>, filter: LinkFilter) {
+        self.set_for_host(
+            host_id,
+            StreamFaultConfig {
+                link_filter: Some(filter),
+                ..StreamFaultConfig::default()
+            },
+        );
+    }
+
+    /// Arms a bounded in-flight byte capacity (`path_maximum_capacity`) on `host_id`.
+    pub fn arm_path_capacity(&self, host_id: impl Into<String>, max_bytes: u64) {
+        self.set_for_host(host_id, StreamFaultConfig::path_capacity(max_bytes));
+    }
+
+    /// Total message-type-selective `LinkFilter` drop/stall events fired across links.
+    pub fn link_filter_events(&self) -> u64 {
+        self.inner.link_filter_events.load(Ordering::Relaxed)
+    }
+
+    /// Total `path_maximum_capacity` overflow drops fired across streams.
+    pub fn path_capacity_drop_events(&self) -> u64 {
+        self.inner.path_capacity_drop_events.load(Ordering::Relaxed)
+    }
+
+    fn register_server_keypair(&self, host_id: impl Into<String>, keypair: Arc<NoiseKeypair>) {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .server_keypairs
+            .insert(host_id.into(), keypair);
+    }
+
+    fn server_keypair_for(&self, host_id: &str) -> Option<Arc<NoiseKeypair>> {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .server_keypairs
+            .get(host_id)
+            .cloned()
+    }
+
+    fn alloc_conn_id(&self) -> u64 {
+        self.inner.next_conn_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn should_apply_link_filter_for_conn(
+        &self,
+        current_gen: u64,
+        conn_id: u64,
+        per_connection_once: bool,
+    ) -> bool {
+        if !per_connection_once {
+            return true;
+        }
+        let mut guard = self.inner.link_filter_claimed.lock().unwrap();
+        if guard.0 != current_gen {
+            *guard = (current_gen, conn_id);
+            true
+        } else {
+            guard.1 == conn_id
+        }
+    }
+
+    fn try_consume_link_filter_drop(&self, current_gen: u64, max_drops: Option<usize>) -> bool {
+        let Some(limit) = max_drops else {
+            return true;
+        };
+        let mut guard = self.inner.link_filter_gen_drops.lock().unwrap();
+        if guard.0 != current_gen {
+            *guard = (current_gen, 0);
+        }
+        if guard.1 >= limit {
+            return false;
+        }
+        guard.1 += 1;
+        true
+    }
+
+    fn effective_config_and_gen(&self, host_id: Option<&str>) -> (StreamFaultConfig, u64) {
+        let st = self.inner.state.lock().unwrap();
+        (st.effective_config(host_id), st.generation)
     }
 
     /// Arms a bidirectional half-open blackhole on `host_id` (indefinite if `duration_ms` is `None`,
@@ -621,6 +826,8 @@ pub struct FaultyStream<S> {
     dup_replay: Vec<u8>,
     dup_replay_pos: usize,
     dup_completed: bool,
+    in_flight_bytes: u64,
+    last_capacity_drain: Option<BucketClock>,
 }
 
 impl<S> Drop for FaultyStream<S> {
@@ -669,6 +876,8 @@ impl<S> FaultyStream<S> {
             dup_replay: Vec::new(),
             dup_replay_pos: 0,
             dup_completed: false,
+            in_flight_bytes: 0,
+            last_capacity_drain: None,
         }
     }
 
@@ -725,6 +934,8 @@ impl<S> FaultyStream<S> {
             self.dup_replay.clear();
             self.dup_replay_pos = 0;
             self.dup_completed = false;
+            self.in_flight_bytes = 0;
+            self.last_capacity_drain = None;
         }
     }
 
@@ -1373,6 +1584,40 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FaultyStream<S> {
             )));
         }
 
+        // 5b. Bounded in-flight path capacity (`path_maximum_capacity`): pure-integer virtual
+        //     leaky-bucket queue occupancy model. Normal spaced traffic drains smoothly; burst
+        //     writes exceeding `max_cap` deterministically drop/reset the stream.
+        if let Some(max_cap) = cfg.path_maximum_capacity.filter(|&c| c > 0) {
+            let now = BucketClock::now();
+            if let Some(prev) = this.last_capacity_drain {
+                let elapsed_ms = now.elapsed_ms_since(prev);
+                if elapsed_ms > 0 {
+                    let drain_bps = cfg
+                        .write_bandwidth_bytes_per_sec
+                        .filter(|&r| r > 0)
+                        .unwrap_or_else(|| max_cap.saturating_mul(10).max(1024));
+                    let drained = ((drain_bps as u128).saturating_mul(elapsed_ms) / 1_000)
+                        .min(u64::MAX as u128) as u64;
+                    this.in_flight_bytes = this.in_flight_bytes.saturating_sub(drained);
+                }
+            }
+            this.last_capacity_drain = Some(now);
+            let incoming = buf.len() as u64;
+            if this.in_flight_bytes.saturating_add(incoming) > max_cap {
+                this.in_flight_bytes = 0;
+                this.policy
+                    .inner
+                    .path_capacity_drop_events
+                    .fetch_add(1, Ordering::Relaxed);
+                crate::trace::record_coverage_hit("fault.path_capacity_drop");
+                crate::trace::record_fault_fired("net.path_capacity");
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "simulated path maximum capacity exceeded",
+                )));
+            }
+        }
+
         let mut max_len = buf.len();
         if let Some(bw) = bw_cap {
             max_len = max_len.min(bw.max(1));
@@ -1417,6 +1662,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FaultyStream<S> {
             Poll::Ready(Ok(n)) => {
                 if let Some(bucket) = this.write_bucket.as_mut() {
                     bucket.consume(n);
+                }
+                if cfg.path_maximum_capacity.is_some_and(|c| c > 0) {
+                    this.in_flight_bytes = this.in_flight_bytes.saturating_add(n as u64);
                 }
                 this.bytes_written = this.bytes_written.saturating_add(n as u64);
                 Poll::Ready(Ok(n))
@@ -1526,17 +1774,55 @@ impl<'a> TurmoilClientConnect<'a> {
         .with_context(|| format!("Canban is not reachable at {normalized}"))?;
         let client = match self.fault {
             Some((pol, host_id)) => {
-                let wrapped = FaultyStream::new(raw_stream, pol, host_id);
-                ClientTransport::connect_stream_async(
-                    wrapped,
-                    normalized,
-                    self.server_pubkey,
-                    self.auth,
-                    self.device_name,
-                    self.client_keypair.as_ref(),
-                    self.noise_rng.as_ref(),
-                )
-                .await?
+                let server_kp = host_id.as_deref().and_then(|h| pol.server_keypair_for(h));
+                let expected_pk_res = self
+                    .server_pubkey
+                    .as_deref()
+                    .map(canban_transport::decode_pubkey)
+                    .transpose();
+                if let (Some(server_kp), Ok(expected_pk)) = (server_kp, expected_pk_res) {
+                    let wrapped = FaultyStream::new(raw_stream, pol.clone(), host_id.clone());
+                    let wire_noise = canban_transport::client_handshake_xx(
+                        wrapped,
+                        self.client_keypair.as_ref(),
+                        expected_pk.as_ref(),
+                        self.noise_rng.as_ref(),
+                    )
+                    .await?;
+                    let (client_end, relay_end) = tokio::io::duplex(256 * 1024);
+                    let conn_id = pol.alloc_conn_id();
+                    tokio::spawn(async move {
+                        let _ = run_yamux_link_filter_relay(
+                            relay_end, wire_noise, server_kp, pol, host_id, conn_id,
+                        )
+                        .await;
+                    });
+                    let local_rng = DeterministicNoiseRng::new(canban_types::deterministic_id_gen(
+                        0x4C49_4E4B_4649_4C54 ^ conn_id,
+                    ));
+                    ClientTransport::connect_stream_async(
+                        client_end,
+                        normalized,
+                        self.server_pubkey,
+                        self.auth,
+                        self.device_name,
+                        self.client_keypair.as_ref(),
+                        &local_rng,
+                    )
+                    .await?
+                } else {
+                    let wrapped = FaultyStream::new(raw_stream, pol, host_id);
+                    ClientTransport::connect_stream_async(
+                        wrapped,
+                        normalized,
+                        self.server_pubkey,
+                        self.auth,
+                        self.device_name,
+                        self.client_keypair.as_ref(),
+                        self.noise_rng.as_ref(),
+                    )
+                    .await?
+                }
             }
             None => {
                 ClientTransport::connect_stream_async(
@@ -1553,6 +1839,312 @@ impl<'a> TurmoilClientConnect<'a> {
         };
         Ok(Arc::new(client))
     }
+}
+
+#[derive(Clone, Debug, Default)]
+struct YamuxStreamMeta {
+    method: String,
+    is_subscribe: bool,
+    subscribe_handshake_seen: bool,
+    dropped_response: bool,
+}
+
+fn extract_json_rpc_method(line: &[u8]) -> Option<String> {
+    let trimmed = line
+        .iter()
+        .position(|&b| !b.is_ascii_whitespace())
+        .map(|pos| &line[pos..])?;
+    if trimmed.first() != Some(&b'{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(trimmed).ok()?;
+    val.get("method")?.as_str().map(str::to_owned)
+}
+
+fn is_json_rpc_reply_line(line: &[u8]) -> bool {
+    let Some(pos) = line.iter().position(|&b| !b.is_ascii_whitespace()) else {
+        return false;
+    };
+    let trimmed = &line[pos..];
+    if trimmed.first() != Some(&b'{') {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(trimmed)
+        .ok()
+        .is_some_and(|v| {
+            v.get("method").is_none() && (v.get("result").is_some() || v.get("error").is_some())
+        })
+}
+
+async fn read_yamux_frame<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> io::Result<Option<([u8; 12], Vec<u8>)>> {
+    let mut hdr = [0u8; 12];
+    let first = r.read(&mut hdr[..1]).await?;
+    if first == 0 {
+        return Ok(None);
+    }
+    r.read_exact(&mut hdr[1..]).await?;
+    let frame_type = hdr[1];
+    let len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    let mut payload = Vec::new();
+    if frame_type == 0 && len > 0 {
+        payload.resize(len, 0);
+        r.read_exact(&mut payload).await?;
+    }
+    Ok(Some((hdr, payload)))
+}
+
+async fn run_yamux_link_filter_relay<W>(
+    relay_end: tokio::io::DuplexStream,
+    wire_noise: canban_transport::NoiseStream<W>,
+    server_kp: Arc<NoiseKeypair>,
+    policy: StreamFaultPolicy,
+    host_id: Option<String>,
+    conn_id: u64,
+) -> Result<()>
+where
+    W: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let local_rng = DeterministicNoiseRng::new(canban_types::deterministic_id_gen(
+        0x4C49_4E4B_4649_4C55 ^ conn_id,
+    ));
+    let (_stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let canban_transport::ServerHandshakeOutcome::Established(local_noise) =
+        canban_transport::server_handshake_xx(relay_end, &server_kp, &local_rng, &mut stop_rx)
+            .await?
+    else {
+        return Ok(());
+    };
+
+    let (local_r, mut local_w) = tokio::io::split(*local_noise);
+    let (wire_r, mut wire_w) = tokio::io::split(wire_noise);
+    let mut local_buf = BufReader::new(local_r);
+    let mut wire_buf = BufReader::new(wire_r);
+
+    // Forward the single-line `transport.mux` request and reply verbatim.
+    let mut req_line = Vec::new();
+    if local_buf.read_until(b'\n', &mut req_line).await? == 0 {
+        return Ok(());
+    }
+    wire_w.write_all(&req_line).await?;
+    wire_w.flush().await?;
+
+    let mut reply_line = Vec::new();
+    if wire_buf.read_until(b'\n', &mut reply_line).await? == 0 {
+        return Ok(());
+    }
+    local_w.write_all(&reply_line).await?;
+    local_w.flush().await?;
+
+    let ready = serde_json::from_slice::<serde_json::Value>(&reply_line)
+        .ok()
+        .is_some_and(|v| v["result"]["ready"] == true);
+    if !ready {
+        let _ = local_w.shutdown().await;
+        let _ = wire_w.shutdown().await;
+        return Ok(());
+    }
+
+    let local_leftover = local_buf.buffer().to_vec();
+    let wire_leftover = wire_buf.buffer().to_vec();
+    let mut local_stream_r =
+        canban_transport::PrefixedStream::new(local_leftover, local_buf.into_inner());
+    let mut wire_stream_r =
+        canban_transport::PrefixedStream::new(wire_leftover, wire_buf.into_inner());
+
+    let streams = Arc::new(Mutex::new(BTreeMap::<u32, YamuxStreamMeta>::new()));
+    let streams_c2s = Arc::clone(&streams);
+    let streams_s2c = Arc::clone(&streams);
+
+    let c2s = async move {
+        while let Some((hdr, payload)) = read_yamux_frame(&mut local_stream_r).await? {
+            let frame_type = hdr[1];
+            let stream_id = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            if frame_type == 0 && !payload.is_empty() {
+                let mut map = streams_c2s.lock().unwrap();
+                if !map.contains_key(&stream_id)
+                    && let Some(method) = extract_json_rpc_method(&payload)
+                {
+                    let is_subscribe = method == "app.subscribe";
+                    map.insert(
+                        stream_id,
+                        YamuxStreamMeta {
+                            method,
+                            is_subscribe,
+                            subscribe_handshake_seen: false,
+                            dropped_response: false,
+                        },
+                    );
+                }
+            }
+            wire_w.write_all(&hdr).await?;
+            if !payload.is_empty() {
+                wire_w.write_all(&payload).await?;
+            }
+            wire_w.flush().await?;
+        }
+        let _ = wire_w.shutdown().await;
+        Ok::<(), io::Error>(())
+    };
+
+    let s2c = async move {
+        while let Some((mut hdr, payload)) = read_yamux_frame(&mut wire_stream_r).await? {
+            let frame_type = hdr[1];
+            let flags = u16::from_be_bytes([hdr[2], hdr[3]]);
+            let stream_id = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+
+            let mut out_payload = payload;
+            let mut suppress_frame = false;
+            let mut send_rst = false;
+            let mut stall_ms: Option<u64> = None;
+
+            if frame_type == 0 && !out_payload.is_empty() {
+                let (cfg, current_gen) = policy.effective_config_and_gen(host_id.as_deref());
+                if let Some(filter) = cfg.link_filter {
+                    let mut map = streams_s2c.lock().unwrap();
+                    if let Some(meta) = map.get_mut(&stream_id) {
+                        match filter {
+                            LinkFilter::DropSubscribePush {
+                                drop_heartbeats,
+                                max_drops,
+                                per_connection_once,
+                            } if meta.is_subscribe => {
+                                let mut kept = Vec::with_capacity(out_payload.len());
+                                let mut dropped_any = false;
+                                for line in out_payload.split_inclusive(|&b| b == b'\n') {
+                                    if !meta.subscribe_handshake_seen
+                                        && is_json_rpc_reply_line(line)
+                                    {
+                                        meta.subscribe_handshake_seen = true;
+                                        kept.extend_from_slice(line);
+                                        continue;
+                                    }
+                                    if let Some(m) = extract_json_rpc_method(line) {
+                                        let is_hb = m == "heartbeat";
+                                        let matches = !is_hb || drop_heartbeats;
+                                        if matches
+                                            && policy.should_apply_link_filter_for_conn(
+                                                current_gen,
+                                                conn_id,
+                                                per_connection_once,
+                                            )
+                                            && policy.try_consume_link_filter_drop(
+                                                current_gen,
+                                                max_drops,
+                                            )
+                                        {
+                                            dropped_any = true;
+                                            policy
+                                                .inner
+                                                .link_filter_events
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            crate::trace::record_coverage_hit(
+                                                "fault.link_filter_applied",
+                                            );
+                                            crate::trace::record_fault_fired("net.link_filter");
+                                            continue;
+                                        }
+                                    }
+                                    kept.extend_from_slice(line);
+                                }
+                                if dropped_any {
+                                    if kept.is_empty() {
+                                        if flags == 0 {
+                                            suppress_frame = true;
+                                        } else {
+                                            out_payload.clear();
+                                            hdr[8..12].copy_from_slice(&0u32.to_be_bytes());
+                                        }
+                                    } else {
+                                        let new_len = kept.len() as u32;
+                                        out_payload = kept;
+                                        hdr[8..12].copy_from_slice(&new_len.to_be_bytes());
+                                    }
+                                }
+                            }
+                            LinkFilter::StallSubscribePush {
+                                stall_ms: ms,
+                                include_heartbeats,
+                            } if meta.is_subscribe => {
+                                let has_matching_push =
+                                    out_payload.split_inclusive(|&b| b == b'\n').any(|line| {
+                                        if !meta.subscribe_handshake_seen
+                                            && is_json_rpc_reply_line(line)
+                                        {
+                                            meta.subscribe_handshake_seen = true;
+                                            return false;
+                                        }
+                                        extract_json_rpc_method(line)
+                                            .is_some_and(|m| m != "heartbeat" || include_heartbeats)
+                                    });
+                                if has_matching_push && ms > 0 {
+                                    policy
+                                        .inner
+                                        .link_filter_events
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    crate::trace::record_coverage_hit("fault.link_filter_applied");
+                                    crate::trace::record_fault_fired("net.link_filter");
+                                    stall_ms = Some(ms);
+                                }
+                            }
+                            LinkFilter::DropRpcResponse {
+                                ref method,
+                                max_drops,
+                            } if !meta.is_subscribe
+                                && meta.method == *method
+                                && !meta.dropped_response
+                                && policy.try_consume_link_filter_drop(current_gen, max_drops) =>
+                            {
+                                meta.dropped_response = true;
+                                policy
+                                    .inner
+                                    .link_filter_events
+                                    .fetch_add(1, Ordering::Relaxed);
+                                crate::trace::record_coverage_hit("fault.link_filter_applied");
+                                crate::trace::record_fault_fired("net.link_filter");
+                                send_rst = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            if (flags & (0x0004 | 0x0008)) != 0 {
+                streams_s2c.lock().unwrap().remove(&stream_id);
+            }
+
+            if let Some(ms) = stall_ms {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            if send_rst {
+                let mut rst = [0u8; 12];
+                rst[1] = 1; // WindowUpdate
+                rst[2..4].copy_from_slice(&0x0008u16.to_be_bytes()); // RST
+                rst[4..8].copy_from_slice(&stream_id.to_be_bytes());
+                local_w.write_all(&rst).await?;
+                local_w.flush().await?;
+                continue;
+            }
+            if suppress_frame {
+                continue;
+            }
+            local_w.write_all(&hdr).await?;
+            if !out_payload.is_empty() {
+                local_w.write_all(&out_payload).await?;
+            }
+            local_w.flush().await?;
+        }
+        let _ = local_w.shutdown().await;
+        Ok::<(), io::Error>(())
+    };
+
+    tokio::select! {
+        res = c2s => { let _ = res; }
+        res = s2c => { let _ = res; }
+    }
+    Ok(())
 }
 
 fn resolve_tcp_auth(tailscale_auth: bool, pairing_code: Option<&str>) -> TcpAuthMode {
@@ -1698,6 +2290,12 @@ pub async fn serve_turmoil_listener_with_faults(
     policy: Option<StreamFaultPolicy>,
     host_id: Option<String>,
 ) -> Result<()> {
+    if let (Some(pol), Some(hid)) = (&policy, &host_id) {
+        pol.register_server_keypair(
+            hid.clone(),
+            Arc::clone(&server.transport_config().server_keypair),
+        );
+    }
     let mut stop_rx = server.stop_receiver();
     let active_counter = server.transport_config().active_tcp_connections.clone();
     loop {

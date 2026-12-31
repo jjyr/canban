@@ -5,8 +5,9 @@ use super::{
     AcpDiskSessionSurvival, PRIMARY_CLIENT, SimWorld, StorageFaultInjector, StorageFaultKind,
     local_driver::{ClientCommand, SimLocalHostDriver, revision_state_key},
 };
-use crate::net::{StreamFaultConfig, StreamFaultPolicy};
+use crate::net::{LinkFilter, StreamFaultConfig, StreamFaultPolicy};
 use anyhow::{Context, Result, anyhow, bail};
+use canban_storage::BackgroundStorageFaultConfig;
 use canban_types::SyncItemState;
 use serde_json::{Value, json};
 use std::{
@@ -597,6 +598,94 @@ impl SimWorld {
         }
         handle.storage_faults.inject_silent_page_bitflips(count);
         Ok(())
+    }
+
+    /// Arms a message-type-selective [`LinkFilter`] on `host` (e.g. dropping or stalling
+    /// `app.subscribe` push notifications while letting other RPCs flow normally).
+    pub fn arm_link_filter(&mut self, host: &str, filter: LinkFilter) {
+        let target = host.to_owned();
+        self.faults
+            .stream_fault_policy()
+            .arm_link_filter(target.clone(), filter.clone());
+        self.faults.mark_host_faulted(&target);
+        self.faults.bump_fault_count();
+        self.trace.record_actor(
+            self.step_count(),
+            self.elapsed_ms(),
+            &target,
+            "fault.link_filter",
+            format!("{filter:?}"),
+        );
+    }
+
+    /// Arms a bounded in-flight byte capacity (`path_maximum_capacity`) on `host`.
+    pub fn arm_path_capacity(&mut self, host: &str, max_bytes: u64) {
+        let target = host.to_owned();
+        self.faults
+            .stream_fault_policy()
+            .arm_path_capacity(target.clone(), max_bytes);
+        self.faults.mark_host_faulted(&target);
+        self.faults.bump_fault_count();
+        self.trace.record_actor(
+            self.step_count(),
+            self.elapsed_ms(),
+            &target,
+            "fault.path_capacity",
+            format!("max_bytes={max_bytes}"),
+        );
+    }
+
+    /// Arms bounded deterministic probabilistic continuous background storage grey-faults
+    /// (`SlowIo` / `Busy` / `FsyncError`) on `host` so concurrent ACP/scheduler/sync/client
+    /// writes experience realistic background storage degradation without starving liveness.
+    pub fn arm_background_storage_faults(
+        &mut self,
+        host: &str,
+        cfg: BackgroundStorageFaultConfig,
+    ) -> Result<()> {
+        let resolved = self.resolve_server_name(host).to_owned();
+        let handle = self
+            .servers
+            .get(&resolved)
+            .with_context(|| format!("Unknown server host '{host}'"))?;
+        Self::install_storage_grey_fault_observer(&handle.storage_faults);
+        handle
+            .storage_faults
+            .set_background_fault_observer(Some(Arc::new(|_kind| {
+                crate::trace::record_coverage_hit("fault.storage_background_grey_fired");
+                crate::trace::record_fault_fired("fault.storage_background_grey");
+            })));
+        let total_weight = cfg
+            .weight_slow_io
+            .saturating_add(cfg.weight_busy)
+            .saturating_add(cfg.weight_fsync_error);
+        if cfg.rate_ppm > 0 && cfg.max_fires > 0 && total_weight > 0 {
+            crate::trace::record_fault_armed("fault.storage_background_grey");
+        }
+        handle.storage_faults.arm_background_faults(cfg);
+        self.trace.record_actor(
+            self.step_count(),
+            self.elapsed_ms(),
+            &resolved,
+            "fault.bg_storage",
+            format!(
+                "rate_ppm={} max_fires={} weights=({},{},{})",
+                cfg.rate_ppm,
+                cfg.max_fires,
+                cfg.weight_slow_io,
+                cfg.weight_busy,
+                cfg.weight_fsync_error
+            ),
+        );
+        Ok(())
+    }
+
+    /// Disarms continuous background storage grey-faults on `host`.
+    pub fn clear_background_storage_faults(&mut self, host: &str) {
+        let resolved = self.resolve_server_name(host).to_owned();
+        if let Some(handle) = self.servers.get(&resolved) {
+            handle.storage_faults.clear_background_faults();
+        }
     }
 
     /// Clears all pending storage faults across every simulated server host.

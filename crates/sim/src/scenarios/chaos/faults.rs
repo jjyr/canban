@@ -13,12 +13,13 @@ use super::{
 use crate::{
     fault_scope::FaultScope,
     herdr::RunFault,
-    net::StreamFaultConfig,
+    net::{LinkFilter, StreamFaultConfig},
     oracle::InvariantOracle,
     world::{PRIMARY_CLIENT, SIM_PORT, SimWorld, StorageFaultKind, WalTruncateMode},
 };
 use anyhow::{Context, Result, ensure};
 use canban_pty::PtyBackend as _;
+use canban_storage::BackgroundStorageFaultConfig;
 use canban_types::{
     FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE, FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB,
     FP_HERDR_AFTER_SEND_BEFORE_DB, FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB,
@@ -808,7 +809,7 @@ impl ChaosRunner<'_> {
 
                     if can_drive_live {
                         match kind % 7 {
-                            0 | 6 => {
+                            0 => {
                                 // Verify the remote yamux stream is genuinely live before arming
                                 // 1-byte framing chunking so we never arm on a stale half-open link.
                                 let stream_live = world
@@ -869,6 +870,108 @@ impl ChaosRunner<'_> {
                                     {
                                         crate::trace::record_fault_fired("net.stream_chunk");
                                         world.hit("chaos.faulty_stream_chunk");
+                                    }
+                                }
+                            }
+                            6 => {
+                                // Message-type-selective `LinkFilter` (drop `app.subscribe` push
+                                // frames while RPCs succeed) OR bounded `path_maximum_capacity`
+                                // overflow drop under burst payload.
+                                let stream_live = world
+                                    .client_call(
+                                        "card.list",
+                                        json!({ "project_id": target_pid, "limit": 1 }),
+                                        Some(&target_pid),
+                                    )
+                                    .is_ok();
+                                if stream_live {
+                                    let run_link_filter = crate::trace::coverage_hit_count(
+                                        "fault.link_filter_applied",
+                                    ) == 0
+                                        || (*tag % 2 == 0
+                                            && crate::trace::coverage_hit_count(
+                                                "fault.path_capacity_drop",
+                                            ) > 0);
+                                    if run_link_filter {
+                                        let before =
+                                            world.stream_fault_policy().link_filter_events();
+                                        world.arm_link_filter(
+                                            &target,
+                                            LinkFilter::DropSubscribePush {
+                                                drop_heartbeats: false,
+                                                max_drops: Some(2),
+                                                per_connection_once: false,
+                                            },
+                                        );
+                                        if let Some(srv) = world.server(&target) {
+                                            srv.emit_state_push_for_sim("application", false);
+                                        }
+                                        // Normal RPC on a separate yamux stream flows normally.
+                                        let _ = self.check_chaos_err(
+                                            world.client_call(
+                                                "card.list",
+                                                json!({ "project_id": target_pid, "limit": 3 }),
+                                                Some(&target_pid),
+                                            ),
+                                            world,
+                                            ChaosErrCheck {
+                                                op: "stream_fault.link_filter_rpc",
+                                                domain: ChaosOpDomain::StreamProbe,
+                                                client_id: Some(PRIMARY_CLIENT),
+                                                target_host: Some(&target),
+                                                extra: ChaosActiveFaults::transport(),
+                                            },
+                                        )?;
+                                        world.advance(Duration::from_millis(150))?;
+                                        world.stream_fault_policy().clear_for_host(&target);
+                                        if world.stream_fault_policy().link_filter_events() > before
+                                        {
+                                            world.hit("chaos.link_filter_applied");
+                                        }
+                                    } else {
+                                        let before =
+                                            world.stream_fault_policy().path_capacity_drop_events();
+                                        world.arm_path_capacity(&target, 512);
+                                        let mut burst = String::with_capacity(2048);
+                                        for i in 0u64..32 {
+                                            let mix = seed
+                                                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                                .wrapping_add(u64::from(*tag))
+                                                .wrapping_add(
+                                                    i.wrapping_mul(0xBF58_476D_1CE4_E5B9),
+                                                );
+                                            burst.push_str(&format!(
+                                                "cap-{tag:04}-{i:02}-{mix:016x}-{:016x}\n",
+                                                mix.rotate_left(19)
+                                            ));
+                                        }
+                                        let draft_id = format!("new-card:chaos-cap-{seed}-{tag}");
+                                        let _ = self.check_chaos_err(
+                                            world.client_call(
+                                                "draft.save",
+                                                json!({
+                                                    "host_id": target,
+                                                    "id": draft_id,
+                                                    "revision": 0,
+                                                    "data": { "body": burst },
+                                                }),
+                                                Some(&target_pid),
+                                            ),
+                                            world,
+                                            ChaosErrCheck {
+                                                op: "stream_fault.path_capacity",
+                                                domain: ChaosOpDomain::StreamProbe,
+                                                client_id: Some(PRIMARY_CLIENT),
+                                                target_host: Some(&target),
+                                                extra: ChaosActiveFaults::transport(),
+                                            },
+                                        )?;
+                                        world.stream_fault_policy().clear_for_host(&target);
+                                        if world.stream_fault_policy().path_capacity_drop_events()
+                                            > before
+                                        {
+                                            world.hit("chaos.path_capacity_drop");
+                                        }
                                     }
                                 }
                             }
@@ -1332,6 +1435,60 @@ impl ChaosRunner<'_> {
                                 }
                             }
                         }
+
+                        // Arm bounded deterministic probabilistic continuous background storage
+                        // grey-faults on `srv_name` so subsequent concurrent ACP/scheduler/sync/
+                        // client writes experience asynchronous background degradation without
+                        // starving liveness.
+                        if *tag % 3 == 0 {
+                            let _ = world.arm_background_storage_faults(
+                                &srv_name,
+                                BackgroundStorageFaultConfig {
+                                    seed: seed
+                                        ^ u64::from(*tag).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+                                    rate_ppm: 1_000_000,
+                                    max_fires: 1,
+                                    slow_io_delay_ms: 15,
+                                    weight_slow_io: 30,
+                                    weight_busy: 45,
+                                    weight_fsync_error: 25,
+                                },
+                            );
+                            let bg_draft_id = format!("new-card:chaos-bg-sf-{seed}-{tag}");
+                            let _ = self.check_chaos_err(
+                                world.client_call(
+                                    "draft.save",
+                                    json!({
+                                        "host_id": host,
+                                        "id": bg_draft_id,
+                                        "revision": 0,
+                                        "data": { "body": format!("bg-sf-{tag}") },
+                                    }),
+                                    Some(&pid),
+                                ),
+                                world,
+                                ChaosErrCheck {
+                                    op: "storage_fault.bg_probe",
+                                    domain: ChaosOpDomain::StorageProbe,
+                                    client_id: Some(PRIMARY_CLIENT),
+                                    target_host: Some(&host),
+                                    extra: ChaosActiveFaults::storage(),
+                                },
+                            )?;
+                            world.clear_background_storage_faults(&srv_name);
+                        }
+                        let _ = world.arm_background_storage_faults(
+                            &srv_name,
+                            BackgroundStorageFaultConfig {
+                                seed: seed ^ u64::from(*tag).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                                rate_ppm: 350_000,
+                                max_fires: 4,
+                                slow_io_delay_ms: 15,
+                                weight_slow_io: 100,
+                                weight_busy: 0,
+                                weight_fsync_error: 0,
+                            },
+                        );
                     }
                 }
             }
@@ -2701,6 +2858,39 @@ impl ChaosRunner<'_> {
             })?;
         }
 
+        // Ensure every surviving healthy remote completes a live RPC roundtrip within Phase A1's
+        // dirty-state recovery budget before enforcing Phase A2's strict 10s HOL-blocking budget:
+        // a Turmoil `fail_rate` drop during dirty chaos can leave a half-open client->server TCP
+        // socket whose protocol teardown (`HeartbeatTimeout` / `DEFAULT_RPC_READ_TIMEOUT`) exceeds
+        // 10s while in-memory `is_connected()` still looks healthy.
+        for probe_host in &healthy {
+            let probe_pid = pid_of(probe_host);
+            let probe_start = world.elapsed_ms();
+            let live_res = loop {
+                let res = world.client_call(
+                    "card.list",
+                    json!({ "project_id": probe_pid, "limit": 1 }),
+                    Some(&probe_pid),
+                );
+                if res.is_ok()
+                    || world.elapsed_ms().saturating_sub(probe_start) >= 3 * RPC_READ_TIMEOUT_MS
+                {
+                    break res;
+                }
+                world.advance(Duration::from_millis(500))?;
+            };
+            live_res.with_context(|| {
+                format!(
+                    "DIRTY PARTIAL-CORE LIVENESS VIOLATION: healthy host `{probe_host}` failed live RPC readiness probe while `{dead}` is permanently {mode_name}\n{}",
+                    world.cluster_recoverable_diagnostics(
+                        &healthy_hosts,
+                        &faulted_hosts,
+                        phase_a_start
+                    )
+                )
+            })?;
+        }
+
         // 2. Sustain concurrent healthy-host reads and writes while `dead` remains permanently
         //    faulted and an in-flight probe toward `dead` is pending (zero HOL blocking).
         let mut dead_probe = world.client_spawn(
@@ -3130,6 +3320,12 @@ impl ChaosRunner<'_> {
                 world.cluster_recoverable_diagnostics(&all_hosts, &[], phase_b_start)
             )
         })?;
+
+        // Settle harness-driven external actors (cardless scheduled runs, autopilots, and open
+        // permission prompts) on the now-recovered host too so a 1/1 `max_agents` cardless cron
+        // run cannot hold the sole agent slot indefinitely during Phase B outbox drain.
+        self.cleanup_healthy_schedules_and_autopilots(world, "")?;
+        self.resolve_open_permissions_excluding(world, None)?;
 
         self.wait_for_hosts_converged(
             world,

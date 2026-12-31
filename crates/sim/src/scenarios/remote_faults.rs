@@ -2,7 +2,7 @@
 //! one-way splits (after-commit drops), server & client crashes/bounces (`.outbox.json` reload),
 //! 3-way disjoint-field auto-merge, and all conflict resolution actions (`UseMine`, `Retry`, `UseEdited`).
 use crate::{
-    net::{StreamFaultConfig, StreamFaultPolicy},
+    net::{LinkFilter, StreamFaultConfig, StreamFaultPolicy},
     oracle::InvariantOracle,
     scenarios::finalize_digest,
     world::{SimWorldConfig, run_with_world},
@@ -604,6 +604,128 @@ pub fn run(seed: u64) -> Result<u64> {
             "Externally archived card remained active in merged_snapshot after quiescence!"
         );
         ensure!(final_merged.cards.iter().any(|c| c.id == visible_fresh_id));
+
+        // 8. Message-type-selective `LinkFilter`: drop `app.subscribe` push notifications and
+        //    heartbeats on the active connection while letting normal RPCs succeed, then verify
+        //    unassisted keepalive (`HeartbeatTimeout`) -> reconnect -> resync convergence.
+        let lf_before = world.stream_fault_policy().link_filter_events();
+        let hb_before = world.client().heartbeat_timeouts("remote-a");
+        world.arm_link_filter(
+            "remote-a",
+            LinkFilter::DropSubscribePush {
+                drop_heartbeats: true,
+                max_drops: None,
+                per_connection_once: true,
+            },
+        );
+        let lf_rev = world
+            .server("remote-a")
+            .unwrap()
+            .snapshot()?
+            .cards
+            .iter()
+            .find(|c| c.id == fresh_raw_id)
+            .unwrap()
+            .revision;
+        // [B-PEER-FAULT] External server mutation whose `app.subscribe` push frame is dropped.
+        world.server_call(
+            "remote-a",
+            "card.update",
+            json!({
+                "view": "full",
+                "card_id": fresh_raw_id,
+                "revision": lf_rev,
+                "title": "LinkFilter Resync Title",
+                "body": "link-filter-resync-body",
+            }),
+        )?;
+        world.advance(Duration::from_millis(300))?;
+        ensure!(
+            world.stream_fault_policy().link_filter_events() > lf_before,
+            "Expected LinkFilter to drop app.subscribe push frame on remote-a"
+        );
+        // Client merged snapshot must still be stale right after the dropped push notification.
+        let stale_title = world
+            .client_merged_snapshot()?
+            .cards
+            .into_iter()
+            .find(|c| c.id == visible_fresh_id)
+            .map(|c| c.title);
+        ensure!(
+            stale_title.as_deref() != Some("LinkFilter Resync Title"),
+            "Client already saw LinkFilter Resync Title despite dropped app.subscribe push"
+        );
+        // Normal RPCs on separate yamux streams MUST continue succeeding while subscribe pushes drop
+        // (using `timeline.list` on an unrelated card so the RPC hits the wire without refreshing
+        // `app.state` or hydrating `visible_fresh_id` into ReadCache).
+        let rpc_during_filter = world.client_call(
+            "timeline.list",
+            json!({ "card_id": card_id, "tail": true, "limit": 10, "view": "full" }),
+            Some(&project_id),
+        )?;
+        ensure!(
+            rpc_during_filter["events"].is_array(),
+            "Expected timeline.list RPC to succeed while LinkFilter drops app.subscribe pushes, got: {rpc_during_filter}"
+        );
+        // Even after a successful RPC on the same multiplexed TCP connection, merged snapshot
+        // remains stale until HeartbeatTimeout detects the dead push stream and resyncs.
+        let still_stale_title = world
+            .client_merged_snapshot()?
+            .cards
+            .into_iter()
+            .find(|c| c.id == visible_fresh_id)
+            .map(|c| c.title);
+        ensure!(
+            still_stale_title.as_deref() != Some("LinkFilter Resync Title"),
+            "Client saw LinkFilter Resync Title before HeartbeatTimeout resync"
+        );
+        // Wait UNASSISTED for HeartbeatTimeout (45s virtual time) -> reconnect -> resync!
+        world.wait_until(70_000, |w| {
+            let merged = w.client_merged_snapshot()?;
+            Ok(merged
+                .cards
+                .iter()
+                .any(|c| c.id == visible_fresh_id && c.title == "LinkFilter Resync Title"))
+        })?;
+        ensure!(
+            world.client().heartbeat_timeouts("remote-a") > hb_before,
+            "Expected client HeartbeatTimeout to trigger unassisted resync after LinkFilter push drop"
+        );
+        world.stream_fault_policy().clear_for_host("remote-a");
+        world.heal_and_quiesce(20_000)?;
+        oracle.check_quiescent_invariants(world)?;
+        world.hit("remote_faults.link_filter_push_resync");
+
+        // 9. Bounded `path_maximum_capacity` overflow drop under burst payload + clean recovery.
+        let cap_before = world.stream_fault_policy().path_capacity_drop_events();
+        world.arm_path_capacity("remote-a", 512);
+        let mut burst_body = String::with_capacity(2048);
+        for i in 0u64..32 {
+            let mix = seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(i.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            burst_body.push_str(&format!(
+                "cap-{i:02}-{mix:016x}-{:016x}\n",
+                mix.rotate_left(17)
+            ));
+        }
+        let _ = world.client_call(
+            "card.create",
+            json!({
+                "project_id": project_id,
+                "title": "Path Capacity Burst Card",
+                "body": burst_body,
+            }),
+            Some(&project_id),
+        );
+        ensure!(
+            world.stream_fault_policy().path_capacity_drop_events() > cap_before,
+            "Expected path_maximum_capacity overflow drop to fire under 2 KiB burst payload"
+        );
+        world.stream_fault_policy().clear_for_host("remote-a");
+        world.heal_and_quiesce(20_000)?;
+        oracle.check_quiescent_invariants(world)?;
+        world.hit("remote_faults.path_capacity_recovery");
 
         Ok(finalize_digest(world))
     })
