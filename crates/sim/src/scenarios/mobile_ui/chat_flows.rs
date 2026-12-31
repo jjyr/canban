@@ -2893,12 +2893,12 @@ fn verify_mobile_reopen_truncated_incremental_catchup(
     let msg3 = make_msg(
         3,
         ChatSenderKind::User,
-        format!("{} Turn 2 prompt after background", "B".repeat(160_000)),
+        format!("Turn 2 prompt after background\n{}", "B".repeat(160_000)),
     );
     let msg4 = make_msg(
         4,
         ChatSenderKind::Bot,
-        format!("{} Turn 2 reply after background", "C".repeat(160_000)),
+        format!("Turn 2 reply after background\n{}", "C".repeat(160_000)),
     );
     let server_msgs = [msg1.clone(), msg2.clone(), msg3, msg4];
     let cached_msgs = vec![msg1, msg2];
