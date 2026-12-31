@@ -17,8 +17,10 @@ fn prompt_snippet_from_row(row: &Row<'_>) -> rusqlite::Result<PromptSnippet> {
     let pinned_i: i64 = row.get(5)?;
     let sort_order: i64 = row.get(6)?;
     let revision: i64 = row.get(7)?;
-    let created_at: i64 = row.get(8)?;
-    let updated_at: i64 = row.get(9)?;
+    let use_count: i64 = row.get(8)?;
+    let last_used_at: i64 = row.get(9)?;
+    let created_at: i64 = row.get(10)?;
+    let updated_at: i64 = row.get(11)?;
     Ok(PromptSnippet {
         id: row.get(0)?,
         scope: PromptSnippetScope::parse(&scope_raw).unwrap_or(PromptSnippetScope::Global),
@@ -28,6 +30,8 @@ fn prompt_snippet_from_row(row: &Row<'_>) -> rusqlite::Result<PromptSnippet> {
         pinned: pinned_i != 0,
         sort_order,
         revision: revision.max(1) as u64,
+        use_count: use_count.max(0) as u64,
+        last_used_at: last_used_at.max(0) as u64,
         created_at: created_at.max(0) as u64,
         updated_at: updated_at.max(0) as u64,
     })
@@ -36,7 +40,7 @@ fn prompt_snippet_from_row(row: &Row<'_>) -> rusqlite::Result<PromptSnippet> {
 impl Db<'_> {
     pub fn list_prompt_snippets(&self, limit: usize) -> Result<Vec<PromptSnippet>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, scope, project_id, title, body, pinned, sort_order, revision, created_at, updated_at \
+            "SELECT id, scope, project_id, title, body, pinned, sort_order, revision, use_count, last_used_at, created_at, updated_at \
              FROM prompt_snippets \
              ORDER BY pinned DESC, sort_order ASC, updated_at DESC, id ASC \
              LIMIT ?1",
@@ -98,7 +102,7 @@ impl Db<'_> {
     pub fn get_prompt_snippet(&self, id: &str) -> Result<Option<PromptSnippet>> {
         self.conn
             .query_row(
-                "SELECT id, scope, project_id, title, body, pinned, sort_order, revision, created_at, updated_at \
+                "SELECT id, scope, project_id, title, body, pinned, sort_order, revision, use_count, last_used_at, created_at, updated_at \
                  FROM prompt_snippets WHERE id = ?1",
                 [id],
                 prompt_snippet_from_row,
@@ -109,8 +113,8 @@ impl Db<'_> {
 
     pub fn insert_prompt_snippet(&self, snippet: &PromptSnippet) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO prompt_snippets(id, scope, project_id, title, body, pinned, sort_order, revision, created_at, updated_at) \
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO prompt_snippets(id, scope, project_id, title, body, pinned, sort_order, revision, use_count, last_used_at, created_at, updated_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 snippet.id,
                 snippet.scope.as_str(),
@@ -120,6 +124,8 @@ impl Db<'_> {
                 if snippet.pinned { 1_i64 } else { 0_i64 },
                 snippet.sort_order,
                 snippet.revision.max(1) as i64,
+                snippet.use_count as i64,
+                snippet.last_used_at as i64,
                 snippet.created_at as i64,
                 snippet.updated_at as i64,
             ],
@@ -144,6 +150,18 @@ impl Db<'_> {
                 snippet.revision.max(1) as i64,
                 snippet.updated_at as i64,
             ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Increments `use_count` and advances `last_used_at` without bumping `revision` or `updated_at`
+    /// so usage telemetry never triggers optimistic-concurrency conflicts with concurrent edits.
+    pub fn record_prompt_snippet_use(&self, id: &str, now_ms: u64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE prompt_snippets \
+             SET use_count = use_count + 1, last_used_at = MAX(last_used_at, ?2) \
+             WHERE id = ?1",
+            params![id, now_ms as i64],
         )?;
         Ok(changed > 0)
     }

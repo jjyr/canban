@@ -749,6 +749,41 @@ impl AppServer {
         }))
     }
 
+    pub(super) fn chat_user_prompts_list_rpc(&self, p: Value) -> Result<Value> {
+        let project_id = p
+            .get("project_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "__global");
+        let limit = p
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(canban_types::DEFAULT_USER_PROMPTS_LIMIT)
+            .clamp(1, canban_types::MAX_USER_PROMPTS_LIMIT);
+        let max_chars = p
+            .get("max_chars_per_prompt")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(canban_types::DEFAULT_USER_PROMPT_MAX_CHARS)
+            .clamp(32, canban_types::MAX_USER_PROMPT_MAX_CHARS);
+        let max_bytes = p
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(canban_types::MAX_USER_PROMPTS_TOTAL_BYTES)
+            .clamp(1024, canban_types::MAX_USER_PROMPTS_TOTAL_BYTES);
+        let store = self.store.lock().unwrap();
+        let page = store
+            .db()
+            .list_recent_user_prompts(project_id, limit, max_chars, max_bytes)?;
+        Ok(json!({
+            "prompts": page.prompts,
+            "has_more": page.has_more,
+            "truncated_by_bytes": page.truncated_by_bytes,
+        }))
+    }
+
     pub(super) fn chat_session_usage_rpc(&self, p: Value) -> Result<Value> {
         let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?);
         let store = self.store.lock().unwrap();

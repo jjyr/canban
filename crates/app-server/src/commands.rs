@@ -1601,6 +1601,7 @@ impl AppServer {
             "chat.thread.delete" => self.chat_thread_delete_rpc(p),
             "chat.threads.list" => self.chat_threads_list_rpc(p),
             "chat.messages.list" => self.chat_messages_list_rpc(p),
+            "chat.user_prompts.list" => self.chat_user_prompts_list_rpc(p),
             "chat.session_usage" => self.chat_session_usage_rpc(p),
             "chat.send" => self.chat_send_rpc(p),
             "chat.steer" => self.chat_steer_rpc(p),

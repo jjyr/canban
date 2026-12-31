@@ -2943,6 +2943,34 @@ impl<'a> ChaosRunner<'a> {
                         world.hit("chaos.snippet.delete");
                     }
                 }
+                if *kind % 5 == 0
+                    && let Some(prompts_val) = self.check_chaos_err(
+                        world.client_call(
+                            "chat.user_prompts.list",
+                            json!({
+                                "project_id": pid,
+                                "limit": 25,
+                                "max_chars_per_prompt": 120,
+                            }),
+                            Some(&pid),
+                        ),
+                        world,
+                        ChaosErrCheck {
+                            op: "chat.user_prompts.list",
+                            domain: ChaosOpDomain::PromptSnippet,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&host),
+                            extra: ChaosActiveFaults::default(),
+                        },
+                    )?
+                {
+                    let count = prompts_val["prompts"].as_array().map_or(0, Vec::len);
+                    ensure!(
+                        count <= canban_types::MAX_USER_PROMPTS_LIMIT,
+                        "chat.user_prompts.list exceeded MAX_USER_PROMPTS_LIMIT: {count}"
+                    );
+                    world.hit("chaos.chat.user_prompts.list");
+                }
             }
             ChaosOp::WorkflowQueueTriggerOp {
                 kind,

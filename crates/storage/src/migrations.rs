@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 43;
+pub const CURRENT: u32 = 44;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -188,6 +188,11 @@ const STEPS: &[Migration] = &[
         version: 43,
         up: project_autopilots_up,
         down: project_autopilots_down,
+    },
+    Migration {
+        version: 44,
+        up: starter_prompt_snippet_up,
+        down: starter_prompt_snippet_down,
     },
 ];
 
@@ -1683,6 +1688,47 @@ fn project_autopilots_up(tx: &Transaction<'_>) -> Result<()> {
 
 fn project_autopilots_down(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("DROP TABLE IF EXISTS project_autopilots;")?;
+    Ok(())
+}
+
+fn starter_prompt_snippet_up(tx: &Transaction<'_>) -> Result<()> {
+    if !has_column(tx, "prompt_snippets", "use_count")? {
+        tx.execute(
+            "ALTER TABLE prompt_snippets ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !has_column(tx, "prompt_snippets", "last_used_at")? {
+        tx.execute(
+            "ALTER TABLE prompt_snippets ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO prompt_snippets(\
+            id, scope, project_id, title, body, pinned, sort_order, revision, use_count, last_used_at, created_at, updated_at\
+         ) VALUES (?1, 'global', NULL, ?2, ?3, 0, ?4, 1, 0, 0, 0, 0)",
+        params![
+            canban_types::STARTER_MINE_HISTORY_SNIPPET_ID,
+            canban_types::STARTER_MINE_HISTORY_SNIPPET_TITLE,
+            canban_types::STARTER_MINE_HISTORY_SNIPPET_BODY,
+            canban_types::STARTER_MINE_HISTORY_SNIPPET_SORT_ORDER,
+        ],
+    )?;
+    Ok(())
+}
+
+fn starter_prompt_snippet_down(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "DELETE FROM prompt_snippets WHERE id = ?1 AND revision = 1",
+        params![canban_types::STARTER_MINE_HISTORY_SNIPPET_ID],
+    )?;
+    if has_column(tx, "prompt_snippets", "last_used_at")? {
+        tx.execute("ALTER TABLE prompt_snippets DROP COLUMN last_used_at", [])?;
+    }
+    if has_column(tx, "prompt_snippets", "use_count")? {
+        tx.execute("ALTER TABLE prompt_snippets DROP COLUMN use_count", [])?;
+    }
     Ok(())
 }
 

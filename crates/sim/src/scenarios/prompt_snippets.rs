@@ -10,15 +10,25 @@
 //! `snippet_preview`, `SnapshotProjection` optimistic overlay & rollback).
 
 use anyhow::{Context, Result, anyhow, ensure};
+use canban_bots::{
+    ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ThreadOwner,
+};
+use canban_mcp::{
+    JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, JsonRpcResponse, McpActorKind, McpSourceTrust,
+    McpTokenClaims,
+};
 use canban_storage::snippets::{MAX_PROMPT_SNIPPETS_TOTAL_BYTES, prompt_snippet_bytes};
-use canban_types::{PromptSnippet, PromptSnippetScope};
+use canban_types::{
+    GLOBAL_PROJECT_ID, PromptSnippet, PromptSnippetScope, RecentUserPrompt,
+    STARTER_MINE_HISTORY_SNIPPET_ID, STARTER_MINE_HISTORY_SNIPPET_SORT_ORDER,
+};
 use canban_ui::{
     presenter::submission::{InFlightMutationKind, SnapshotProjection},
     snippets::{
         MAX_PINNED_CHIPS, pinned_chips_for_context, snippet_preview, visible_snippets_for_context,
     },
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     oracle::InvariantOracle,
@@ -29,14 +39,42 @@ use crate::{
 
 pub const PROMPT_SNIPPETS_REQUIRED_COVERAGE: &[&str] = &[
     "prompt_snippets.migration_v41_roundtrip_verified",
+    "prompt_snippets.starter_seed_and_dedup_verified",
     "prompt_snippets.crud_and_idempotency_verified",
     "prompt_snippets.revision_conflict_rejected",
     "prompt_snippets.restart_persistence_verified",
     "prompt_snippets.project_delete_cascade_verified",
     "prompt_snippets.multihost_routing_and_convergence_verified",
     "prompt_snippets.ui_projection_and_optimistic_verified",
+    "prompt_snippets.frequency_autofill_verified",
+    "prompt_snippets.user_prompts_rpc_and_mcp_verified",
+    "prompt_snippets.mcp_snippet_tools_verified",
     "prompt_snippets.aggregate_byte_cap_enforced",
 ];
+
+fn mcp_tool_req(id: i64, name: &str, arguments: Value) -> JsonRpcRequest {
+    JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: Some(JsonRpcId::Number(id)),
+        method: "tools/call".into(),
+        params: json!({
+            "name": name,
+            "arguments": arguments,
+        }),
+    }
+}
+
+fn parse_mcp_json(resp: &JsonRpcResponse) -> Result<Value> {
+    if let Some(err) = &resp.error {
+        anyhow::bail!("MCP error {}: {}", err.code, err.message);
+    }
+    let text = resp
+        .result
+        .as_ref()
+        .and_then(|r| r["content"][0]["text"].as_str())
+        .context("missing MCP text content")?;
+    serde_json::from_str(text).context("parse MCP JSON response")
+}
 
 fn verify_sqlite_v41_migration() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -63,6 +101,30 @@ fn verify_sqlite_v41_migration() -> Result<()> {
             exists_after == 1,
             "v41 upgrade must recreate prompt_snippets"
         );
+        canban_storage::migrations::apply(&mut conn, 44)?;
+        let starter_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM prompt_snippets WHERE id = ?1 AND pinned = 0 AND sort_order = ?2",
+            rusqlite::params![
+                STARTER_MINE_HISTORY_SNIPPET_ID,
+                STARTER_MINE_HISTORY_SNIPPET_SORT_ORDER
+            ],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            starter_count == 1,
+            "v44 upgrade must idempotently seed starter snippet"
+        );
+        canban_storage::migrations::apply(&mut conn, 43)?;
+        let starter_after_down: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM prompt_snippets WHERE id = ?1",
+            [STARTER_MINE_HISTORY_SNIPPET_ID],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            starter_after_down == 0,
+            "v43 downgrade must remove unmodified starter snippet"
+        );
+        canban_storage::migrations::apply(&mut conn, 44)?;
     }
     Ok(())
 }
@@ -244,20 +306,42 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 4. Verify Snapshot::strip_for_mobile retains prompt_snippets + remote host reboot persistence.
         // [B-ORACLE] Read authoritative local server snapshot for strip_for_mobile check.
+        // Fresh v44 DB starts with the seeded starter snippet plus g1 and p1 (total = 3).
         let pre_snap = world.server("local").context("local server")?.snapshot()?;
-        ensure!(pre_snap.prompt_snippets.len() == 2);
+        ensure!(pre_snap.prompt_snippets.len() == 3);
+        ensure!(
+            pre_snap
+                .prompt_snippets
+                .iter()
+                .any(|s| s.id == STARTER_MINE_HISTORY_SNIPPET_ID
+                    && s.title == canban_types::STARTER_MINE_HISTORY_SNIPPET_TITLE
+                    && !s.pinned
+                    && s.sort_order == STARTER_MINE_HISTORY_SNIPPET_SORT_ORDER),
+            "fresh v44 server must contain seeded starter snippet ('Recommend snippets') with pinned=false and sort_order=1000"
+        );
         let mut mobile_snap = pre_snap.clone();
         mobile_snap.strip_for_mobile();
         ensure!(
-            mobile_snap.prompt_snippets.len() == 2,
+            mobile_snap.prompt_snippets.len() == 3,
             "strip_for_mobile must preserve prompt_snippets for Mobile WebUI"
         );
 
         // 5. Multi-host routing & convergence + remote host reboot persistence:
         //    - Global snippet created while viewing remote project MUST route to "local".
         //    - Project snippet created for remote project routes to "remote-a" and survives reboot.
+        //    - Multi-host Snapshot merge must deduplicate the seeded starter snippet across hosts.
         world.advance(std::time::Duration::from_millis(800))?;
         let merged_before = world.client_merged_snapshot_exec()?;
+        let starter_merged_count = merged_before
+            .prompt_snippets
+            .iter()
+            .filter(|s| s.id.ends_with(STARTER_MINE_HISTORY_SNIPPET_ID))
+            .count();
+        ensure!(
+            starter_merged_count == 1,
+            "multi-host merged snapshot must deduplicate starter snippet across hosts (got {starter_merged_count})"
+        );
+        world.hit("prompt_snippets.starter_seed_and_dedup_verified");
         let remote_proj_in_client = merged_before
             .projects
             .iter()
@@ -372,7 +456,13 @@ pub fn run(seed: u64) -> Result<u64> {
         let (proj_list, glob_list) =
             visible_snippets_for_context(&local_snap.prompt_snippets, Some(&local_proj), "");
         ensure!(proj_list.len() == 1 && proj_list[0].id == p1.id);
-        ensure!(glob_list.len() == 2);
+        ensure!(glob_list.len() == 3);
+        ensure!(
+            glob_list
+                .last()
+                .is_some_and(|s| s.id == STARTER_MINE_HISTORY_SNIPPET_ID),
+            "starter snippet (sort_order=1000) must sort after user-created snippets (sort_order=0)"
+        );
 
         let chips = pinned_chips_for_context(
             &local_snap.prompt_snippets,
@@ -424,6 +514,379 @@ pub fn run(seed: u64) -> Result<u64> {
             "failed optimistic snippet update must roll back cleanly"
         );
         world.hit("prompt_snippets.ui_projection_and_optimistic_verified");
+
+        // 6b. Verify `snippet.record_use` increments `use_count` without bumping `revision`,
+        //     auto-fills empty Composer chip slots once `use_count >= 2`, and excludes the
+        //     starter snippet (`Recommend snippets`) from auto-fill even when used repeatedly.
+        let use_starter_res = world.client_call(
+            "snippet.record_use",
+            json!({ "id": STARTER_MINE_HISTORY_SNIPPET_ID }),
+            None,
+        )?;
+        ensure!(use_starter_res["recorded"] == json!(true));
+        world.client_call(
+            "snippet.record_use",
+            json!({ "id": STARTER_MINE_HISTORY_SNIPPET_ID }),
+            None,
+        )?;
+        world.client_call(
+            "snippet.record_use",
+            json!({ "id": STARTER_MINE_HISTORY_SNIPPET_ID }),
+            None,
+        )?;
+        // First use of `routed_global_snip` (use_count = 1 < 2): must NOT auto-fill yet.
+        let use1_res = world.client_call(
+            "snippet.record_use",
+            json!({ "id": routed_global_snip.id }),
+            None,
+        )?;
+        let use1_snip: PromptSnippet = serde_json::from_value(use1_res["snippet"].clone())?;
+        ensure!(
+            use1_snip.use_count == 1 && use1_snip.revision == routed_global_snip.revision,
+            "snippet.record_use must increment use_count without bumping revision"
+        );
+        let snap_after_use1 = world.server("local").context("local")?.snapshot()?;
+        let chips_after_use1 = pinned_chips_for_context(
+            &snap_after_use1.prompt_snippets,
+            Some(&local_proj),
+            MAX_PINNED_CHIPS,
+        );
+        ensure!(
+            chips_after_use1.len() == 2
+                && !chips_after_use1
+                    .iter()
+                    .any(|s| s.id == STARTER_MINE_HISTORY_SNIPPET_ID),
+            "starter snippet and use_count=1 snippet must not auto-fill composer chips"
+        );
+        // Second use of `routed_global_snip` (use_count = 2 >= AUTO_CHIP_MIN_USE_COUNT):
+        // must auto-fill the 3rd slot right behind the 2 pinned chips (p1, g1).
+        world.advance(std::time::Duration::from_millis(50))?;
+        let use2_res = world.client_call(
+            "snippet.record_use",
+            json!({ "id": routed_global_snip.id }),
+            None,
+        )?;
+        let use2_snip: PromptSnippet = serde_json::from_value(use2_res["snippet"].clone())?;
+        ensure!(
+            use2_snip.use_count == 2
+                && use2_snip.last_used_at >= use1_snip.last_used_at
+                && use2_snip.revision == routed_global_snip.revision,
+            "second snippet.record_use must reach use_count=2 without bumping revision"
+        );
+        let snap_after_use2 = world.server("local").context("local")?.snapshot()?;
+        let chips_after_use2 = pinned_chips_for_context(
+            &snap_after_use2.prompt_snippets,
+            Some(&local_proj),
+            MAX_PINNED_CHIPS,
+        );
+        ensure!(
+            chips_after_use2.len() == 3
+                && chips_after_use2[0].id == p1.id
+                && chips_after_use2[1].id == g1.id
+                && chips_after_use2[2].id == routed_global_snip.id
+                && !chips_after_use2[2].pinned,
+            "frequent unpinned snippet (use_count=2) must auto-fill 3rd composer chip slot behind pinned chips"
+        );
+        world.hit("prompt_snippets.frequency_autofill_verified");
+
+        // 7a. Verify `chat.user_prompts.list` RPC and MCP tools (`canban_list_user_prompts`,
+        //     `canban_list_snippets`, `canban_create_snippet`, `canban_update_snippet`), plus
+        //     starter snippet deletion staying deleted across host reboot.
+        {
+            let srv = world.server("local").context("local")?;
+            let now = srv.now_ms();
+            let proj_tid = format!("thread:conv:{local_proj}-eval");
+            let glob_tid = "thread:conv:global-eval".to_owned();
+            {
+                let store = canban_storage::Store::open(&world.servers["local-server"].home)?;
+                let db = store.db();
+                db.save_chat_thread(&ChatThread {
+                    id: proj_tid.clone(),
+                    owner: ThreadOwner::conversation(
+                        format!("conv-{local_proj}-eval"),
+                        local_proj.clone(),
+                    ),
+                    scope_id: Some(local_proj.clone()),
+                    bot_id: None,
+                    title: "Project Eval Thread".into(),
+                    acp_agent: None,
+                    acp_model: None,
+                    reasoning_effort: None,
+                    orchestrator: None,
+                    pinned: false,
+                    archived: false,
+                    created_at: now,
+                    last_message_at: now + 50,
+                    last_sequence: 4,
+                    selected_worktree_path: None,
+                    external_channel: None,
+                })?;
+                db.save_chat_thread(&ChatThread {
+                    id: glob_tid.clone(),
+                    owner: ThreadOwner::conversation("conv-global-eval", GLOBAL_PROJECT_ID),
+                    scope_id: Some(GLOBAL_PROJECT_ID.into()),
+                    bot_id: None,
+                    title: "Global Eval Thread".into(),
+                    acp_agent: None,
+                    acp_model: None,
+                    reasoning_effort: None,
+                    orchestrator: None,
+                    pinned: false,
+                    archived: false,
+                    created_at: now,
+                    last_message_at: now + 60,
+                    last_sequence: 2,
+                    selected_worktree_path: None,
+                    external_channel: None,
+                })?;
+                let mk_msg = |id: &str,
+                              tid: &str,
+                              seq: u64,
+                              kind: ChatSenderKind,
+                              parts: Vec<ChatContentPart>,
+                              ts: u64| ChatMessage {
+                    id: id.into(),
+                    thread_id: tid.into(),
+                    sequence: seq,
+                    sender_kind: kind,
+                    sender_id: "u1".into(),
+                    profile_id: None,
+                    parts,
+                    status: ChatMessageStatus::Completed,
+                    client_request_key: None,
+                    created_at: ts,
+                    updated_at: ts,
+                    external_sender: None,
+                };
+                // Human text message (long enough to test max_chars_per_prompt truncation).
+                db.append_chat_message(&mk_msg(
+                    "umsg-1",
+                    &proj_tid,
+                    1,
+                    ChatSenderKind::User,
+                    vec![ChatContentPart::Text {
+                        text: "Run full APOSD review and check all edge cases before merging to main branch please".into(),
+                    }],
+                    now + 10,
+                ))?;
+                // Bot reply -> MUST be excluded.
+                db.append_chat_message(&mk_msg(
+                    "umsg-2",
+                    &proj_tid,
+                    2,
+                    ChatSenderKind::Bot,
+                    vec![ChatContentPart::Text {
+                        text: "Bot reply noise that must never appear in user prompts".into(),
+                    }],
+                    now + 20,
+                ))?;
+                // User message with ONLY non-text part -> MUST be excluded.
+                db.append_chat_message(&mk_msg(
+                    "umsg-3",
+                    &proj_tid,
+                    3,
+                    ChatSenderKind::User,
+                    vec![ChatContentPart::Thinking {
+                        text: "internal thinking noise".into(),
+                    }],
+                    now + 30,
+                ))?;
+                // Second human text message in project thread.
+                db.append_chat_message(&mk_msg(
+                    "umsg-4",
+                    &proj_tid,
+                    4,
+                    ChatSenderKind::User,
+                    vec![ChatContentPart::Text {
+                        text: "再跑一轮 DST 验证".into(),
+                    }],
+                    now + 40,
+                ))?;
+                // Global human text message.
+                db.append_chat_message(&mk_msg(
+                    "umsg-5",
+                    &glob_tid,
+                    1,
+                    ChatSenderKind::User,
+                    vec![ChatContentPart::Text {
+                        text: "先从第一性原理分析方案".into(),
+                    }],
+                    now + 60,
+                ))?;
+            }
+
+            // Direct RPC: global scan returns 3 human text prompts ordered newest-first.
+            let all_prompts_val = world.client_call(
+                "chat.user_prompts.list",
+                json!({ "limit": 50, "max_chars_per_prompt": 40 }),
+                None,
+            )?;
+            let all_prompts: Vec<RecentUserPrompt> =
+                serde_json::from_value(all_prompts_val["prompts"].clone())?;
+            ensure!(
+                all_prompts.len() == 3,
+                "expected 3 human text prompts, got {}",
+                all_prompts.len()
+            );
+            ensure!(
+                all_prompts[0].project_id.is_none()
+                    && all_prompts[0].text == "先从第一性原理分析方案",
+                "newest prompt must be global user prompt"
+            );
+            ensure!(
+                all_prompts[1].project_id.as_deref() == Some(local_proj.as_str())
+                    && all_prompts[1].text == "再跑一轮 DST 验证",
+                "second prompt must be latest project user prompt"
+            );
+            ensure!(
+                all_prompts[2].text.ends_with('…') && all_prompts[2].text.chars().count() == 41,
+                "long prompt must truncate cleanly to max_chars_per_prompt + ellipsis: {:?}",
+                all_prompts[2].text
+            );
+
+            // Project-scoped RPC returns only the 2 project prompts.
+            let proj_prompts_val = world.client_call(
+                "chat.user_prompts.list",
+                json!({ "project_id": local_proj, "limit": 50 }),
+                Some(&local_proj),
+            )?;
+            let proj_prompts: Vec<RecentUserPrompt> =
+                serde_json::from_value(proj_prompts_val["prompts"].clone())?;
+            ensure!(
+                proj_prompts.len() == 2
+                    && proj_prompts
+                        .iter()
+                        .all(|p| p.project_id.as_deref() == Some(local_proj.as_str())),
+                "project_id filter must return only matching project user prompts"
+            );
+
+            // MCP tools end-to-end via in-process MCP executor.
+            let mcp_token = srv.mcp_registry().issue_token(
+                "sess-snippet-mcp",
+                McpTokenClaims {
+                    actor_kind: McpActorKind::CardAgent,
+                    bot_id: None,
+                    scope_id: Some(local_proj.clone()),
+                    resource_ref: None,
+                    source_trust: McpSourceTrust::TrustedOwner,
+                    enabled_toolsets: vec!["core".into()],
+                    issued_at: srv.now_ms() as i64,
+                    expires_at: None,
+                },
+            )?;
+            let mcp_prompts_resp = srv
+                .mcp_call_in_process(
+                    &mcp_token,
+                    mcp_tool_req(
+                        1,
+                        "canban_list_user_prompts",
+                        json!({ "project_id": local_proj }),
+                    ),
+                )
+                .context("canban_list_user_prompts response")?;
+            let mcp_prompts_val = parse_mcp_json(&mcp_prompts_resp)?;
+            ensure!(
+                mcp_prompts_val["prompts"]
+                    .as_array()
+                    .is_some_and(|a| a.len() == 2),
+                "canban_list_user_prompts must return 2 project prompts"
+            );
+            world.hit("prompt_snippets.user_prompts_rpc_and_mcp_verified");
+
+            // MCP snippet create (defaults pinned=false, infers project_id from claims when scope=project).
+            let mcp_create_resp = srv
+                .mcp_call_in_process(
+                    &mcp_token,
+                    mcp_tool_req(
+                        2,
+                        "canban_create_snippet",
+                        json!({
+                            "scope": "project",
+                            "title": "MCP Mined Snippet",
+                            "body": "Run Canban DST and fix failures.",
+                            "request_key": format!("mcp-snip-idemp-{seed}"),
+                        }),
+                    ),
+                )
+                .context("canban_create_snippet response")?;
+            let mcp_create_val = parse_mcp_json(&mcp_create_resp)?;
+            let mcp_snip: PromptSnippet =
+                serde_json::from_value(mcp_create_val["snippet"].clone())?;
+            ensure!(
+                !mcp_snip.pinned
+                    && mcp_snip.scope == PromptSnippetScope::Project
+                    && mcp_snip.project_id.as_deref() == Some(local_proj.as_str()),
+                "canban_create_snippet must default pinned=false and infer project_id from scope_id"
+            );
+
+            // MCP list snippets filtered by scope=project.
+            let mcp_list_resp = srv
+                .mcp_call_in_process(
+                    &mcp_token,
+                    mcp_tool_req(
+                        3,
+                        "canban_list_snippets",
+                        json!({ "scope": "project", "project_id": local_proj }),
+                    ),
+                )
+                .context("canban_list_snippets response")?;
+            let mcp_list_val = parse_mcp_json(&mcp_list_resp)?;
+            let listed: Vec<PromptSnippet> =
+                serde_json::from_value(mcp_list_val["snippets"].clone())?;
+            ensure!(
+                listed
+                    .iter()
+                    .all(|s| s.scope == PromptSnippetScope::Project)
+                    && listed.iter().any(|s| s.id == mcp_snip.id),
+                "canban_list_snippets scope=project must return project snippets including created one"
+            );
+
+            // MCP update snippet with expected_revision (promote project -> global).
+            let mcp_upd_resp = srv
+                .mcp_call_in_process(
+                    &mcp_token,
+                    mcp_tool_req(
+                        4,
+                        "canban_update_snippet",
+                        json!({
+                            "id": mcp_snip.id,
+                            "scope": "global",
+                            "title": "MCP Mined Snippet Global",
+                            "expected_revision": mcp_snip.revision,
+                        }),
+                    ),
+                )
+                .context("canban_update_snippet response")?;
+            let mcp_upd_val = parse_mcp_json(&mcp_upd_resp)?;
+            let mcp_snip_v2: PromptSnippet =
+                serde_json::from_value(mcp_upd_val["snippet"].clone())?;
+            ensure!(
+                mcp_snip_v2.scope == PromptSnippetScope::Global
+                    && mcp_snip_v2.project_id.is_none()
+                    && mcp_snip_v2.revision == 2,
+                "canban_update_snippet must promote scope to global and increment revision"
+            );
+            // Clean up MCP-created snippet so downstream byte-cap arithmetic stays deterministic.
+            world.client_call("snippet.delete", json!({ "id": mcp_snip.id }), None)?;
+            world.hit("prompt_snippets.mcp_snippet_tools_verified");
+        }
+
+        // Delete the seeded starter snippet on local and reboot local to confirm it never resurrects.
+        world.client_call(
+            "snippet.delete",
+            json!({ "id": STARTER_MINE_HISTORY_SNIPPET_ID }),
+            None,
+        )?;
+        world.reboot_host("local", Default::default())?;
+        world.advance(std::time::Duration::from_millis(800))?;
+        let local_after_starter_del = world.server("local").context("local")?.snapshot()?;
+        ensure!(
+            !local_after_starter_del
+                .prompt_snippets
+                .iter()
+                .any(|s| s.id == STARTER_MINE_HISTORY_SNIPPET_ID),
+            "deleted starter snippet must never resurrect across host restart"
+        );
 
         // 7. Project deletion must cascade-clean project snippets while keeping Global snippets.
         world.client_call(

@@ -33,6 +33,7 @@ impl AppServer {
             "snippet.list" => self.snippet_list_rpc(p),
             "snippet.create" => self.snippet_create_rpc(p),
             "snippet.update" => self.snippet_update_rpc(p),
+            "snippet.record_use" => self.snippet_record_use_rpc(p),
             "snippet.delete" => self.snippet_delete_rpc(p),
             other => bail!("unknown snippet method '{other}'"),
         }
@@ -44,19 +45,29 @@ impl AppServer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let scope_filter = match p["scope"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(
+                PromptSnippetScope::parse(raw)
+                    .ok_or_else(|| anyhow::anyhow!("invalid snippet scope '{raw}'"))?,
+            ),
+            None => None,
+        };
         let snippets = {
             let store = self.store.lock().unwrap();
             let all = store.db().list_prompt_snippets(MAX_PROMPT_SNIPPETS)?;
-            match project_filter.as_deref() {
-                Some(pid) => all
-                    .into_iter()
-                    .filter(|s| {
-                        s.scope == PromptSnippetScope::Global
-                            || s.project_id.as_deref() == Some(pid)
-                    })
-                    .collect::<Vec<_>>(),
-                None => all,
-            }
+            all.into_iter()
+                .filter(|s| {
+                    let scope_ok = scope_filter.is_none_or(|sf| s.scope == sf);
+                    let project_ok = match project_filter.as_deref() {
+                        Some(pid) => {
+                            s.scope == PromptSnippetScope::Global
+                                || s.project_id.as_deref() == Some(pid)
+                        }
+                        None => true,
+                    };
+                    scope_ok && project_ok
+                })
+                .collect::<Vec<_>>()
         };
         Ok(json!({ "snippets": snippets }))
     }
@@ -111,6 +122,8 @@ impl AppServer {
                 pinned,
                 sort_order,
                 revision: 1,
+                use_count: 0,
+                last_used_at: 0,
                 created_at: now,
                 updated_at: now,
             };
@@ -193,6 +206,27 @@ impl AppServer {
             Ok(json!({
                 "snippet": snippet,
                 "revision": snippet.revision,
+            }))
+        })
+    }
+
+    fn snippet_record_use_rpc(&self, p: Value) -> Result<Value> {
+        let id = p["id"]
+            .as_str()
+            .or_else(|| p["snippet_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("snippet id is required"))?
+            .to_owned();
+        let now = self.now_ms();
+
+        self.mutate("snippet.record_use", &p, |db| {
+            let recorded = db.record_prompt_snippet_use(&id, now)?;
+            let snippet = db.get_prompt_snippet(&id)?;
+            Ok(json!({
+                "id": id,
+                "recorded": recorded,
+                "snippet": snippet,
             }))
         })
     }

@@ -504,6 +504,7 @@ impl PostWriteSpec {
             | "chat.thread.update"
             | "chat.mark_read"
             | "snippet.update"
+            | "snippet.record_use"
             | "workflow.queue.cancel" => Self {
                 strategy: PostWriteStrategy::PushOrWake,
                 pre_qualify: &[],
