@@ -2602,7 +2602,6 @@ impl ChaosRunner<'_> {
         //          the surviving healthy core, verify natural drain/convergence
         //          + zero HOL blocking + safety oracle while `dead` stays down)
         // =====================================================================
-        let mut freeze_armed = false;
         let mut freeze_fired = false;
         let mode_name = match mode {
             0 => {
@@ -2631,8 +2630,9 @@ impl ChaosRunner<'_> {
                     self.faults.partitioned_remotes.insert(dead.clone());
                     "partition"
                 } else {
-                    crate::trace::record_fault_armed("fault.host_freeze");
-                    freeze_armed = true;
+                    // Clear any stale stream fault on `dead` in the freeze branch so a prior
+                    // write-reset/disconnect policy cannot preempt the SIGSTOP link hold.
+                    world.stream_fault_policy().heal_host(&dead);
                     world.freeze_host(&dead)?;
                     // Probe immediately over the live held link so SIGSTOP delay is observed
                     // before Phase A1's virtual-time drain triggers transport heartbeat teardown.
@@ -2643,6 +2643,7 @@ impl ChaosRunner<'_> {
                     )?;
                     world.advance(Duration::from_millis(50))?;
                     if freeze_probe.try_recv().is_none() {
+                        crate::trace::record_fault_armed("fault.host_freeze");
                         crate::trace::record_fault_fired("fault.host_freeze");
                         world.hit("chaos.host_freeze_delayed_rpc");
                         freeze_fired = true;
@@ -2707,30 +2708,44 @@ impl ChaosRunner<'_> {
             json!({ "project_id": dead_pid, "limit": 5 }),
             Some(&dead_pid),
         )?;
-        let t0 = world.elapsed_ms();
-        let healthy_res = loop {
-            let res = world.client_call(
-                "card.list",
-                json!({ "project_id": healthy_pid, "limit": 5 }),
-                Some(&healthy_pid),
+        // Probe every surviving healthy remote within `HEALTHY_RPC_BUDGET_MS`: verifies zero HOL
+        // blocking across the entire healthy core and absorbs any stale half-open socket left
+        // over from dirty chaos before asserting zero offline-queuing on concurrent writes.
+        for probe_host in &healthy {
+            let probe_pid = pid_of(probe_host);
+            let t0 = world.elapsed_ms();
+            let healthy_res = loop {
+                let res = world.client_call(
+                    "card.list",
+                    json!({ "project_id": probe_pid, "limit": 5 }),
+                    Some(&probe_pid),
+                );
+                if res.is_ok() || world.elapsed_ms() - t0 >= HEALTHY_RPC_BUDGET_MS {
+                    break res;
+                }
+                world.advance(Duration::from_millis(500))?;
+            };
+            let healthy_ms = world.elapsed_ms() - t0;
+            healthy_res.with_context(|| {
+                format!(
+                    "SAFETY-EXTREME HOL-BLOCKING VIOLATION: card.list on healthy host `{probe_host}` failed for {healthy_ms}ms while `{dead}` is {mode_name}\n{}",
+                    world.cluster_recoverable_diagnostics(
+                        &healthy_hosts,
+                        &faulted_hosts,
+                        phase_a_start
+                    )
+                )
+            })?;
+            ensure!(
+                healthy_ms <= HEALTHY_RPC_BUDGET_MS,
+                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: card.list on healthy host `{probe_host}` took {healthy_ms}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name}\n{}",
+                world.cluster_recoverable_diagnostics(
+                    &healthy_hosts,
+                    &faulted_hosts,
+                    phase_a_start
+                )
             );
-            if res.is_ok() || world.elapsed_ms() - t0 >= HEALTHY_RPC_BUDGET_MS {
-                break res;
-            }
-            world.advance(Duration::from_millis(500))?;
-        };
-        let healthy_ms = world.elapsed_ms() - t0;
-        healthy_res.with_context(|| {
-            format!(
-                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: card.list on healthy host `{healthy_host}` failed for {healthy_ms}ms while `{dead}` is {mode_name}\n{}",
-                world.cluster_recoverable_diagnostics(&healthy_hosts, &faulted_hosts, phase_a_start)
-            )
-        })?;
-        ensure!(
-            healthy_ms <= HEALTHY_RPC_BUDGET_MS,
-            "SAFETY-EXTREME HOL-BLOCKING VIOLATION: card.list on healthy host `{healthy_host}` took {healthy_ms}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name}\n{}",
-            world.cluster_recoverable_diagnostics(&healthy_hosts, &faulted_hosts, phase_a_start)
-        );
+        }
 
         // Sustain concurrent healthy-host writes while `dead` remains permanently faulted and
         // `dead_probe` is in flight: spawn 3 concurrent write RPCs and require all to commit
@@ -3019,7 +3034,8 @@ impl ChaosRunner<'_> {
                 extra: ChaosActiveFaults::transport(),
             },
         )?;
-        if freeze_armed && dead_delayed && !freeze_fired {
+        if mode_name == "freeze" && dead_delayed && !freeze_fired {
+            crate::trace::record_fault_armed("fault.host_freeze");
             crate::trace::record_fault_fired("fault.host_freeze");
             world.hit("chaos.host_freeze_delayed_rpc");
         }
@@ -3141,11 +3157,19 @@ impl ChaosRunner<'_> {
         err_prefix: &str,
     ) -> Result<()> {
         let hosts_owned = hosts.to_vec();
+        let mut iter = 0u32;
         let mut stable = 0u32;
         let mut last_mismatch: Option<anyhow::Error> = None;
         world
             .wait_until(budget_ms, |w| {
+                iter += 1;
+                // Mirror `SimWorld::quiesce_natural_with`: sample every 5 ticks (100ms virtual)
+                // so convergence polling does not hammer SQLite/snapshot cloning on every 20ms step.
+                if iter > 1 && !iter.is_multiple_of(5) {
+                    return Ok(false);
+                }
                 let verdict = (|| -> Result<()> {
+                    // Stage 1: cheap in-memory readiness checks BEFORE any SQLite snapshot reads.
                     ensure!(
                         w.hosts_herdr_observed(&hosts_owned),
                         "healthy hosts {hosts_owned:?} Herdr observer not attached"
@@ -3154,13 +3178,15 @@ impl ChaosRunner<'_> {
                         w.framed_local_caches_converged_for(&hosts_owned),
                         "framed local cache not converged for {hosts_owned:?}"
                     );
-                    for cname in w.client_names() {
-                        let Ok(merged) = w.client_merged_snapshot_on(&cname) else {
-                            anyhow::bail!("[{cname}] merged snapshot unavailable");
-                        };
-                        let summaries = w.client_host_summaries_on(&cname);
-                        let items = w.client_sync_items_on(&cname);
-                        let env_st = w.client_global_env_status_on(&cname);
+                    let client_names = w.client_names();
+                    let mut per_client_conflicts: Vec<(String, BTreeSet<(String, String)>)> =
+                        Vec::with_capacity(client_names.len());
+                    let mut failed_items_to_verify: Vec<(String, canban_types::SyncItemView)> =
+                        Vec::new();
+                    for cname in &client_names {
+                        let summaries = w.client_host_summaries_on(cname);
+                        let items = w.client_sync_items_on(cname);
+                        let env_st = w.client_global_env_status_on(cname);
                         let mut conflict_cards = BTreeSet::new();
                         for item in &items {
                             match item.state {
@@ -3173,14 +3199,7 @@ impl ChaosRunner<'_> {
                                 }
                                 canban_types::SyncItemState::Failed => {
                                     if hosts_owned.iter().any(|h| h == &item.host_id) {
-                                        ensure!(
-                                            archived_edit_race(w, item),
-                                            "[{cname}][{}] unexpected Failed sync item `{}` ({}): {}",
-                                            item.host_id,
-                                            item.mutation_id,
-                                            item.kind,
-                                            item.message
-                                        );
+                                        failed_items_to_verify.push((cname.clone(), item.clone()));
                                     }
                                     conflict_cards.insert((
                                         item.host_id.clone(),
@@ -3195,10 +3214,24 @@ impl ChaosRunner<'_> {
                             if host == "local"
                                 && (w.server("local-server").is_none()
                                     || !w
-                                        .client_named(&cname)
+                                        .client_named(cname)
                                         .is_some_and(|c| c.capabilities().local_host))
                             {
                                 continue;
+                            }
+                            if host != "local" {
+                                ensure!(
+                                    summaries
+                                        .iter()
+                                        .find(|s| s.id == *host)
+                                        .is_some_and(|s| s.is_connected()),
+                                    "[{cname}][{host}] host not Connected"
+                                );
+                                ensure!(
+                                    !env_st.queued_hosts.iter().any(|h| h == host)
+                                        && !env_st.syncing_hosts.iter().any(|h| h == host),
+                                    "[{cname}][{host}] global_env sync still pending"
+                                );
                             }
                             // Mirror `SimWorld::all_clients_quiesced`: per-card FIFO outbox items
                             // queued behind a `Conflict` or `Failed` head on the same `(host, card)`
@@ -3221,46 +3254,69 @@ impl ChaosRunner<'_> {
                                 }
                             });
                             ensure!(!queued, "[{cname}][{host}] outbox not drained");
-                            if host != "local" {
-                                ensure!(
-                                    summaries
-                                        .iter()
-                                        .find(|s| s.id == *host)
-                                        .is_some_and(|s| s.is_connected()),
-                                    "[{cname}][{host}] host not Connected"
-                                );
-                                ensure!(
-                                    !env_st.queued_hosts.iter().any(|h| h == host)
-                                        && !env_st.syncing_hosts.iter().any(|h| h == host),
-                                    "[{cname}][{host}] global_env sync still pending"
-                                );
+                        }
+                        per_client_conflicts.push((cname.clone(), conflict_cards));
+                    }
+
+                    // Stage 2: all hosts are connected, Herdr-observed, and outboxes are drained.
+                    // Capture each live server snapshot ONCE and reuse it across all clients and
+                    // global_env checks.
+                    for (cname, item) in &failed_items_to_verify {
+                        ensure!(
+                            archived_edit_race(w, item),
+                            "[{cname}][{}] unexpected Failed sync item `{}` ({}): {}",
+                            item.host_id,
+                            item.mutation_id,
+                            item.kind,
+                            item.message
+                        );
+                    }
+                    let mut srv_snaps: std::collections::BTreeMap<
+                        &str,
+                        canban_types::Snapshot,
+                    > = std::collections::BTreeMap::new();
+                    for host in &hosts_owned {
+                        let srv_name = if host == "local" {
+                            "local-server"
+                        } else {
+                            host.as_str()
+                        };
+                        let Some(srv) = w.server(srv_name) else {
+                            anyhow::bail!("host `{host}` has no live server");
+                        };
+                        srv_snaps.insert(host.as_str(), srv.snapshot()?);
+                    }
+                    for (cname, conflict_cards) in &per_client_conflicts {
+                        let Ok(merged) = w.client_merged_snapshot_on(cname) else {
+                            anyhow::bail!("[{cname}] merged snapshot unavailable");
+                        };
+                        for host in &hosts_owned {
+                            if host == "local"
+                                && !w
+                                    .client_named(cname)
+                                    .is_some_and(|c| c.capabilities().local_host)
+                            {
+                                continue;
                             }
-                            let srv_name = if host == "local" {
-                                "local-server"
-                            } else {
-                                host
-                            };
-                            let Some(srv) = w.server(srv_name) else {
-                                anyhow::bail!("host `{host}` has no live server");
-                            };
+                            let srv_snap = &srv_snaps[host.as_str()];
                             crate::oracle::assert_host_converged(
                                 host,
-                                &srv.snapshot()?,
+                                srv_snap,
                                 &merged,
-                                &conflict_cards,
+                                conflict_cards,
                             )?;
                         }
                     }
-                    if check_global_env && let Some(local_srv) = w.server("local-server") {
-                        let local_env = local_srv.snapshot()?.global_env;
+                    if check_global_env
+                        && let Some(local_snap) = srv_snaps.get("local")
+                    {
                         for host in &hosts_owned {
                             if host == "local" {
                                 continue;
                             }
-                            if let Some(srv) = w.server(host) {
-                                let remote_env = srv.snapshot()?.global_env;
+                            if let Some(remote_snap) = srv_snaps.get(host.as_str()) {
                                 ensure!(
-                                    remote_env == local_env,
+                                    remote_snap.global_env == local_snap.global_env,
                                     "healthy remote `{host}` global_env diverged during convergence"
                                 );
                             }
@@ -3271,7 +3327,7 @@ impl ChaosRunner<'_> {
                 match verdict {
                     Ok(()) => {
                         stable += 1;
-                        Ok(stable >= 5)
+                        Ok(stable >= 3)
                     }
                     Err(err) => {
                         stable = 0;

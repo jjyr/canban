@@ -3420,6 +3420,41 @@ impl<'a> ChaosRunner<'a> {
         // Driver (runs on full chaos runs with >= 15 ops so shrink stays fast).
         if op_count >= 15 {
             world.repair_all();
+            // Disable enabled chaos bot schedules before mounted UI/ACP swarm tests so a
+            // `*/15 * * * *` cron tick (e.g. `t=100_000ms` = `22:15:00Z`) cannot fire mid-steer
+            // and consume `ui_wan_swarm_chaos`'s scripted `SimAcpBackend` turns.
+            let enabled_bot_schedules: Vec<(String, String)> = {
+                let mut out = Vec::new();
+                for (srv_name, handle) in &world.servers {
+                    let client_hid = if srv_name == "local-server" {
+                        "local".to_owned()
+                    } else {
+                        srv_name.clone()
+                    };
+                    if let Some(srv) = handle.server()
+                        && let Ok(snap) = srv.snapshot()
+                    {
+                        for sched in snap.bot_schedules {
+                            if sched.enabled {
+                                out.push((client_hid.clone(), sched.id));
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            for (client_hid, sched_id) in enabled_bot_schedules {
+                let _ = world.client_call(
+                    "bot.schedule.update",
+                    json!({
+                        "host_id": client_hid,
+                        "id": sched_id,
+                        "enabled": false,
+                    }),
+                    None,
+                );
+            }
+            let _ = world.wait_until(15_000, all_servers_zero_active_turns);
             let target_remote = self.core.remotes.first().map(String::as_str);
             crate::scenarios::ui_wan_swarm_chaos::run_ui_wan_swarm_chaos_slice(
                 world,
