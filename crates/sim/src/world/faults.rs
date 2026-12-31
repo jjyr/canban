@@ -5,7 +5,7 @@ use super::{
     AcpDiskSessionSurvival, PRIMARY_CLIENT, SimWorld, StorageFaultInjector, StorageFaultKind,
     local_driver::{ClientCommand, SimLocalHostDriver, revision_state_key},
 };
-use crate::net::StreamFaultPolicy;
+use crate::net::{StreamFaultConfig, StreamFaultPolicy};
 use anyhow::{Context, Result, anyhow, bail};
 use canban_types::SyncItemState;
 use serde_json::{Value, json};
@@ -146,6 +146,20 @@ impl SimFaultState {
             .collect()
     }
 
+    fn drain_link_fail_pairs_except(&mut self, excluded: &str) -> Vec<HostPair> {
+        let mut drained = Vec::new();
+        let mut kept = BTreeSet::new();
+        for pair in std::mem::take(&mut self.link_fail_pairs) {
+            if pair.0 == excluded || pair.1 == excluded {
+                kept.insert(pair);
+            } else {
+                drained.push(pair);
+            }
+        }
+        self.link_fail_pairs = kept;
+        drained
+    }
+
     fn snapshot_partitions_and_holds(&self) -> (Vec<HostPair>, Vec<HostPair>) {
         (
             self.partitioned_pairs.iter().cloned().collect(),
@@ -153,12 +167,56 @@ impl SimFaultState {
         )
     }
 
+    fn snapshot_partitions_and_holds_except(
+        &self,
+        excluded: &str,
+    ) -> (Vec<HostPair>, Vec<HostPair>) {
+        (
+            self.partitioned_pairs
+                .iter()
+                .filter(|(a, b)| a != excluded && b != excluded)
+                .cloned()
+                .collect(),
+            self.held_pairs
+                .iter()
+                .filter(|(a, b)| a != excluded && b != excluded)
+                .cloned()
+                .collect(),
+        )
+    }
+
     fn clear_frozen_hosts(&mut self) {
         self.frozen_hosts.clear();
     }
 
+    fn clear_frozen_hosts_except(&mut self, excluded: &str) {
+        self.frozen_hosts.retain(|host, _| host == excluded);
+    }
+
     fn clear_stream_faults(&self) {
         self.stream_fault_policy.clear_all();
+    }
+
+    fn clear_stream_faults_except(&self, excluded: &str, hosts: &[String]) {
+        self.stream_fault_policy
+            .set_default(StreamFaultConfig::default());
+        for host in hosts {
+            if host != excluded {
+                self.stream_fault_policy.heal_host(host);
+            }
+        }
+    }
+
+    fn format_active_faults(&self) -> String {
+        let frozen: Vec<&str> = self.frozen_hosts.keys().map(String::as_str).collect();
+        format!(
+            "global_net_faulted={} partitions={:?} holds={:?} link_fails={:?} frozen={:?}",
+            self.global_net_faulted,
+            self.partitioned_pairs,
+            self.held_pairs,
+            self.link_fail_pairs,
+            frozen
+        )
     }
 
     fn mark_host_faulted(&mut self, name: &str) {
@@ -351,6 +409,33 @@ impl SimWorld {
         }
         self.faults.clear_stream_faults();
         self.faults.clear_frozen_hosts();
+    }
+
+    /// Repairs network partitions, holds, global/link fail rates, freezes, and byte-stream faults
+    /// for every host EXCEPT `excluded_host`, preserving any active isolation/fault state on
+    /// `excluded_host` for dirty-state partial-core liveness verification.
+    pub fn repair_all_except(&mut self, excluded_host: &str) {
+        let excluded = self.resolve_server_name(excluded_host).to_owned();
+        self.sim.set_fail_rate(0.0);
+        for (a, b) in self.faults.drain_link_fail_pairs_except(&excluded) {
+            self.sim.set_link_fail_rate(a.as_str(), b.as_str(), 0.0);
+        }
+        let (parts, holds) = self.faults.snapshot_partitions_and_holds_except(&excluded);
+        for (a, b) in parts {
+            self.repair(&a, &b);
+        }
+        for (a, b) in holds {
+            self.release(&a, &b);
+        }
+        let all_hosts: Vec<String> = self
+            .servers
+            .keys()
+            .chain(self.config.remote_hosts.iter())
+            .cloned()
+            .collect();
+        self.faults
+            .clear_stream_faults_except(&excluded, &all_hosts);
+        self.faults.clear_frozen_hosts_except(&excluded);
     }
 
     fn install_storage_grey_fault_observer(injector: &Arc<StorageFaultInjector>) {
@@ -942,6 +1027,26 @@ impl SimWorld {
         })
     }
 
+    /// Returns `true` when every server in `hosts` is up and actively observed by Herdr.
+    pub fn hosts_herdr_observed(&self, hosts: &[String]) -> bool {
+        hosts.iter().all(|host| {
+            let resolved = self.resolve_server_name(host);
+            self.servers.get(resolved).is_some_and(|h| {
+                !h.crashed.load(Ordering::SeqCst)
+                    && h.server().is_some()
+                    && h.herdr.subscriber_count() > 0
+            })
+        })
+    }
+
+    /// Returns `true` when framed local caches are converged (or `"local"` is not in `hosts`).
+    pub fn framed_local_caches_converged_for(&self, hosts: &[String]) -> bool {
+        if !hosts.iter().any(|h| h == "local" || h == "local-server") {
+            return true;
+        }
+        self.all_framed_local_caches_converged()
+    }
+
     fn all_framed_local_caches_converged(&self) -> bool {
         if !self.config.framed_local_transport {
             return true;
@@ -1310,6 +1415,79 @@ impl SimWorld {
         }
         self.hit("world.heal_and_quiesce");
         Ok(())
+    }
+
+    /// Produces structured `cluster_recoverable` diagnostics for partial-core and full-core
+    /// liveness failures: healthy vs permanently faulted hosts, per-host pending outbox counts,
+    /// active network/process faults, and elapsed virtual time.
+    pub fn cluster_recoverable_diagnostics(
+        &self,
+        healthy_hosts: &[String],
+        faulted_hosts: &[String],
+        phase_start_ms: u64,
+    ) -> String {
+        let total_ms = self.elapsed_ms();
+        let phase_ms = total_ms.saturating_sub(phase_start_ms);
+        let mut out = format!(
+            "cluster_recoverable: phase_elapsed_virtual_ms={phase_ms} total_elapsed_virtual_ms={total_ms} healthy_hosts={healthy_hosts:?} permanently_faulted_hosts={faulted_hosts:?} active_faults=({})\n",
+            self.faults.format_active_faults(),
+        );
+        for (name, h) in &self.servers {
+            let crashed = h.crashed.load(Ordering::SeqCst);
+            let frozen = self.is_host_frozen(name);
+            let status = if h.server().is_some() { "UP" } else { "DOWN" };
+            let role = if faulted_hosts
+                .iter()
+                .any(|fh| self.resolve_server_name(fh) == name)
+            {
+                "faulted"
+            } else {
+                "healthy"
+            };
+            out.push_str(&format!(
+                "  server[{name}]({role}): {status} crashed={crashed} frozen={frozen} herdr_subs={}\n",
+                h.herdr.subscriber_count(),
+            ));
+        }
+        for (cname, h) in &self.clients {
+            let crashed = h.crashed.load(Ordering::SeqCst);
+            if h.client().is_none() {
+                out.push_str(&format!("  client[{cname}]: DOWN crashed={crashed}\n"));
+                continue;
+            }
+            let summaries = self.client_host_summaries_on(cname);
+            let items = self.client_sync_items_on(cname);
+            let env_st = self.client_global_env_status_on(cname);
+            let mut per_host_outbox: BTreeMap<String, (usize, usize, usize, usize)> =
+                BTreeMap::new();
+            for it in &items {
+                let entry = per_host_outbox.entry(it.host_id.clone()).or_default();
+                match it.state {
+                    SyncItemState::Queued => entry.0 += 1,
+                    SyncItemState::InFlight => entry.1 += 1,
+                    SyncItemState::Conflict => entry.2 += 1,
+                    SyncItemState::Failed => entry.3 += 1,
+                }
+            }
+            let outbox_summary: Vec<String> = per_host_outbox
+                .iter()
+                .map(|(host, (q, f, c, err))| {
+                    format!("{host}(queued={q},in_flight={f},conflict={c},failed={err})")
+                })
+                .collect();
+            out.push_str(&format!(
+                "  client[{cname}]: UP hosts={:?} pending_outbox={:?} env_queued={:?} env_syncing={:?} env_failed={:?}\n",
+                summaries
+                    .iter()
+                    .map(|s| format!("{}:{:?}", s.id, s.connection))
+                    .collect::<Vec<_>>(),
+                outbox_summary,
+                env_st.queued_hosts,
+                env_st.syncing_hosts,
+                env_st.failed_hosts,
+            ));
+        }
+        out
     }
 
     /// Produces a compact diagnostic summary of servers, clients, host connections, and outboxes.

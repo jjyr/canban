@@ -3182,14 +3182,32 @@ impl<'a> ChaosRunner<'a> {
         Ok(())
     }
 
-    fn resolve_open_permissions_before_quiesce(&mut self, world: &mut SimWorld) -> Result<()> {
+    pub(super) fn resolve_open_permissions_before_quiesce(
+        &mut self,
+        world: &mut SimWorld,
+    ) -> Result<()> {
+        self.resolve_open_permissions_excluding(world, None)
+    }
+
+    pub(super) fn resolve_open_permissions_excluding(
+        &mut self,
+        world: &mut SimWorld,
+        excluded_host: Option<&str>,
+    ) -> Result<()> {
         let seed = self.seed;
         let perm_hosts: Vec<(String, String)> = {
             let mut hs = Vec::new();
-            if self.profile.is_desktop_local() && world.server("local-server").is_some() {
+            if self.profile.is_desktop_local()
+                && excluded_host != Some("local")
+                && excluded_host != Some("local-server")
+                && world.server("local-server").is_some()
+            {
                 hs.push(("local".to_owned(), "local-server".to_owned()));
             }
             for remote in &self.core.remotes {
+                if excluded_host == Some(remote.as_str()) {
+                    continue;
+                }
                 if world.server(remote).is_some() {
                     hs.push((remote.clone(), remote.clone()));
                 }
@@ -3252,7 +3270,8 @@ impl<'a> ChaosRunner<'a> {
             }
             let has_queued_chat = world.client_names().into_iter().any(|cname| {
                 world.client_sync_items_on(&cname).iter().any(|item| {
-                    matches!(item.state, SyncItemState::Queued | SyncItemState::InFlight)
+                    excluded_host != Some(item.host_id.as_str())
+                        && matches!(item.state, SyncItemState::Queued | SyncItemState::InFlight)
                         && matches!(item.kind.as_str(), "Send Chat Message" | "Steer Chat Turn")
                 })
             });
@@ -3276,7 +3295,8 @@ impl<'a> ChaosRunner<'a> {
                 }
                 let still_queued_chat = w.client_names().into_iter().any(|cname| {
                     w.client_sync_items_on(&cname).iter().any(|item| {
-                        matches!(item.state, SyncItemState::Queued | SyncItemState::InFlight)
+                        excluded_host != Some(item.host_id.as_str())
+                            && matches!(item.state, SyncItemState::Queued | SyncItemState::InFlight)
                             && matches!(item.kind.as_str(), "Send Chat Message" | "Steer Chat Turn")
                     })
                 });
@@ -3778,11 +3798,14 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             }
         }
 
-        for r in &runner.core.remotes {
-            let _ = world.set_desktop_api_override(r, None);
-        }
-        runner.clear_grey_faults(world);
-        runner.run_safety_extreme_to_liveness_core(world, ops.len())?;
+        // Enter Dirty-State Safety -> Random-Core Liveness directly from the end-of-chaos
+        // cluster WITHOUT pre-healing all hosts first, followed by full-heal verification.
+        runner.run_safety_extreme_to_liveness_core(
+            world,
+            &mut web_client,
+            web_server_key,
+            ops.len(),
+        )?;
         runner.repair_all_and_recover_auth(world)?;
         runner.cleanup_schedules_and_github_before_quiesce(world)?;
         runner.restore_archived_project_before_quiesce(world)?;

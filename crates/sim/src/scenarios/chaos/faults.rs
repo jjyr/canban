@@ -6,8 +6,9 @@
 
 use super::{
     ChaosActiveFaults, ChaosErrCheck, ChaosFault, ChaosFeature, ChaosOp, ChaosOpDomain,
-    ChaosProfile, ChaosRunner, GH_REPO, GreyFaultKind, RPC_READ_TIMEOUT_MS, SECONDARY_CLIENT,
-    TrackedCard, host_is_connected, is_offline_queued, server_key, strip_host_id,
+    ChaosProfile, ChaosRunner, ChaosWebClient, GH_REPO, GreyFaultKind, RPC_READ_TIMEOUT_MS,
+    SECONDARY_CLIENT, TrackedCard, archived_edit_race, host_is_connected, is_offline_queued,
+    server_key, strip_host_id,
 };
 use crate::{
     fault_scope::FaultScope,
@@ -2540,32 +2541,32 @@ impl ChaosRunner<'_> {
         Ok(())
     }
 
-    /// Explicit **Safety-Extreme -> Liveness-Core** phase (TigerBeetle `transition_to_liveness_mode`
-    /// analogue):
+    /// Explicit **Dirty-State Safety -> Random-Core Liveness** transition (TigerBeetle
+    /// `transition_to_liveness_mode` analogue):
     ///
-    /// 1. **Safety-Extreme**: keeps ONE remote host permanently faulted (`partition`, `crash`, or
-    ///    `freeze`) while spawning an in-flight probe toward the dead remote AND sustaining
-    ///    concurrent healthy-host reads and writes (`card.create`, `card.update`, `comment.add`,
-    ///    `note.save`). Asserts zero head-of-line blocking (every healthy RPC succeeds within
-    ///    `HEALTHY_RPC_BUDGET_MS` without stalling on the dead remote or falling back to offline
-    ///    queuing), safety invariants (`check_step_invariants`), and healthy-core convergence.
-    /// 2. **Liveness-Core**: explicitly transitions to liveness mode by repairing/restarting the
-    ///    faulted remote, verifying it reconnects and serves live RPCs within budget, and asserting
-    ///    full cluster convergence across all hosts.
+    /// 1. **Dirty-State Partial-Core Liveness (Phase A)**: directly after the main Safety Chaos
+    ///    loop finishes — WITHOUT pre-healing all hosts first — deterministically selects ONE
+    ///    remote host (`dead`) to remain permanently faulted (`partition`, `crash`, or `freeze`),
+    ///    heals ONLY the remaining healthy core (`local` + surviving remotes + healthy links/auth),
+    ///    and verifies that all healthy hosts + clients + WebUI naturally reconnect, drain outboxes,
+    ///    converge, sustain concurrent healthy reads/writes with zero head-of-line blocking, and
+    ///    pass safety invariants while `dead` remains permanently down.
+    /// 2. **Full-Heal Liveness-Core (Phase B)**: repairs/restarts `dead`, recovers its auth if
+    ///    revoked, verifies it reconnects and serves live RPCs within budget, and asserts full
+    ///    cluster convergence across all hosts.
     pub(super) fn run_safety_extreme_to_liveness_core(
         &mut self,
         world: &mut SimWorld,
+        web_client: &mut ChaosWebClient,
+        web_server_key: &str,
         op_count: usize,
     ) -> Result<()> {
-        use crate::prng::{Prng, Ratio};
+        use crate::prng::Prng;
         const HEALTHY_RPC_BUDGET_MS: u64 = 10_000;
         if self.core.remotes.len() < 2 || op_count < 15 {
             return Ok(());
         }
         let mut prng = Prng::from_seed(self.seed ^ 0x9A27_C0DE_11FE_55AA);
-        if !prng.chance(Ratio::percent(50)) {
-            return Ok(());
-        }
         let dead_idx = prng.index(self.core.remotes.len());
         let mode = prng.int_inclusive(2) as u8;
         let dead = self.core.remotes[dead_idx].clone();
@@ -2576,67 +2577,39 @@ impl ChaosRunner<'_> {
             .filter(|r| **r != dead)
             .cloned()
             .collect();
-
-        // Start from a fully healed, connected cluster so any failure below is attributable to
-        // the single permanent fault.
-        self.repair_all_and_recover_auth(world)?;
-        let remotes = self.core.remotes.clone();
-        world.wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
-            Ok(remotes
-                .iter()
-                .all(|r| host_is_connected(w, PRIMARY_CLIENT, r)))
-        })?;
-        // Settle harness-driven external actors (cardless scheduled runs that wait on simulated
-        // worker `execution.report` and open human permission prompts) before faulting `dead`,
-        // so they cannot hold `max_agents` slots indefinitely and starve healthy-core outbox
-        // drains (e.g. queued `chat.send` retrying on `Agent concurrency budget reached`).
-        self.cleanup_schedules_and_github_before_quiesce(world)?;
-        self.resolve_open_permissions_before_quiesce(world)?;
-        let pid_of = |host: &str| -> String {
-            self.core
-                .host_projects
+        let healthy_hosts: Vec<String> = healthy
+            .iter()
+            .cloned()
+            .chain(self.profile.is_desktop_local().then(|| "local".to_owned()))
+            .collect();
+        let faulted_hosts = vec![dead.clone()];
+        let host_projects = self.core.host_projects.clone();
+        let pid_of = move |host: &str| -> String {
+            host_projects
                 .iter()
                 .find(|(h, _)| h == host)
                 .map(|(_, p)| p.clone())
                 .unwrap()
         };
-        // Warm up: absorb stale half-open transports left by earlier chaos before the single
-        // permanent fault is applied, so the budgeted probes below measure only that fault. A
-        // cluster that cannot settle is left to the regular end-of-run quiescence gates.
-        for host in &remotes {
-            let pid = pid_of(host);
-            let t_warm = world.elapsed_ms();
-            loop {
-                if world
-                    .client_call(
-                        "card.list",
-                        json!({ "project_id": pid, "limit": 1 }),
-                        Some(&pid),
-                    )
-                    .is_ok()
-                {
-                    break;
-                }
-                if world.elapsed_ms() - t_warm >= 2 * RPC_READ_TIMEOUT_MS {
-                    return Ok(());
-                }
-                world.advance(Duration::from_millis(500))?;
-            }
-        }
         let dead_pid = pid_of(&dead);
         let healthy_host = healthy[0].clone();
         let healthy_pid = pid_of(&healthy_host);
+        let phase_a_start = world.elapsed_ms();
 
         // =====================================================================
-        // Phase A: Safety-Extreme (1 remote permanently faulted, healthy writes
-        //          sustained with zero head-of-line blocking + safety oracle)
+        // Phase A: True Dirty-State Partial-Core Liveness (enforce permanent
+        //          fault on `dead` directly from dirty chaos state, heal ONLY
+        //          the surviving healthy core, verify natural drain/convergence
+        //          + zero HOL blocking + safety oracle while `dead` stays down)
         // =====================================================================
+        let mut freeze_armed = false;
+        let mut freeze_fired = false;
         let mode_name = match mode {
             0 => {
-                world.partition(PRIMARY_CLIENT, &dead);
-                if self.profile.has_feature(ChaosFeature::MultiClient) {
-                    world.partition(SECONDARY_CLIENT, &dead);
+                for cname in world.client_names() {
+                    world.partition(&cname, &dead);
                 }
+                self.faults.partitioned_remotes.insert(dead.clone());
                 "partition"
             }
             1 => {
@@ -2644,9 +2617,38 @@ impl ChaosRunner<'_> {
                 "crash"
             }
             _ => {
-                crate::trace::record_fault_armed("fault.host_freeze");
-                world.freeze_host(&dead)?;
-                "freeze"
+                if world.server(&dead).is_none() {
+                    // Preserve `dead`'s dirty already-crashed state without vacuously arming freeze.
+                    "crash"
+                } else if world.is_partitioned(PRIMARY_CLIENT, &dead)
+                    || !host_is_connected(world, PRIMARY_CLIENT, &dead)
+                {
+                    // Preserve `dead`'s dirty disconnected state via partition without vacuously
+                    // arming `fault.host_freeze` on an already-disconnected link.
+                    for cname in world.client_names() {
+                        world.partition(&cname, &dead);
+                    }
+                    self.faults.partitioned_remotes.insert(dead.clone());
+                    "partition"
+                } else {
+                    crate::trace::record_fault_armed("fault.host_freeze");
+                    freeze_armed = true;
+                    world.freeze_host(&dead)?;
+                    // Probe immediately over the live held link so SIGSTOP delay is observed
+                    // before Phase A1's virtual-time drain triggers transport heartbeat teardown.
+                    let mut freeze_probe = world.client_spawn(
+                        "card.list",
+                        json!({ "project_id": dead_pid, "limit": 5 }),
+                        Some(&dead_pid),
+                    )?;
+                    world.advance(Duration::from_millis(50))?;
+                    if freeze_probe.try_recv().is_none() {
+                        crate::trace::record_fault_fired("fault.host_freeze");
+                        world.hit("chaos.host_freeze_delayed_rpc");
+                        freeze_fired = true;
+                    }
+                    "freeze"
+                }
             }
         };
         self.faults.last_conn_fault_ms = Some(world.now_ms());
@@ -2654,22 +2656,58 @@ impl ChaosRunner<'_> {
             world.step_count(),
             world.elapsed_ms(),
             "chaos",
-            "safety_extreme",
-            format!("dead={dead} mode={mode_name} healthy={healthy:?}"),
+            "dirty_partial_liveness",
+            format!("dead={dead} mode={mode_name} healthy={healthy_hosts:?}"),
         );
         world.hit("chaos.phase.safety_extreme_entered");
         world.hit(&format!("chaos.phase.safety_extreme_{mode_name}"));
+        world.hit("liveness.dirty_dead_host_isolated");
+        world.hit(&format!("liveness.dirty_dead_host_isolated_{mode_name}"));
 
-        // Request to the dead host goes in first and stays pending while the healthy host is
-        // exercised: healthy reads and concurrent writes must NOT stall on it.
+        // Heal ONLY the surviving healthy core (leaving `dead` permanently faulted).
+        self.repair_healthy_core_except(world, &dead)?;
+        // Settle harness-driven external actors (cardless scheduled runs, autopilots, and open
+        // human permission prompts) ONLY on healthy hosts so they cannot hold `max_agents` slots
+        // indefinitely while `dead` stays untouched.
+        self.cleanup_healthy_schedules_and_autopilots(world, &dead)?;
+        self.resolve_open_permissions_excluding(world, Some(&dead))?;
+
+        // 1. Verify natural dirty-state drain & convergence across all healthy hosts + clients
+        //    WITHOUT pre-healing `dead` or forcing reconnects.
+        let check_global_env =
+            self.profile.is_desktop_local() && self.core.env_secret_saved_count > 0;
+        self.wait_for_hosts_converged(
+            world,
+            &healthy_hosts,
+            &faulted_hosts,
+            phase_a_start,
+            3 * RPC_READ_TIMEOUT_MS,
+            check_global_env,
+            &format!(
+                "DIRTY PARTIAL-CORE LIVENESS VIOLATION: healthy core {healthy_hosts:?} failed to naturally drain/converge from dirty chaos state while `{dead}` is permanently {mode_name}"
+            ),
+        )?;
+        if web_server_key != dead {
+            web_client.verify_quiescence(world).with_context(|| {
+                format!(
+                    "DIRTY PARTIAL-CORE LIVENESS VIOLATION: WebUI on healthy host `{web_server_key}` failed to converge while `{dead}` is permanently {mode_name}\n{}",
+                    world.cluster_recoverable_diagnostics(
+                        &healthy_hosts,
+                        &faulted_hosts,
+                        phase_a_start
+                    )
+                )
+            })?;
+        }
+
+        // 2. Sustain concurrent healthy-host reads and writes while `dead` remains permanently
+        //    faulted and an in-flight probe toward `dead` is pending (zero HOL blocking).
         let mut dead_probe = world.client_spawn(
             "card.list",
             json!({ "project_id": dead_pid, "limit": 5 }),
             Some(&dead_pid),
         )?;
         let t0 = world.elapsed_ms();
-        // A just-healed transport may still be settling, so a transient closed-connection error
-        // is retried; the healthy host must succeed within the budget regardless of `dead`.
         let healthy_res = loop {
             let res = world.client_call(
                 "card.list",
@@ -2684,12 +2722,14 @@ impl ChaosRunner<'_> {
         let healthy_ms = world.elapsed_ms() - t0;
         healthy_res.with_context(|| {
             format!(
-                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: card.list on healthy host `{healthy_host}` failed for {healthy_ms}ms while `{dead}` is {mode_name}"
+                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: card.list on healthy host `{healthy_host}` failed for {healthy_ms}ms while `{dead}` is {mode_name}\n{}",
+                world.cluster_recoverable_diagnostics(&healthy_hosts, &faulted_hosts, phase_a_start)
             )
         })?;
         ensure!(
             healthy_ms <= HEALTHY_RPC_BUDGET_MS,
-            "SAFETY-EXTREME HOL-BLOCKING VIOLATION: card.list on healthy host `{healthy_host}` took {healthy_ms}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name}"
+            "SAFETY-EXTREME HOL-BLOCKING VIOLATION: card.list on healthy host `{healthy_host}` took {healthy_ms}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name}\n{}",
+            world.cluster_recoverable_diagnostics(&healthy_hosts, &faulted_hosts, phase_a_start)
         );
 
         // Sustain concurrent healthy-host writes while `dead` remains permanently faulted and
@@ -2760,10 +2800,15 @@ impl ChaosRunner<'_> {
             let elapsed = world.elapsed_ms() - write_start;
             ensure!(
                 elapsed <= HEALTHY_RPC_BUDGET_MS,
-                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: concurrent healthy writes stalled for {elapsed}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name} (r1={}, r2={}, r3={})",
+                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: concurrent healthy writes stalled for {elapsed}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name} (r1={}, r2={}, r3={})\n{}",
                 r1.is_some(),
                 r2.is_some(),
-                r3.is_some()
+                r3.is_some(),
+                world.cluster_recoverable_diagnostics(
+                    &healthy_hosts,
+                    &faulted_hosts,
+                    phase_a_start
+                )
             );
             world.advance(Duration::from_millis(50))?;
         }
@@ -2893,7 +2938,12 @@ impl ChaosRunner<'_> {
             let elapsed = world.elapsed_ms() - followup_start;
             ensure!(
                 elapsed <= HEALTHY_RPC_BUDGET_MS,
-                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: followup card.update/comment.add on `{first_host}` stalled for {elapsed}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name}"
+                "SAFETY-EXTREME HOL-BLOCKING VIOLATION: followup card.update/comment.add on `{first_host}` stalled for {elapsed}ms (> {HEALTHY_RPC_BUDGET_MS}ms) while `{dead}` is {mode_name}\n{}",
+                world.cluster_recoverable_diagnostics(
+                    &healthy_hosts,
+                    &faulted_hosts,
+                    phase_a_start
+                )
             );
             world.advance(Duration::from_millis(50))?;
         }
@@ -2942,8 +2992,13 @@ impl ChaosRunner<'_> {
                 }
                 out.unwrap_or_else(|| {
                     Err(anyhow::anyhow!(
-                        "PARTIAL-CORE LIVENESS VIOLATION: card.list on dead host `{dead}` ({mode_name}) neither completed nor failed within {}ms",
-                        2 * RPC_READ_TIMEOUT_MS + 5_000
+                        "PARTIAL-CORE LIVENESS VIOLATION: card.list on dead host `{dead}` ({mode_name}) neither completed nor failed within {}ms\n{}",
+                        2 * RPC_READ_TIMEOUT_MS + 5_000,
+                        world.cluster_recoverable_diagnostics(
+                            &healthy_hosts,
+                            &faulted_hosts,
+                            phase_a_start
+                        )
                     ))
                 })
             }
@@ -2964,7 +3019,7 @@ impl ChaosRunner<'_> {
                 extra: ChaosActiveFaults::transport(),
             },
         )?;
-        if mode == 2 && dead_delayed {
+        if freeze_armed && dead_delayed && !freeze_fired {
             crate::trace::record_fault_fired("fault.host_freeze");
             world.hit("chaos.host_freeze_delayed_rpc");
         }
@@ -2975,14 +3030,13 @@ impl ChaosRunner<'_> {
         // Healthy-core convergence: only hosts other than `dead` are held to the oracle during
         // Safety-Extreme, and every Safety-Extreme write must be durable & visible in both server
         // and client snapshots.
-        let healthy_hosts: Vec<String> = healthy
-            .iter()
-            .cloned()
-            .chain(self.profile.is_desktop_local().then(|| "local".to_owned()))
-            .collect();
         self.wait_for_hosts_converged(
             world,
             &healthy_hosts,
+            &faulted_hosts,
+            phase_a_start,
+            2 * RPC_READ_TIMEOUT_MS,
+            check_global_env,
             &format!("PARTIAL-CORE LIVENESS VIOLATION: healthy core {healthy_hosts:?} did not converge while `{dead}` is {mode_name}"),
         )?;
         let merged = world.client_merged_snapshot()?;
@@ -3005,11 +3059,14 @@ impl ChaosRunner<'_> {
         world.hit("chaos.phase.safety_extreme_invariants_verified");
         world.hit("liveness.partial_core_converged");
         world.hit(&format!("liveness.partial_core_{mode_name}"));
+        world.hit("liveness.dirty_partial_core_converged");
+        world.hit(&format!("liveness.dirty_partial_core_{mode_name}"));
 
         // =====================================================================
         // Phase B: Liveness-Core (repair/restart `dead` and assert full cluster
         //          reconnection + convergence)
         // =====================================================================
+        let phase_b_start = world.elapsed_ms();
         world.trace.record_actor(
             world.step_count(),
             world.elapsed_ms(),
@@ -3021,6 +3078,7 @@ impl ChaosRunner<'_> {
 
         self.repair_all_and_recover_auth(world)?;
         let all_remotes = self.core.remotes.clone();
+        let all_hosts = self.core.all_hosts.clone();
         world
             .wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
                 for cname in w.client_names() {
@@ -3032,7 +3090,8 @@ impl ChaosRunner<'_> {
             })
             .map_err(|timeout| {
                 anyhow::anyhow!(
-                    "LIVENESS-CORE VIOLATION: recovered host `{dead}` ({mode_name}) failed to reconnect across all clients: {timeout:#}"
+                    "LIVENESS-CORE VIOLATION: recovered host `{dead}` ({mode_name}) failed to reconnect across all clients: {timeout:#}\n{}",
+                    world.cluster_recoverable_diagnostics(&all_hosts, &[], phase_b_start)
                 )
             })?;
 
@@ -3051,14 +3110,18 @@ impl ChaosRunner<'_> {
         };
         rec_res.with_context(|| {
             format!(
-                "LIVENESS-CORE VIOLATION: recovered host `{dead}` ({mode_name}) failed live card.list after repair"
+                "LIVENESS-CORE VIOLATION: recovered host `{dead}` ({mode_name}) failed live card.list after repair\n{}",
+                world.cluster_recoverable_diagnostics(&all_hosts, &[], phase_b_start)
             )
         })?;
 
-        let all_hosts = self.core.all_hosts.clone();
         self.wait_for_hosts_converged(
             world,
             &all_hosts,
+            &[],
+            phase_b_start,
+            2 * RPC_READ_TIMEOUT_MS,
+            check_global_env,
             &format!("LIVENESS-CORE VIOLATION: full cluster {all_hosts:?} did not converge after recovering `{dead}` ({mode_name})"),
         )?;
         self.oracle.check_step_invariants(world)?;
@@ -3066,29 +3129,59 @@ impl ChaosRunner<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn wait_for_hosts_converged(
         &self,
         world: &mut SimWorld,
         hosts: &[String],
+        faulted_hosts: &[String],
+        phase_start_ms: u64,
+        budget_ms: u64,
+        check_global_env: bool,
         err_prefix: &str,
     ) -> Result<()> {
         let hosts_owned = hosts.to_vec();
         let mut stable = 0u32;
         let mut last_mismatch: Option<anyhow::Error> = None;
         world
-            .wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
+            .wait_until(budget_ms, |w| {
                 let verdict = (|| -> Result<()> {
+                    ensure!(
+                        w.hosts_herdr_observed(&hosts_owned),
+                        "healthy hosts {hosts_owned:?} Herdr observer not attached"
+                    );
+                    ensure!(
+                        w.framed_local_caches_converged_for(&hosts_owned),
+                        "framed local cache not converged for {hosts_owned:?}"
+                    );
                     for cname in w.client_names() {
                         let Ok(merged) = w.client_merged_snapshot_on(&cname) else {
                             anyhow::bail!("[{cname}] merged snapshot unavailable");
                         };
                         let summaries = w.client_host_summaries_on(&cname);
                         let items = w.client_sync_items_on(&cname);
+                        let env_st = w.client_global_env_status_on(&cname);
                         let mut conflict_cards = BTreeSet::new();
                         for item in &items {
                             match item.state {
-                                canban_types::SyncItemState::Conflict
-                                | canban_types::SyncItemState::Failed => {
+                                canban_types::SyncItemState::Conflict => {
+                                    conflict_cards.insert((
+                                        item.host_id.clone(),
+                                        canban_types::unqualified_entity_id(&item.card_id)
+                                            .to_owned(),
+                                    ));
+                                }
+                                canban_types::SyncItemState::Failed => {
+                                    if hosts_owned.iter().any(|h| h == &item.host_id) {
+                                        ensure!(
+                                            archived_edit_race(w, item),
+                                            "[{cname}][{}] unexpected Failed sync item `{}` ({}): {}",
+                                            item.host_id,
+                                            item.mutation_id,
+                                            item.kind,
+                                            item.message
+                                        );
+                                    }
                                     conflict_cards.insert((
                                         item.host_id.clone(),
                                         canban_types::unqualified_entity_id(&item.card_id)
@@ -3136,6 +3229,11 @@ impl ChaosRunner<'_> {
                                         .is_some_and(|s| s.is_connected()),
                                     "[{cname}][{host}] host not Connected"
                                 );
+                                ensure!(
+                                    !env_st.queued_hosts.iter().any(|h| h == host)
+                                        && !env_st.syncing_hosts.iter().any(|h| h == host),
+                                    "[{cname}][{host}] global_env sync still pending"
+                                );
                             }
                             let srv_name = if host == "local" {
                                 "local-server"
@@ -3151,6 +3249,21 @@ impl ChaosRunner<'_> {
                                 &merged,
                                 &conflict_cards,
                             )?;
+                        }
+                    }
+                    if check_global_env && let Some(local_srv) = w.server("local-server") {
+                        let local_env = local_srv.snapshot()?.global_env;
+                        for host in &hosts_owned {
+                            if host == "local" {
+                                continue;
+                            }
+                            if let Some(srv) = w.server(host) {
+                                let remote_env = srv.snapshot()?.global_env;
+                                ensure!(
+                                    remote_env == local_env,
+                                    "healthy remote `{host}` global_env diverged during convergence"
+                                );
+                            }
                         }
                     }
                     Ok(())
@@ -3169,11 +3282,176 @@ impl ChaosRunner<'_> {
             })
             .map_err(|timeout| {
                 anyhow::anyhow!(
-                    "{err_prefix} within {}ms: last_mismatch={:?}: {timeout:#}",
-                    2 * RPC_READ_TIMEOUT_MS,
-                    last_mismatch
+                    "{err_prefix} within {budget_ms}ms: last_mismatch={last_mismatch:?}: {timeout:#}\n{}",
+                    world.cluster_recoverable_diagnostics(
+                        &hosts_owned,
+                        faulted_hosts,
+                        phase_start_ms
+                    )
                 )
             })
+    }
+
+    fn repair_healthy_core_except(
+        &mut self,
+        world: &mut SimWorld,
+        excluded_host: &str,
+    ) -> Result<()> {
+        world.repair_all_except(excluded_host);
+        for r in &self.core.remotes {
+            if r != excluded_host {
+                let _ = world.set_desktop_api_override(r, None);
+            }
+        }
+        world.github.clear_injected_faults();
+        for (name, h) in &world.servers {
+            if name == excluded_host {
+                continue;
+            }
+            h.storage_faults.clear();
+            h.failpoints.clear();
+            h.clock.reset_adjustments();
+            h.herdr.clear_injected_faults();
+            h.herdr.set_offline(false);
+        }
+        for c in world.clients.values() {
+            c.failpoints.clear();
+        }
+        let crashed_healthy_servers: Vec<String> = world
+            .servers
+            .iter()
+            .filter(|(n, h)| n.as_str() != excluded_host && h.server().is_none())
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in crashed_healthy_servers {
+            world.bounce_server(&name)?;
+        }
+        let crashed_clients: Vec<String> = world
+            .clients
+            .iter()
+            .filter(|(_, h)| h.client().is_none())
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in crashed_clients {
+            world.bounce_client_named(&name)?;
+        }
+        if let Some(auth_host) = self.faults.auth.revoked_host().map(str::to_owned)
+            && auth_host != excluded_host
+        {
+            self.oracle.check_auth_failed_zero_dials(world)?;
+            let new_dev_id = pair_host_on_primary_client(world, &auth_host)?;
+            self.faults.auth = AuthSessionState::Paired {
+                host: auth_host,
+                device_id: new_dev_id,
+            };
+            self.oracle.check_auth_failed_zero_dials(world)?;
+            world.hit("chaos.auth_revoke_recover");
+        }
+        self.faults
+            .partitioned_remotes
+            .retain(|h| h == excluded_host);
+        Ok(())
+    }
+
+    fn cleanup_healthy_schedules_and_autopilots(
+        &mut self,
+        world: &mut SimWorld,
+        excluded_host: &str,
+    ) -> Result<()> {
+        let seed = self.seed;
+        if self.wf.wf_host != excluded_host {
+            let wf_host = self.wf.wf_host.clone();
+            let wf_pid = self.wf.wf_pid.clone();
+            for (sid, _) in &self.wf.schedule_entries {
+                let toggle_params = json!({
+                    "host_id": wf_host,
+                    "schedule_id": sid,
+                    "enabled": false,
+                });
+                let mut last_err = None;
+                for attempt in 0..4usize {
+                    match world.client_call("schedule.toggle", toggle_params.clone(), Some(&wf_pid))
+                    {
+                        Ok(_) => {
+                            last_err = None;
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                            if attempt + 1 < 4 && wf_host != "local" {
+                                let _ = world.wait_until(RPC_READ_TIMEOUT_MS, |w| {
+                                    Ok(host_is_connected(w, PRIMARY_CLIENT, &wf_host))
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = last_err {
+                    return Err(err);
+                }
+            }
+            if self.profile.has_feature(ChaosFeature::Schedules)
+                && let Some(srv) = world.server(server_key(&wf_host))
+                && let Ok(snap) = srv.snapshot()
+            {
+                let mut pending_cardless: Vec<_> = snap
+                    .scheduled_runs
+                    .into_iter()
+                    .filter(|r| !r.creates_card && r.active())
+                    .collect();
+                pending_cardless.sort_by(|a, b| {
+                    (a.state != "queued", a.scheduled_at, a.number, a.id.as_str()).cmp(&(
+                        b.state != "queued",
+                        b.scheduled_at,
+                        b.number,
+                        b.id.as_str(),
+                    ))
+                });
+                for (idx, sr) in pending_cardless.into_iter().enumerate() {
+                    self.oracle.record_committed_scheduled_run(
+                        server_key(&wf_host),
+                        &sr.id,
+                        &sr.project_id,
+                        &sr.rule_id,
+                    );
+                    // [B-WORKER] Local agent worker reports cardless schedule completion on healthy host.
+                    let _ = world.server_call(
+                        server_key(&wf_host),
+                        "execution.report",
+                        json!({
+                            "schedule_run_id": sr.id,
+                            "state": "completed",
+                            "message": format!("chaos dirty-liveness schedule finish {idx}"),
+                            "request_key": format!("chaos-dirty-srep-{seed}-{idx}"),
+                        }),
+                    );
+                }
+            }
+        }
+        let healthy_autopilots: Vec<(String, String)> = self
+            .core
+            .tracked_autopilot_projects
+            .iter()
+            .filter(|(host, _)| host != excluded_host)
+            .cloned()
+            .collect();
+        for (ap_host, ap_pid) in healthy_autopilots {
+            let stop_params = json!({ "project_id": ap_pid });
+            if world
+                .client_call("autopilot.stop", stop_params.clone(), Some(&ap_pid))
+                .is_err()
+                && ap_host != "local"
+            {
+                let _ = world.wait_until(RPC_READ_TIMEOUT_MS, |w| {
+                    Ok(host_is_connected(w, PRIMARY_CLIENT, &ap_host))
+                });
+                let _ = world.client_call("autopilot.stop", stop_params, Some(&ap_pid));
+            }
+            self.core
+                .tracked_autopilot_projects
+                .remove(&(ap_host, ap_pid));
+        }
+        Ok(())
     }
 
     /// Defensively clears all active grey-failure injectors (storage faults and stream
@@ -4288,7 +4566,11 @@ impl ChaosRunner<'_> {
         //    servers/clients are running WITHOUT manually calling `reconnect` or
         //    `poll_remotes_once_async` yet!
         world.repair_all();
+        for r in &self.core.remotes {
+            let _ = world.set_desktop_api_override(r, None);
+        }
         self.clear_grey_faults(world);
+        self.faults.partitioned_remotes.clear();
         world.github.clear_injected_faults();
         for h in world.servers.values() {
             h.storage_faults.clear();
