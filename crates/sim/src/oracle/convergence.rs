@@ -10,7 +10,9 @@ use std::{
     path::Path,
 };
 
-use super::{StepSnapshotCache, entity_belongs_to_host, strip_host_prefix};
+use super::{
+    StepSnapshotCache, entity_belongs_to_host, normalize_client_host_id, strip_host_prefix,
+};
 use crate::world::SimWorld;
 
 pub(super) fn check_client_server_convergence_cached(
@@ -1238,4 +1240,178 @@ pub fn canonical_state_digest(world: &SimWorld) -> u64 {
         }
     }
     h
+}
+
+/// Fast per-step online checker for server-side card monotonicity/presence and client-to-server
+/// committed-write monotonicity across all live servers and connected/live clients.
+#[derive(Default)]
+pub struct OnlineClientRywTracker {
+    /// `(host_name, raw_card_id) -> (project_id, max_observed_server_revision)`
+    server_acked_cards: BTreeMap<(String, String), (String, u64)>,
+    /// `(client_name, norm_host, raw_card_id) -> max_observed_client_revision`
+    client_observed_cards: BTreeMap<(String, String, String), u64>,
+}
+
+impl OnlineClientRywTracker {
+    /// Verifies on every live server and live client:
+    /// 1. Server-side monotonic `Card.revision` and non-regression of card presence in live projects.
+    /// 2. Client-side observed/cached `Card.revision` never regresses below previously observed
+    ///    server-committed revisions for non-conflicted cards.
+    /// 3. Authoritative live server `Card.revision` never falls below any revision previously
+    ///    observed by a live client.
+    ///
+    /// Returns `Ok(true)` if at least one live client card revision was verified.
+    pub(crate) fn check_step(
+        &mut self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+        step_label: &str,
+    ) -> Result<bool> {
+        let mut live_server_cards: BTreeMap<String, (String, BTreeMap<String, u64>)> =
+            BTreeMap::new();
+        let mut live_server_projects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        for (host_name, handle) in &world.servers {
+            if handle.server().is_none() {
+                continue;
+            }
+            let Some(snap) = cache.server(host_name) else {
+                continue;
+            };
+            let live_projects: BTreeSet<&str> =
+                snap.projects.iter().map(|p| p.id.as_str()).collect();
+            let cards_by_id: BTreeMap<&str, &Card> =
+                snap.cards.iter().map(|c| (c.id.as_str(), c)).collect();
+
+            for ((h, cid), (pid, prev_rev)) in &mut self.server_acked_cards {
+                if h != host_name || !live_projects.contains(pid.as_str()) {
+                    continue;
+                }
+                let Some(card) = cards_by_id.get(cid.as_str()) else {
+                    bail!(
+                        "[{host_name}] ONLINE CHECKER PRESENCE VIOLATION at {step_label}: ACKed card {cid} vanished from live project {pid}"
+                    );
+                };
+                ensure!(
+                    card.revision >= *prev_rev,
+                    "[{host_name}] ONLINE CHECKER MONOTONICITY VIOLATION at {step_label}: card {cid} revision regressed from {prev_rev} to {}",
+                    card.revision
+                );
+                *prev_rev = card.revision;
+            }
+
+            let mut srv_card_revs = BTreeMap::new();
+            for card in &snap.cards {
+                srv_card_revs.insert(card.id.clone(), card.revision);
+                self.server_acked_cards
+                    .entry((host_name.clone(), card.id.clone()))
+                    .and_modify(|(pid, rev)| {
+                        *pid = card.project_id.clone();
+                        if card.revision > *rev {
+                            *rev = card.revision;
+                        }
+                    })
+                    .or_insert_with(|| (card.project_id.clone(), card.revision));
+            }
+            let norm_host = normalize_client_host_id(host_name);
+            live_server_cards.insert(norm_host.clone(), (host_name.clone(), srv_card_revs));
+            live_server_projects.insert(
+                norm_host,
+                snap.projects.iter().map(|p| p.id.clone()).collect(),
+            );
+        }
+
+        let mut checked_client_ryw = false;
+        for client_name in world.client_names() {
+            let Some(merged) = cache.client(&client_name) else {
+                continue;
+            };
+            let summaries = world.client_host_summaries_on(&client_name);
+            let sync_items = world.client_sync_items_on(&client_name);
+            let conflict_cards: BTreeSet<(String, String)> = sync_items
+                .iter()
+                .filter(|it| matches!(it.state, SyncItemState::Conflict | SyncItemState::Failed))
+                .map(|it| {
+                    (
+                        normalize_client_host_id(&it.host_id),
+                        strip_host_prefix(&it.card_id),
+                    )
+                })
+                .collect();
+
+            for card in &merged.cards {
+                let host_id = merged
+                    .client
+                    .host_for(&card.id)
+                    .or_else(|| canban_types::split_qualified_host_id(&card.id).map(|(h, _)| h))
+                    .unwrap_or("local");
+                let norm_host = normalize_client_host_id(host_id);
+                let raw_cid = strip_host_prefix(&card.id);
+                let raw_pid = strip_host_prefix(&card.project_id);
+                if conflict_cards.contains(&(norm_host.clone(), raw_cid.clone())) {
+                    continue;
+                }
+
+                let host_connected = if norm_host == "local" {
+                    world.server("local-server").is_some()
+                } else {
+                    summaries
+                        .iter()
+                        .find(|s| s.id == norm_host)
+                        .is_some_and(|s| {
+                            matches!(s.connection, HostConnectionState::Connected { .. })
+                        })
+                };
+
+                let key = (client_name.clone(), norm_host.clone(), raw_cid.clone());
+                if let Some(&prev_rev) = self.client_observed_cards.get(&key) {
+                    ensure!(
+                        card.revision >= prev_rev,
+                        "[{client_name}][{norm_host}] ONLINE CLIENT RYW VIOLATION at {step_label}: Card {raw_cid} observed revision regressed from {prev_rev} to {}",
+                        card.revision
+                    );
+                }
+
+                // Cross-check against live server committed revision.
+                if let Some((srv_host, srv_revs)) = live_server_cards.get(&norm_host)
+                    && let Some(&srv_rev) = srv_revs.get(&raw_cid)
+                {
+                    ensure!(
+                        srv_rev >= card.revision,
+                        "[{client_name}][{srv_host}] ONLINE CLIENT-SERVER RYW VIOLATION at {step_label}: Card {raw_cid} live server revision ({srv_rev}) regressed below client-observed revision ({})",
+                        card.revision
+                    );
+                }
+
+                // Only record/advance baseline for cards belonging to live (non-archived) projects
+                // or when the authoritative server is offline.
+                let project_is_live = live_server_projects
+                    .get(&norm_host)
+                    .is_none_or(|projs| raw_pid.is_empty() || projs.contains(&raw_pid));
+                if project_is_live {
+                    self.client_observed_cards
+                        .entry(key)
+                        .and_modify(|prev| *prev = (*prev).max(card.revision))
+                        .or_insert(card.revision);
+                }
+                if host_connected {
+                    checked_client_ryw = true;
+                }
+            }
+        }
+
+        // Also ensure no live server ever regresses below any previously recorded client floor.
+        for ((client_name, norm_host, raw_cid), &min_rev) in &self.client_observed_cards {
+            if let Some((srv_host, srv_revs)) = live_server_cards.get(norm_host)
+                && let Some(&srv_rev) = srv_revs.get(raw_cid)
+            {
+                ensure!(
+                    srv_rev >= min_rev,
+                    "[{srv_host}] ONLINE SERVER RYW VIOLATION at {step_label}: Card {raw_cid} server revision ({srv_rev}) fell below client '{client_name}' committed floor ({min_rev})"
+                );
+            }
+        }
+
+        Ok(checked_client_ryw)
+    }
 }
