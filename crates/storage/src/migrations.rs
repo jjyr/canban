@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
 pub const CURRENT: u32 = 44;
@@ -1917,7 +1917,7 @@ fn github_up(tx: &Transaction<'_>) -> Result<()> {
     use rusqlite::params;
     tx.execute_batch("DELETE FROM github_issues; DELETE FROM events WHERE json_extract(data,'$.kind') IN ('github.comment','github.pr_comment','github.pr_review','github.issue_synced','github.pr_synced'); CREATE UNIQUE INDEX IF NOT EXISTS github_source_card ON cards(project_id,json_extract(data,'$.content.source.repository_id'),json_extract(data,'$.content.source.issue_id')) WHERE json_extract(data,'$.content.kind') IN ('github_issue','github_pr');")?;
     let db = super::Db { conn: tx };
-    let mut source_titles = std::collections::HashMap::new();
+    let mut source_titles = std::collections::BTreeMap::new();
     for c in db.list::<canban_types::Card>()? {
         db.save(&c)?;
         if let Some(source) = c.github_issue() {
@@ -2248,7 +2248,7 @@ fn remove_requests_up(tx: &Transaction<'_>) -> Result<()> {
         })?
         .collect::<std::result::Result<_, _>>()?
     };
-    let mut req_by_id = std::collections::HashMap::<String, Value>::new();
+    let mut req_by_id = std::collections::BTreeMap::<String, Value>::new();
     for (id, _, _, _, _, data) in &req_rows {
         if let Ok(v) = serde_json::from_str::<Value>(data) {
             req_by_id.insert(id.clone(), v);
@@ -2259,7 +2259,7 @@ fn remove_requests_up(tx: &Transaction<'_>) -> Result<()> {
         q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<_, _>>()?
     };
-    let mut req_to_attempt = std::collections::HashMap::<String, (String, u64)>::new();
+    let mut req_to_attempt = std::collections::BTreeMap::<String, (String, u64)>::new();
     let mut has_attempt = std::collections::HashSet::<String>::new();
     for (att_id, raw) in att_rows {
         let mut att: Value = serde_json::from_str(&raw)?;
@@ -2608,7 +2608,7 @@ fn remove_attempts_up(tx: &Transaction<'_>) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    let mut attempt_to_terminal = std::collections::HashMap::<String, String>::new();
+    let mut attempt_to_terminal = std::collections::BTreeMap::<String, String>::new();
     if has_attempts {
         let att_rows: Vec<(String, Option<String>, Option<String>, String)> = {
             let mut q =
@@ -3058,7 +3058,7 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
 fn allocate_short_id(
     kind: &str,
     old_id: &str,
-    existing: &HashMap<(String, String), String>,
+    existing: &BTreeMap<(String, String), String>,
     used: &mut HashSet<String>,
 ) -> String {
     if let Some(prev) = existing.get(&(kind.to_owned(), old_id.to_owned())) {
@@ -3088,7 +3088,7 @@ fn allocate_short_id(
     unreachable!()
 }
 
-fn remap_composite_id(s: &str, map: &HashMap<String, String>) -> String {
+fn remap_composite_id(s: &str, map: &BTreeMap<String, String>) -> String {
     if let Some(mapped) = map.get(s) {
         return mapped.clone();
     }
@@ -3114,9 +3114,9 @@ fn remap_composite_id(s: &str, map: &HashMap<String, String>) -> String {
 fn rewrite_rel_path(
     raw: &str,
     row_card_id: Option<&str>,
-    id_map: &HashMap<String, String>,
-    card_numbers: &HashMap<String, u64>,
-    path_map: Option<&mut HashMap<String, String>>,
+    id_map: &BTreeMap<String, String>,
+    card_numbers: &BTreeMap<String, u64>,
+    path_map: Option<&mut BTreeMap<String, String>>,
 ) -> String {
     let parts: Vec<&str> = raw.split('/').collect();
     let mut new_parts: Vec<String> = parts.iter().map(|s| (*s).to_owned()).collect();
@@ -3226,9 +3226,9 @@ fn rewrite_json_fields(
     v: &mut Value,
     parent_key: Option<&str>,
     row_card_id: Option<&str>,
-    id_map: &HashMap<String, String>,
-    card_numbers: &HashMap<String, u64>,
-    mut path_map: Option<&mut HashMap<String, String>>,
+    id_map: &BTreeMap<String, String>,
+    card_numbers: &BTreeMap<String, u64>,
+    mut path_map: Option<&mut BTreeMap<String, String>>,
 ) {
     match v {
         Value::String(s) => {
@@ -3299,8 +3299,8 @@ fn rewrite_json_fields(
 fn rewrite_json_exact_inverse(
     v: &mut Value,
     parent_key: Option<&str>,
-    id_rev: &HashMap<String, String>,
-    path_rev: &HashMap<String, String>,
+    id_rev: &BTreeMap<String, String>,
+    path_rev: &BTreeMap<String, String>,
 ) {
     match v {
         Value::String(s) => {
@@ -3412,7 +3412,7 @@ fn short_ids_up(tx: &Transaction<'_>) -> Result<()> {
          CREATE TABLE IF NOT EXISTS path_migrations(old_rel TEXT PRIMARY KEY, new_rel TEXT NOT NULL);",
     )?;
 
-    let mut existing_map: HashMap<(String, String), String> = HashMap::new();
+    let mut existing_map: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut used: HashSet<String> = HashSet::new();
     {
         let mut q = tx.prepare("SELECT kind, old_id, new_id FROM id_migrations")?;
@@ -3448,7 +3448,7 @@ fn short_ids_up(tx: &Transaction<'_>) -> Result<()> {
     }
 
     let mut new_mappings: Vec<(String, String, String)> = Vec::new();
-    let mut id_map: HashMap<String, String> = HashMap::new();
+    let mut id_map: BTreeMap<String, String> = BTreeMap::new();
     for ((_, old_id), new_id) in &existing_map {
         id_map.insert(old_id.clone(), new_id.clone());
     }
@@ -3472,7 +3472,7 @@ fn short_ids_up(tx: &Transaction<'_>) -> Result<()> {
     }
 
     // Collect card numbers (both old and new card IDs -> card number).
-    let mut card_numbers: HashMap<String, u64> = HashMap::new();
+    let mut card_numbers: BTreeMap<String, u64> = BTreeMap::new();
     {
         let mut q = tx.prepare("SELECT id, number FROM cards")?;
         for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))? {
@@ -3514,7 +3514,7 @@ fn short_ids_up(tx: &Transaction<'_>) -> Result<()> {
         }
     }
 
-    let mut path_map: HashMap<String, String> = HashMap::new();
+    let mut path_map: BTreeMap<String, String> = BTreeMap::new();
     {
         let mut q = tx.prepare("SELECT old_rel, new_rel FROM path_migrations")?;
         for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -3825,8 +3825,8 @@ fn short_ids_down(tx: &Transaction<'_>) -> Result<()> {
     if !table_exists(tx, "id_migrations")? {
         return Ok(());
     }
-    let mut rev_by_kind: HashMap<(String, String), String> = HashMap::new();
-    let mut id_rev: HashMap<String, String> = HashMap::new();
+    let mut rev_by_kind: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut id_rev: BTreeMap<String, String> = BTreeMap::new();
     {
         let mut q = tx.prepare("SELECT kind, old_id, new_id FROM id_migrations")?;
         for row in q.query_map([], |r| {
@@ -3841,7 +3841,7 @@ fn short_ids_down(tx: &Transaction<'_>) -> Result<()> {
             id_rev.insert(new_id, old_id);
         }
     }
-    let mut path_rev: HashMap<String, String> = HashMap::new();
+    let mut path_rev: BTreeMap<String, String> = BTreeMap::new();
     if table_exists(tx, "path_migrations")? {
         let mut q = tx.prepare("SELECT old_rel, new_rel FROM path_migrations")?;
         for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -4082,7 +4082,7 @@ fn short_ids_down(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-fn move_tree(src: &Path, dst: &Path, report_map: &HashMap<String, String>) -> Result<()> {
+fn move_tree(src: &Path, dst: &Path, report_map: &BTreeMap<String, String>) -> Result<()> {
     if !src.exists() {
         return Ok(());
     }
@@ -4138,7 +4138,7 @@ fn sync_git_card_refs(conn: &Connection, mappings: &[(String, String)]) -> Resul
             dirs.push(dir.to_owned());
         }
     }
-    let by_src: HashMap<&str, &str> = mappings
+    let by_src: BTreeMap<&str, &str> = mappings
         .iter()
         .map(|(s, d)| (s.as_str(), d.as_str()))
         .collect();
@@ -4203,10 +4203,10 @@ pub fn sync_paths(home: &Path, conn: &Connection) -> Result<()> {
             path_pairs.push(row?);
         }
     }
-    let mut proj_map = HashMap::new();
+    let mut proj_map = BTreeMap::new();
     let mut card_pairs = Vec::new();
-    let mut card_old_to_new = HashMap::new();
-    let mut file_id_map = HashMap::new();
+    let mut card_old_to_new = BTreeMap::new();
+    let mut file_id_map = BTreeMap::new();
     if table_exists(conn, "id_migrations")? {
         let mut q = conn.prepare("SELECT kind, old_id, new_id FROM id_migrations")?;
         for row in q.query_map([], |r| {
@@ -4247,7 +4247,7 @@ pub fn sync_paths(home: &Path, conn: &Connection) -> Result<()> {
         }
     }
 
-    let mut card_info: HashMap<String, (String, u64)> = HashMap::new();
+    let mut card_info: BTreeMap<String, (String, u64)> = BTreeMap::new();
     if table_exists(conn, "cards")? {
         let mut q = conn.prepare("SELECT id, project_id, number FROM cards")?;
         for row in q.query_map([], |r| {
@@ -4370,10 +4370,10 @@ fn sync_paths_down(home: &Path, conn: &Connection) -> Result<()> {
         }
     }
 
-    let mut rev_proj = HashMap::new();
-    let mut rev_card = HashMap::new();
+    let mut rev_proj = BTreeMap::new();
+    let mut rev_card = BTreeMap::new();
     let mut card_pairs_rev = Vec::new();
-    let mut rev_files = HashMap::new();
+    let mut rev_files = BTreeMap::new();
     if table_exists(conn, "id_migrations")? {
         let mut q = conn.prepare("SELECT kind, old_id, new_id FROM id_migrations")?;
         for row in q.query_map([], |r| {

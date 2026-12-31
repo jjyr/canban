@@ -1,6 +1,6 @@
 //! User dwell recording, Agent working segment flushing, and Insights activity queries.
 use super::*;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 const MAX_RECORD_BATCH: usize = 200;
 const MAX_DWELL_DURATION_MS: u64 = 12 * 60 * 60 * 1000;
@@ -198,7 +198,7 @@ fn build_agent_segment(
 fn clip_into_buckets(
     boundaries: &[u64],
     buckets: &mut [ActivityBucket],
-    agent_maps: &mut [HashMap<(String, String, String), u64>],
+    agent_maps: &mut [BTreeMap<(String, String, String), u64>],
     seg: &ActivitySegment,
 ) {
     if seg.end_ms <= seg.start_ms {
@@ -524,8 +524,8 @@ impl AppServer {
                 ..Default::default()
             })
             .collect();
-        let mut agent_maps: Vec<HashMap<(String, String, String), u64>> =
-            vec![HashMap::new(); buckets.len()];
+        let mut agent_maps: Vec<BTreeMap<(String, String, String), u64>> =
+            vec![BTreeMap::new(); buckets.len()];
 
         let (project, mut snapshot) = {
             let store = self.store.lock().unwrap();
@@ -645,7 +645,7 @@ impl AppServer {
             warm_cached_read: u64,
             sessions: std::collections::BTreeSet<String>,
             peak_context_fill_bps: u32,
-            by_mr: HashMap<(String, String), u64>,
+            by_mr: BTreeMap<(String, String), u64>,
         }
 
         const MIN_CACHE_BUST_WARM_TURNS: u64 = 2;
@@ -657,15 +657,15 @@ impl AppServer {
         let mut subagent_totals = UsageAccum::default();
         let mut context_totals = canban_types::ContextPressureStat::default();
         let mut buckets: Vec<UsageAccum> = vec![UsageAccum::default(); boundaries.len() - 1];
-        let mut by_model: HashMap<(String, String), GroupUsageAccum> = HashMap::new();
-        let mut by_runtime: HashMap<String, GroupUsageAccum> = HashMap::new();
+        let mut by_model: BTreeMap<(String, String), GroupUsageAccum> = BTreeMap::new();
+        let mut by_runtime: BTreeMap<String, GroupUsageAccum> = BTreeMap::new();
         let mut turn_decay: Vec<canban_types::TurnDecayBucket> = (0..5)
             .map(|i| canban_types::TurnDecayBucket {
                 bucket_id: i as u8,
                 ..Default::default()
             })
             .collect();
-        let mut threads: HashMap<String, ThreadCacheAccum> = HashMap::new();
+        let mut threads: BTreeMap<String, ThreadCacheAccum> = BTreeMap::new();
 
         let (history_start, top_cache_busters) = {
             let store = self.store.lock().unwrap();
@@ -975,7 +975,7 @@ impl AppServer {
             .map(|pid| super::resolve_project_id(db, pid).unwrap_or_else(|_| pid.to_owned()));
 
         let projects: Vec<Project> = db.list()?;
-        let project_columns: HashMap<String, Vec<String>> = projects
+        let project_columns: BTreeMap<String, Vec<String>> = projects
             .into_iter()
             .map(|proj| {
                 let cols = proj
@@ -1007,7 +1007,7 @@ impl AppServer {
         }
 
         // Load relevant resolution & rework events for candidate cards in one indexed query.
-        let mut events_by_card: HashMap<String, Vec<Event>> = HashMap::new();
+        let mut events_by_card: BTreeMap<String, Vec<Event>> = BTreeMap::new();
         {
             const EFFORT_EVENT_KINDS: &[&str] = &[
                 "review.merged",
@@ -1064,7 +1064,7 @@ impl AppServer {
         }
 
         // Load workflow_runs once for historical `decision == "rework"` fallback.
-        let mut runs_by_card: HashMap<String, Vec<WorkflowRun>> = HashMap::new();
+        let mut runs_by_card: BTreeMap<String, Vec<WorkflowRun>> = BTreeMap::new();
         for run in db.list::<WorkflowRun>()? {
             if let Some(cid) = run.card_id.as_deref().filter(|s| !s.is_empty())
                 && project_filter

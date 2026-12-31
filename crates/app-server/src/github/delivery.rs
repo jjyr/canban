@@ -447,7 +447,7 @@ impl AppServer {
         } else {
             let reviews: Vec<Value> =
                 client.pages(&format!("/repos/{}/pulls/{number}/reviews", old.repository))?;
-            let mut latest = std::collections::HashMap::new();
+            let mut latest = std::collections::BTreeMap::new();
             for r in &reviews {
                 if matches!(
                     r["state"].as_str(),

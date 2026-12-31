@@ -3,7 +3,7 @@
 use anyhow::Result;
 use canban_types::{ContextUsage, SessionTokenUsage, TokenUsage, TokenUsageSample};
 use rusqlite::params;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::Db;
 
@@ -223,9 +223,9 @@ impl Db<'_> {
     pub fn card_token_effort(
         &self,
         card_ids: &[String],
-    ) -> Result<HashMap<String, CardTokenEffortRow>> {
+    ) -> Result<BTreeMap<String, CardTokenEffortRow>> {
         if card_ids.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(BTreeMap::new());
         }
         let ids_json = serde_json::to_string(card_ids)?;
         let mut q = self.conn.prepare(
@@ -243,9 +243,9 @@ impl Db<'_> {
         struct Accum {
             total_tokens: u64,
             main_turns: u32,
-            by_mr: HashMap<(String, String), u64>,
+            by_mr: BTreeMap<(String, String), u64>,
         }
-        let mut map: HashMap<String, Accum> = HashMap::new();
+        let mut map: BTreeMap<String, Accum> = BTreeMap::new();
         let rows = q.query_map(params![ids_json], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -269,7 +269,7 @@ impl Db<'_> {
             let acc = map.entry(cid).or_insert_with(|| Accum {
                 total_tokens: 0,
                 main_turns: 0,
-                by_mr: HashMap::new(),
+                by_mr: BTreeMap::new(),
             });
             acc.total_tokens = acc.total_tokens.saturating_add(tokens);
             if !is_sub {
@@ -289,7 +289,7 @@ impl Db<'_> {
             };
             *acc.by_mr.entry((model_key, rt_key)).or_default() += tokens;
         }
-        let mut out = HashMap::with_capacity(map.len());
+        let mut out = BTreeMap::new();
         for (cid, acc) in map {
             let primary = acc
                 .by_mr
@@ -313,9 +313,9 @@ impl Db<'_> {
     pub fn card_agent_effort(
         &self,
         card_ids: &[String],
-    ) -> Result<HashMap<String, CardAgentEffortRow>> {
+    ) -> Result<BTreeMap<String, CardAgentEffortRow>> {
         if card_ids.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(BTreeMap::new());
         }
         let ids_json = serde_json::to_string(card_ids)?;
         let mut q = self.conn.prepare(
@@ -325,9 +325,9 @@ impl Db<'_> {
         )?;
         struct Accum {
             agent_ms: u64,
-            by_mr: HashMap<(String, String), u64>,
+            by_mr: BTreeMap<(String, String), u64>,
         }
-        let mut map: HashMap<String, Accum> = HashMap::new();
+        let mut map: BTreeMap<String, Accum> = BTreeMap::new();
         let rows = q.query_map(params![ids_json], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -344,7 +344,7 @@ impl Db<'_> {
             }
             let acc = map.entry(cid).or_insert_with(|| Accum {
                 agent_ms: 0,
-                by_mr: HashMap::new(),
+                by_mr: BTreeMap::new(),
             });
             acc.agent_ms = acc.agent_ms.saturating_add(dur);
             if let Ok(agent) = serde_json::from_str::<canban_types::AgentWorkData>(&raw_data) {
@@ -361,7 +361,7 @@ impl Db<'_> {
                 *acc.by_mr.entry((m, rt)).or_default() += dur;
             }
         }
-        let mut out = HashMap::with_capacity(map.len());
+        let mut out = BTreeMap::new();
         for (cid, acc) in map {
             let primary = acc
                 .by_mr

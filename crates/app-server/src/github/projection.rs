@@ -128,8 +128,8 @@ impl AppServer {
 }
 
 pub(crate) fn enrich_pr_events(client: &canban_github::Client, events: &mut [Event]) {
-    let mut activity_cache: std::collections::HashMap<(String, u64), Option<Value>> =
-        std::collections::HashMap::new();
+    let mut activity_cache: std::collections::BTreeMap<(String, u64), Option<Value>> =
+        std::collections::BTreeMap::new();
     for ev in events {
         if !matches!(
             ev.kind.as_str(),
