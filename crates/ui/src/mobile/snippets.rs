@@ -378,6 +378,10 @@ pub(super) fn snippets_sheet_body(
                                         {
                                             let _ = ui.operation_error.try_set(reason);
                                         } else {
+                                            crate::snippets::record_snippet_use(
+                                                ui,
+                                                snippet_primary.id.clone(),
+                                            );
                                             state.close_sheet();
                                         }
                                     } else {
@@ -423,6 +427,10 @@ pub(super) fn snippets_sheet_body(
                                 .on_press(move || {
                                     trigger_haptic(Haptic::Selection);
                                     if let Some(ref tid) = tid_insert {
+                                        crate::snippets::record_snippet_use(
+                                            ui,
+                                            snippet_insert.id.clone(),
+                                        );
                                         let body = snippet_insert.body.clone();
                                         ui.chats.composer.drafts_by_thread.update(|m| {
                                             m.insert(tid.clone(), body.clone());

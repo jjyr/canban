@@ -4,7 +4,10 @@
 //! (`mobile/chat_composer.rs`, `mobile/settings.rs`).
 
 use crate::presenter::{InFlightMutationKind, Ui, dispatch_complete};
-use canban_types::{PromptSnippet, PromptSnippetScope, Snapshot, ThreadOwner};
+use canban_types::{
+    AUTO_CHIP_MIN_USE_COUNT, PromptSnippet, PromptSnippetScope, STARTER_MINE_HISTORY_SNIPPET_ID,
+    Snapshot, ThreadOwner,
+};
 use serde_json::json;
 
 /// Maximum number of pinned 1-click snippet chips displayed in the Composer strip.
@@ -78,20 +81,52 @@ pub fn visible_snippets_for_context(
     (project, global)
 }
 
-/// Returns up to `max_chips` pinned snippets for the active context: Project-scoped pinned first,
-/// followed by Global pinned.
+/// Returns up to `max_chips` quick-trigger snippets for the active Composer context:
+/// 1. Pinned snippets first (Project-scoped pinned before Global pinned).
+/// 2. Any remaining slots (`max_chips - pinned.len()`) are auto-filled by the most frequently used
+///    unpinned visible snippets with `use_count >= AUTO_CHIP_MIN_USE_COUNT` (excluding the seeded
+///    starter snippet), ordered deterministically by `use_count DESC, last_used_at DESC, id ASC`.
 pub fn pinned_chips_for_context(
     snippets: &[PromptSnippet],
     active_project_id: Option<&str>,
     max_chips: usize,
 ) -> Vec<PromptSnippet> {
     let (project, global) = visible_snippets_for_context(snippets, active_project_id, "");
-    project
-        .into_iter()
+    let mut chips: Vec<PromptSnippet> = project
+        .iter()
         .filter(|s| s.pinned)
-        .chain(global.into_iter().filter(|s| s.pinned))
+        .chain(global.iter().filter(|s| s.pinned))
         .take(max_chips)
-        .collect()
+        .cloned()
+        .collect();
+    if chips.len() < max_chips {
+        let mut frequent: Vec<PromptSnippet> = project
+            .into_iter()
+            .chain(global)
+            .filter(|s| {
+                !s.pinned
+                    && s.use_count >= AUTO_CHIP_MIN_USE_COUNT
+                    && s.id != STARTER_MINE_HISTORY_SNIPPET_ID
+            })
+            .collect();
+        frequent.sort_by(|a, b| {
+            b.use_count
+                .cmp(&a.use_count)
+                .then_with(|| b.last_used_at.cmp(&a.last_used_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        chips.extend(frequent.into_iter().take(max_chips - chips.len()));
+    }
+    chips
+}
+
+/// Fire-and-forget usage counter bump (`snippet.record_use`) when a user sends or inserts a snippet.
+/// Non-blocking and does not bump snippet `revision`.
+pub fn record_snippet_use(ui: Ui, id: String) {
+    if id.is_empty() {
+        return;
+    }
+    dispatch_complete(ui, "snippet.record_use", json!({ "id": id }), |_| {});
 }
 
 /// Collapses whitespace/newlines in a snippet body into a compact transparent preview string.

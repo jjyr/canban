@@ -1834,12 +1834,14 @@ pub const MAX_PROMPT_SNIPPET_BODY_CHARS: usize = 8192;
 /// Stable ID of the one-time seeded starter snippet that asks the agent to mine snippets from history.
 pub const STARTER_MINE_HISTORY_SNIPPET_ID: &str = "snip-starter-mine-history";
 /// Default title of the one-time seeded starter snippet.
-pub const STARTER_MINE_HISTORY_SNIPPET_TITLE: &str = "Mine snippets from history";
+pub const STARTER_MINE_HISTORY_SNIPPET_TITLE: &str = "Recommend snippets";
 /// Default single-sentence plain-text body of the one-time seeded starter snippet.
 pub const STARTER_MINE_HISTORY_SNIPPET_BODY: &str =
     "Review my recent chat history and suggest reusable prompt snippets to add.";
 /// Default sort order for the starter snippet so user-created snippets (`0`) always sort above it.
 pub const STARTER_MINE_HISTORY_SNIPPET_SORT_ORDER: i64 = 1000;
+/// Minimum usage count required before an unpinned snippet auto-fills an empty Composer chip slot.
+pub const AUTO_CHIP_MIN_USE_COUNT: u64 = 2;
 
 /// Default maximum number of user prompts returned by `chat.user_prompts.list`.
 pub const DEFAULT_USER_PROMPTS_LIMIT: usize = 100;
@@ -1902,6 +1904,10 @@ pub struct PromptSnippet {
     pub sort_order: i64,
     #[serde(default)]
     pub revision: u64,
+    #[serde(default)]
+    pub use_count: u64,
+    #[serde(default)]
+    pub last_used_at: u64,
     pub created_at: u64,
     pub updated_at: u64,
 }

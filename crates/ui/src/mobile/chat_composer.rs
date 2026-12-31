@@ -1332,7 +1332,9 @@ impl MobileComposerDock {
                             .gap_1p5();
                         for chip in chips {
                             let tid_send = tid_pin.clone();
+                            let chip_id = chip.id.clone();
                             let body_send = chip.body.clone();
+                            let is_pinned = chip.pinned;
                             row = row.child(
                                 press_target()
                                     .min_h(px(44.))
@@ -1352,6 +1354,11 @@ impl MobileComposerDock {
                                             )
                                         {
                                             let _ = ui.operation_error.try_set(reason);
+                                        } else {
+                                            crate::snippets::record_snippet_use(
+                                                ui,
+                                                chip_id.clone(),
+                                            );
                                         }
                                     })
                                     .child(
@@ -1368,10 +1375,17 @@ impl MobileComposerDock {
                                             .gap_1()
                                             .pointer_events(PointerEvents::None)
                                             .child(
-                                                icon_tinted(Icon::Pin, ACCENT)
-                                                    .w(px(11.5))
-                                                    .h(px(11.5))
-                                                    .flex_shrink_0(),
+                                                icon_tinted(
+                                                    if is_pinned {
+                                                        Icon::Pin
+                                                    } else {
+                                                        Icon::Bookmark
+                                                    },
+                                                    if is_pinned { ACCENT } else { MUTED },
+                                                )
+                                                .w(px(11.5))
+                                                .h(px(11.5))
+                                                .flex_shrink_0(),
                                             )
                                             .child(
                                                 text(chip.title)

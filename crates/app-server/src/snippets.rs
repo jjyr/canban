@@ -33,6 +33,7 @@ impl AppServer {
             "snippet.list" => self.snippet_list_rpc(p),
             "snippet.create" => self.snippet_create_rpc(p),
             "snippet.update" => self.snippet_update_rpc(p),
+            "snippet.record_use" => self.snippet_record_use_rpc(p),
             "snippet.delete" => self.snippet_delete_rpc(p),
             other => bail!("unknown snippet method '{other}'"),
         }
@@ -121,6 +122,8 @@ impl AppServer {
                 pinned,
                 sort_order,
                 revision: 1,
+                use_count: 0,
+                last_used_at: 0,
                 created_at: now,
                 updated_at: now,
             };
@@ -203,6 +206,27 @@ impl AppServer {
             Ok(json!({
                 "snippet": snippet,
                 "revision": snippet.revision,
+            }))
+        })
+    }
+
+    fn snippet_record_use_rpc(&self, p: Value) -> Result<Value> {
+        let id = p["id"]
+            .as_str()
+            .or_else(|| p["snippet_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("snippet id is required"))?
+            .to_owned();
+        let now = self.now_ms();
+
+        self.mutate("snippet.record_use", &p, |db| {
+            let recorded = db.record_prompt_snippet_use(&id, now)?;
+            let snippet = db.get_prompt_snippet(&id)?;
+            Ok(json!({
+                "id": id,
+                "recorded": recorded,
+                "snippet": snippet,
             }))
         })
     }

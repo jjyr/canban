@@ -325,7 +325,9 @@ fn assert_prompt_snippets_parity(
                 && cs.body == ss.body
                 && cs.pinned == ss.pinned
                 && cs.sort_order == ss.sort_order
-                && cs.revision == ss.revision,
+                && cs.revision == ss.revision
+                && cs.use_count == ss.use_count
+                && cs.last_used_at == ss.last_used_at,
             "[{ctx}] PROMPT_SNIPPET '{raw_id}' DIVERGED: server={ss:?} client={cs:?}"
         );
     }

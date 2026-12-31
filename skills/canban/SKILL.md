@@ -281,7 +281,7 @@ When the user asks to review chat history and suggest reusable snippets (for exa
 4. **Apply strict scope litmus test & audit every existing snippet**:
    - **Scope litmus test**: If a snippet's body can be pasted verbatim into another repository without changing any branch name, command, tool, or domain term, it **MUST** be `global`—never tag a repo-agnostic prompt `project` just because you are mining inside a project thread. Use `project` only when the prompt genuinely depends on repo-specific commands, base branches, tools, board workflows, or domain terms, and name that repo-specific anchor clearly in the body.
    - When mining inside a **project thread**, prioritize surfacing genuine `project`-specific workflows first before filling remaining slots with `global` habits.
-   - Audit **every** existing snippet (excluding the starter snippet `Mine snippets from history`):
+   - Audit **every** existing snippet (excluding the starter snippet `Recommend snippets`):
      - Suppress duplicates already covered by existing snippets.
      - Propose an **`Update`** (referencing its `id` and stating what changes) when an existing snippet's body can be meaningfully improved **or its scope is misclassified** (e.g. a universal habit saved as `project` should be promoted to `global`).
    - If history is sparse or has few patterns with `≥ 2` non-slash occurrences, propose only what is truly supported (even 0–1 items) and explicitly note that more history is needed—never pad with filler.

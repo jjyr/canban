@@ -1692,10 +1692,22 @@ fn project_autopilots_down(tx: &Transaction<'_>) -> Result<()> {
 }
 
 fn starter_prompt_snippet_up(tx: &Transaction<'_>) -> Result<()> {
+    if !has_column(tx, "prompt_snippets", "use_count")? {
+        tx.execute(
+            "ALTER TABLE prompt_snippets ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !has_column(tx, "prompt_snippets", "last_used_at")? {
+        tx.execute(
+            "ALTER TABLE prompt_snippets ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     tx.execute(
         "INSERT OR IGNORE INTO prompt_snippets(\
-            id, scope, project_id, title, body, pinned, sort_order, revision, created_at, updated_at\
-         ) VALUES (?1, 'global', NULL, ?2, ?3, 0, ?4, 1, 0, 0)",
+            id, scope, project_id, title, body, pinned, sort_order, revision, use_count, last_used_at, created_at, updated_at\
+         ) VALUES (?1, 'global', NULL, ?2, ?3, 0, ?4, 1, 0, 0, 0, 0)",
         params![
             canban_types::STARTER_MINE_HISTORY_SNIPPET_ID,
             canban_types::STARTER_MINE_HISTORY_SNIPPET_TITLE,
@@ -1711,6 +1723,12 @@ fn starter_prompt_snippet_down(tx: &Transaction<'_>) -> Result<()> {
         "DELETE FROM prompt_snippets WHERE id = ?1 AND revision = 1",
         params![canban_types::STARTER_MINE_HISTORY_SNIPPET_ID],
     )?;
+    if has_column(tx, "prompt_snippets", "last_used_at")? {
+        tx.execute("ALTER TABLE prompt_snippets DROP COLUMN last_used_at", [])?;
+    }
+    if has_column(tx, "prompt_snippets", "use_count")? {
+        tx.execute("ALTER TABLE prompt_snippets DROP COLUMN use_count", [])?;
+    }
     Ok(())
 }
 

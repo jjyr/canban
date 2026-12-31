@@ -46,6 +46,7 @@ pub const PROMPT_SNIPPETS_REQUIRED_COVERAGE: &[&str] = &[
     "prompt_snippets.project_delete_cascade_verified",
     "prompt_snippets.multihost_routing_and_convergence_verified",
     "prompt_snippets.ui_projection_and_optimistic_verified",
+    "prompt_snippets.frequency_autofill_verified",
     "prompt_snippets.user_prompts_rpc_and_mcp_verified",
     "prompt_snippets.mcp_snippet_tools_verified",
     "prompt_snippets.aggregate_byte_cap_enforced",
@@ -313,9 +314,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 .prompt_snippets
                 .iter()
                 .any(|s| s.id == STARTER_MINE_HISTORY_SNIPPET_ID
+                    && s.title == canban_types::STARTER_MINE_HISTORY_SNIPPET_TITLE
                     && !s.pinned
                     && s.sort_order == STARTER_MINE_HISTORY_SNIPPET_SORT_ORDER),
-            "fresh v44 server must contain seeded starter snippet with pinned=false and sort_order=1000"
+            "fresh v44 server must contain seeded starter snippet ('Recommend snippets') with pinned=false and sort_order=1000"
         );
         let mut mobile_snap = pre_snap.clone();
         mobile_snap.strip_for_mobile();
@@ -512,6 +514,80 @@ pub fn run(seed: u64) -> Result<u64> {
             "failed optimistic snippet update must roll back cleanly"
         );
         world.hit("prompt_snippets.ui_projection_and_optimistic_verified");
+
+        // 6b. Verify `snippet.record_use` increments `use_count` without bumping `revision`,
+        //     auto-fills empty Composer chip slots once `use_count >= 2`, and excludes the
+        //     starter snippet (`Recommend snippets`) from auto-fill even when used repeatedly.
+        let use_starter_res = world.client_call(
+            "snippet.record_use",
+            json!({ "id": STARTER_MINE_HISTORY_SNIPPET_ID }),
+            None,
+        )?;
+        ensure!(use_starter_res["recorded"] == json!(true));
+        world.client_call(
+            "snippet.record_use",
+            json!({ "id": STARTER_MINE_HISTORY_SNIPPET_ID }),
+            None,
+        )?;
+        world.client_call(
+            "snippet.record_use",
+            json!({ "id": STARTER_MINE_HISTORY_SNIPPET_ID }),
+            None,
+        )?;
+        // First use of `routed_global_snip` (use_count = 1 < 2): must NOT auto-fill yet.
+        let use1_res = world.client_call(
+            "snippet.record_use",
+            json!({ "id": routed_global_snip.id }),
+            None,
+        )?;
+        let use1_snip: PromptSnippet = serde_json::from_value(use1_res["snippet"].clone())?;
+        ensure!(
+            use1_snip.use_count == 1 && use1_snip.revision == routed_global_snip.revision,
+            "snippet.record_use must increment use_count without bumping revision"
+        );
+        let snap_after_use1 = world.server("local").context("local")?.snapshot()?;
+        let chips_after_use1 = pinned_chips_for_context(
+            &snap_after_use1.prompt_snippets,
+            Some(&local_proj),
+            MAX_PINNED_CHIPS,
+        );
+        ensure!(
+            chips_after_use1.len() == 2
+                && !chips_after_use1
+                    .iter()
+                    .any(|s| s.id == STARTER_MINE_HISTORY_SNIPPET_ID),
+            "starter snippet and use_count=1 snippet must not auto-fill composer chips"
+        );
+        // Second use of `routed_global_snip` (use_count = 2 >= AUTO_CHIP_MIN_USE_COUNT):
+        // must auto-fill the 3rd slot right behind the 2 pinned chips (p1, g1).
+        world.advance(std::time::Duration::from_millis(50))?;
+        let use2_res = world.client_call(
+            "snippet.record_use",
+            json!({ "id": routed_global_snip.id }),
+            None,
+        )?;
+        let use2_snip: PromptSnippet = serde_json::from_value(use2_res["snippet"].clone())?;
+        ensure!(
+            use2_snip.use_count == 2
+                && use2_snip.last_used_at >= use1_snip.last_used_at
+                && use2_snip.revision == routed_global_snip.revision,
+            "second snippet.record_use must reach use_count=2 without bumping revision"
+        );
+        let snap_after_use2 = world.server("local").context("local")?.snapshot()?;
+        let chips_after_use2 = pinned_chips_for_context(
+            &snap_after_use2.prompt_snippets,
+            Some(&local_proj),
+            MAX_PINNED_CHIPS,
+        );
+        ensure!(
+            chips_after_use2.len() == 3
+                && chips_after_use2[0].id == p1.id
+                && chips_after_use2[1].id == g1.id
+                && chips_after_use2[2].id == routed_global_snip.id
+                && !chips_after_use2[2].pinned,
+            "frequent unpinned snippet (use_count=2) must auto-fill 3rd composer chip slot behind pinned chips"
+        );
+        world.hit("prompt_snippets.frequency_autofill_verified");
 
         // 7a. Verify `chat.user_prompts.list` RPC and MCP tools (`canban_list_user_prompts`,
         //     `canban_list_snippets`, `canban_create_snippet`, `canban_update_snippet`), plus

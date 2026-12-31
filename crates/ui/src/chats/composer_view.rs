@@ -905,15 +905,18 @@ fn snippets_popover_body(
         if tid.is_empty() {
             return;
         }
+        let snippet_id = snippet.id.clone();
         let outcome = state::send_or_queue_text(ui, tid, snippet.body);
         if let state::DirectSendOutcome::Blocked(reason) = outcome {
             let _ = ui.operation_error.try_set(reason);
         } else {
+            crate::snippets::record_snippet_use(ui, snippet_id);
             popovers.close_if(&state::ComposerPopover::Snippets);
         }
     };
 
-    let trigger_insert = move |body: String| {
+    let trigger_insert = move |snippet_id: String, body: String| {
+        crate::snippets::record_snippet_use(ui, snippet_id);
         ui.chats.draft.set(body);
         popovers.close_if(&state::ComposerPopover::Snippets);
         ui.chats.composer_focus.update(|n| *n += 1);
@@ -1256,8 +1259,11 @@ fn snippets_popover_body(
                                     .flex_shrink_0()
                                     .hover(|s| s.bg(SELECTED))
                                     .accessibility_label("Insert into draft")
-                                    .on_press(move || {
-                                        trigger_insert(body_insert.clone());
+                                    .on_press({
+                                        let id_insert = snippet.id.clone();
+                                        move || {
+                                            trigger_insert(id_insert.clone(), body_insert.clone());
+                                        }
                                     })
                                     .child(icon_tinted(Icon::Edit, MUTED).w(px(12.5)).h(px(12.5))),
                             )
@@ -2226,8 +2232,10 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
                             .gap_1p5();
                         for chip in chips {
                             let tid_send = tid.clone();
+                            let chip_id = chip.id.clone();
                             let body_send = chip.body.clone();
                             let tooltip_body = chip.body.clone();
+                            let is_pinned = chip.pinned;
                             row = row.child(
                                 view()
                                     .tooltip(hint_tooltip(tooltip_body).placement(Placement::Top))
@@ -2255,13 +2263,25 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
                                                     )
                                                 {
                                                     let _ = ui.operation_error.try_set(reason);
+                                                } else {
+                                                    crate::snippets::record_snippet_use(
+                                                        ui,
+                                                        chip_id.clone(),
+                                                    );
                                                 }
                                             })
                                             .child(
-                                                icon_tinted(Icon::Pin, ACCENT)
-                                                    .w(px(11.))
-                                                    .h(px(11.))
-                                                    .flex_shrink_0(),
+                                                icon_tinted(
+                                                    if is_pinned {
+                                                        Icon::Pin
+                                                    } else {
+                                                        Icon::Bookmark
+                                                    },
+                                                    if is_pinned { ACCENT } else { MUTED },
+                                                )
+                                                .w(px(11.))
+                                                .h(px(11.))
+                                                .flex_shrink_0(),
                                             )
                                             .child(
                                                 label(chip.title)
