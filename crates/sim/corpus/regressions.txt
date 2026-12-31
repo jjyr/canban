@@ -55,3 +55,5 @@ chaos 14956034637300193631 60 # Scale ApiOrSchemaUpgrade TCP+Noise_XX handshake 
 chaos 10815351953274351287 60 # Pin WireDedupAudit server_boot_generation to client in-order host/resync lifecycle under 1-3s WAN latency
 chaos 18002811862493495555 60 # Pin WireDedupAudit server_boot_generation to client in-order host/resync lifecycle across multi-bounce remote-b
 chaos 10650667323365609920 60 # Scope synthetic inflight-pre-steer chunk marker by provider session_id so new sessions on same thread do not collide with prior prompt_seq=1
+chaos 3033163221387781411 60 # Global Prompt Snippets CRDT sync on pair/re-pair
+chaos 8091256876768024239 60 # Pi steer scripted turn queue leak

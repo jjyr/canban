@@ -395,7 +395,7 @@ impl ChaosProfile {
         weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 4 } else { 0 };
         weights[AUTOPILOT_OP_KIND] = 4;
         weights[API_OR_SCHEMA_UPGRADE_OP_KIND] = 3;
-        weights[GREY_FAULT_OP_KIND] = 14;
+        weights[GREY_FAULT_OP_KIND] = 18;
 
         if !enable_env_sync {
             weights[10] = 0;
@@ -960,7 +960,7 @@ impl ChaosProfile {
         weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 4 } else { 0 };
         weights[AUTOPILOT_OP_KIND] = 4;
         weights[API_OR_SCHEMA_UPGRADE_OP_KIND] = 4;
-        weights[GREY_FAULT_OP_KIND] = 9;
+        weights[GREY_FAULT_OP_KIND] = 14;
 
         // Zero out weights for disabled subsystems so op selection never wastes steps.
         if !enable_env_sync {
