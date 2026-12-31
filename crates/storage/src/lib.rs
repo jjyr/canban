@@ -1327,11 +1327,15 @@ impl Db<'_> {
             "storage counter invariant violated: empty counter key"
         );
         let prev = if canban_types::DST_ASSERT_ENABLED {
-            self.conn
+            match self
+                .conn
                 .query_row("SELECT value FROM counters WHERE id=?1", [key], |r| {
                     r.get::<_, u64>(0)
-                })
-                .ok()
+                }) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Some(0),
+                Err(_) => None,
+            }
         } else {
             None
         };
@@ -1341,11 +1345,13 @@ impl Db<'_> {
                 .query_row("SELECT value FROM counters WHERE id=?1", [key], |r| {
                     r.get(0)
                 })?;
-        canban_types::dst_assert_eq!(
-            value,
-            prev.unwrap_or(0) + 1,
-            "storage counter monotonicity invariant violated for key {key}"
-        );
+        if let Some(prev) = prev {
+            canban_types::dst_assert_eq!(
+                value,
+                prev + 1,
+                "storage counter monotonicity invariant violated for key {key}"
+            );
+        }
         assert!(
             value >= 1,
             "storage counter invariant violated: counter {key} must be >= 1 after increment, got {value}"

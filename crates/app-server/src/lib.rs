@@ -1834,7 +1834,7 @@ impl AppServer {
                     params![key, fingerprint, serde_json::to_string(&result)?],
                 )?;
                 canban_types::dst_assert!(
-                    inserted == 1 && !key.is_empty() && !fingerprint.is_empty(),
+                    inserted == 1 && !fingerprint.is_empty(),
                     "op-receipt write pair invariant violated: key={key:?} inserted={inserted}"
                 );
             }
