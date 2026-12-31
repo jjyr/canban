@@ -13,7 +13,7 @@ use canban_pty::host::Host;
 use canban_storage::env::SCOPE_PROJECT;
 use canban_types::WorkflowStep;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ExportedDraft {
@@ -220,7 +220,7 @@ struct ImportOutcome {
 
 const ARCHIVED_BUNDLE_SUFFIX: &str = ".canban.tar.zst";
 
-#[derive(Hash, PartialEq, Eq)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct ActivitySegmentKey {
     kind: String,
     start_ms: u64,
@@ -1448,7 +1448,7 @@ impl AppServer {
             if !records.activity_segments.is_empty() {
                 // `Db::delete_project` keeps historical `activity_segments` for Insights,
                 // so skip already-present segments when restoring onto the same host.
-                let mut existing_counts: HashMap<ActivitySegmentKey, usize> = HashMap::new();
+                let mut existing_counts: BTreeMap<ActivitySegmentKey, usize> = BTreeMap::new();
                 db.for_each_activity_segment(0, i64::MAX as u64, Some(&pid), None, |seg| {
                     *existing_counts
                         .entry(activity_segment_key(&seg)?)

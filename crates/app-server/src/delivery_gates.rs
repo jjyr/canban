@@ -7,8 +7,7 @@
 //! test runs do not hold any main-checkout lock. Remote GitHub PR actions serialize per `card_id`.
 
 use super::*;
-use std::collections::HashMap;
-use std::hash::Hash;
+use std::collections::BTreeMap;
 
 pub(crate) type CheckoutGateKey = PathBuf;
 
@@ -79,18 +78,18 @@ impl Drop for GateGuard {
 }
 
 pub(crate) struct KeyedGateTable<K> {
-    entries: Mutex<HashMap<K, Arc<Gate>>>,
+    entries: Mutex<BTreeMap<K, Arc<Gate>>>,
 }
 
 impl<K> Default for KeyedGateTable<K> {
     fn default() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: Mutex::new(BTreeMap::new()),
         }
     }
 }
 
-impl<K: Eq + Hash + Clone> KeyedGateTable<K> {
+impl<K: Ord + Clone> KeyedGateTable<K> {
     pub(crate) fn gate(&self, key: K) -> Arc<Gate> {
         let mut entries = self.entries.lock().unwrap();
         if entries.len() > 256 {
