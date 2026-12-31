@@ -121,14 +121,23 @@ def extract_headline(error: str, fingerprint: str = "") -> str:
     return "simulation failure"
 
 
+def _strict_nonneg_int(value: Any) -> Optional[int]:
+    """Strict non-negative integer check (rejects bool, float, str, and negative ints)."""
+    return value if type(value) is int and value >= 0 else None
+
+
+def _strict_int_or_zero(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
 def report_has_failure(report: Optional[dict[str, Any]], rc: Optional[int] = None) -> bool:
     if rc is not None and rc != 0:
         return True
     if not report:
         return False
-    if int(report.get("failed") or 0) > 0:
+    if _strict_int_or_zero(report.get("failed")) > 0:
         return True
-    if int(report.get("timed_out") or 0) > 0:
+    if _strict_int_or_zero(report.get("timed_out")) > 0:
         return True
     if report.get("failures"):
         return True
@@ -138,6 +147,202 @@ def report_has_failure(report: Optional[dict[str, Any]], rc: Optional[int] = Non
     if cov.get("never_gate_passed") is False:
         return True
     return False
+
+
+def fuzz_report_has_failure(report: Optional[dict[str, Any]], rc: Optional[int] = None) -> bool:
+    if rc is not None and rc != 0:
+        return True
+    if report is None:
+        return False
+    if report.get("passed") is not True:
+        return True
+    if report.get("error"):
+        return True
+    return False
+
+
+def canary_has_failure(canary_rc: Optional[int]) -> bool:
+    return canary_rc is not None and canary_rc != 0
+
+
+def vortex_report_has_failure(report: Optional[dict[str, Any]], rc: Optional[int] = None) -> bool:
+    if rc is not None and rc != 0:
+        return True
+    if report is None:
+        return False
+    if report.get("status") != "PASS":
+        return True
+    if report.get("failing_phase") or report.get("error"):
+        return True
+    cu = report.get("cold_upgrade")
+    if isinstance(cu, dict) and cu.get("status") not in (None, "PASS", "SKIPPED"):
+        return True
+    return False
+
+
+def _fuzz_phase_requested(
+    fuzz_report: Optional[dict[str, Any]],
+    fuzz_err: Optional[str],
+    fuzz_rc: Optional[int],
+) -> bool:
+    return fuzz_report is not None or fuzz_rc is not None or bool(fuzz_err and fuzz_err != "not provided")
+
+
+def _vortex_phase_requested(
+    vortex_report: Optional[dict[str, Any]],
+    vortex_err: Optional[str],
+    vortex_rc: Optional[int],
+) -> bool:
+    return vortex_report is not None or vortex_rc is not None or bool(vortex_err and vortex_err != "not provided")
+
+
+def _format_fuzz_result_line(
+    report: Optional[dict[str, Any]],
+    load_err: Optional[str],
+    rc: Optional[int],
+) -> str:
+    if report is None:
+        if rc is not None and rc != 0:
+            return f"FAIL (exit {rc}; report {load_err})"
+        if load_err and load_err != "not provided":
+            return f"MISSING ({load_err})"
+        return "NOT RUN"
+    status = "FAIL" if fuzz_report_has_failure(report, rc) else "PASS"
+    targets = report.get("targets") if isinstance(report.get("targets"), list) else []
+    seed = _strict_nonneg_int(report.get("seed"))
+    ops = _strict_nonneg_int(report.get("ops"))
+    elapsed = report.get("elapsed_secs")
+    elapsed_str = f"{float(elapsed):.1f}s" if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) else "n/a"
+    detail_parts = [f"{len(targets)} target(s)"]
+    if seed is not None:
+        detail_parts.append(f"seed={seed}")
+    if ops is not None:
+        detail_parts.append(f"ops={ops}")
+    detail_parts.append(f"in {elapsed_str}")
+    if report.get("error"):
+        detail_parts.append(extract_headline(str(report["error"])))
+    return f"{status} ({', '.join(detail_parts)})"
+
+
+def _format_canary_result_line(canary_rc: Optional[int]) -> str:
+    if canary_rc is None:
+        return "NOT RUN"
+    if canary_rc == 0:
+        return "PASS (expected non-zero failure probe verified)"
+    return f"FAIL (exit {canary_rc}; canary probe did not fail as expected)"
+
+
+def _format_vortex_result_line(
+    report: Optional[dict[str, Any]],
+    load_err: Optional[str],
+    rc: Optional[int],
+) -> str:
+    if report is None:
+        if rc is not None and rc != 0:
+            return f"FAIL (exit {rc}; report {load_err})"
+        if load_err and load_err != "not provided":
+            return f"MISSING ({load_err})"
+        return "NOT RUN"
+    status = "FAIL" if vortex_report_has_failure(report, rc) else "PASS"
+    mode = str(report.get("mode") or "unknown")
+    seed = _strict_nonneg_int(report.get("seed"))
+    ops = _strict_nonneg_int(report.get("ops"))
+    elapsed = report.get("elapsed_seconds")
+    elapsed_str = f"{float(elapsed):.1f}s" if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) else "n/a"
+    cu = report.get("cold_upgrade")
+    cu_status = str(cu.get("status")) if isinstance(cu, dict) and cu.get("status") else ("PASS" if isinstance(cu, dict) else "SKIPPED")
+    parts = [f"mode={mode}"]
+    if seed is not None:
+        parts.append(f"seed={seed}")
+    if ops is not None:
+        parts.append(f"ops={ops}")
+    parts.append(f"cold_upgrade={cu_status}")
+    failing_phase = report.get("failing_phase")
+    if failing_phase:
+        parts.append(f"failing_phase={failing_phase}")
+    parts.append(f"in {elapsed_str}")
+    return f"{status} ({', '.join(parts)})"
+
+
+def _format_vortex_repro_command(report: Optional[dict[str, Any]]) -> str:
+    if isinstance(report, dict) and isinstance(report.get("repro_command"), str) and report["repro_command"].strip():
+        return report["repro_command"].strip()
+    binary = str((report or {}).get("binary") or "./target/sim-release/canban")
+    seed = _strict_nonneg_int((report or {}).get("seed"))
+    dur = (report or {}).get("duration_requested")
+    prev_bin = (report or {}).get("prev_binary")
+    parts = ["python3", "scripts/vortex-lite.py", "--bin", binary]
+    if seed is not None:
+        parts.extend(["--seed", str(seed)])
+    if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0:
+        dur_str = str(int(dur)) if float(dur).is_integer() else str(dur)
+        parts.extend(["--duration", dur_str])
+    else:
+        parts.extend(["--duration", "45"])
+    if isinstance(prev_bin, str) and prev_bin.strip():
+        parts.extend(["--prev-binary", prev_bin.strip()])
+    return " ".join(parts)
+
+
+def _format_vortex_detail_bullets(report: Optional[dict[str, Any]], rc: Optional[int]) -> list[str]:
+    if not isinstance(report, dict):
+        return []
+    bullets: list[str] = []
+    seed = _strict_nonneg_int(report.get("seed"))
+    mode = report.get("mode") or "unknown"
+    phases = report.get("phases_passed") if isinstance(report.get("phases_passed"), list) else []
+    failing_phase = report.get("failing_phase")
+    cu = report.get("cold_upgrade")
+    if isinstance(cu, dict):
+        cu_status = cu.get("status") or "PASS"
+        prev_bin = cu.get("prev_binary") or report.get("prev_binary")
+        cu_detail = f"`{cu_status}`"
+        if prev_bin:
+            cu_detail += f" (prev=`{pathlib.Path(str(prev_bin)).name}`)"
+        wf_rev = cu.get("workflow_revision")
+        if wf_rev is not None:
+            cu_detail += f", workflow_rev=`{wf_rev}`"
+    else:
+        cu_detail = "`SKIPPED`"
+    bullets.append(
+        "- **Vortex-Lite**: "
+        f"`mode={mode}`, `seed={seed if seed is not None else 'n/a'}`, "
+        f"cold_upgrade={cu_detail}, `phases_passed={len(phases)}`"
+        + (f", `failing_phase={failing_phase}`" if failing_phase else "")
+    )
+    if vortex_report_has_failure(report, rc):
+        bullets.append(f"- **Vortex-Lite Repro**: `{_format_vortex_repro_command(report)}`")
+    return bullets
+
+
+def _extract_zero_hit_warnings(cov: Optional[dict[str, Any]]) -> list[str]:
+    """Collect deduplicated zero-hit `dst_mark!` / required / chaos-op names from a coverage block."""
+    if not isinstance(cov, dict):
+        return []
+    seen: set[str] = set()
+    warnings: list[str] = []
+
+    def _add(name: Any) -> None:
+        if isinstance(name, str) and name.strip() and name not in seen:
+            seen.add(name)
+            warnings.append(name)
+
+    for key in ("zero_hit_properties", "zero_hit_marks", "zero_hit_chaos_ops", "missing_required"):
+        items = cov.get(key)
+        if isinstance(items, list):
+            for entry in items:
+                if isinstance(entry, dict):
+                    _add(entry.get("name"))
+                else:
+                    _add(entry)
+
+    cold = cov.get("cold_top_10")
+    if isinstance(cold, list):
+        for entry in cold:
+            if isinstance(entry, dict) and _strict_nonneg_int(entry.get("count")) == 0:
+                _add(entry.get("name"))
+
+    return warnings
 
 
 def perf_report_has_failure(report: Optional[dict[str, Any]], rc: Optional[int] = None) -> bool:
@@ -309,6 +514,20 @@ def _format_repro_commands(
                 parts.append(f"--rtt-ms {primary_report['rtt_ms']}")
         parts.append("--assert-budgets")
         cmds.append(" ".join(parts))
+    elif primary_phase == "fuzz":
+        parts = [f"{base} fuzz --smoke"]
+        if primary_report is not None:
+            seed = _strict_nonneg_int(primary_report.get("seed"))
+            if seed is not None:
+                parts.append(f"--seed {seed}")
+            target = primary_report.get("target")
+            if isinstance(target, str) and target and target != "all":
+                parts.append(f"--target {target}")
+        cmds.append(" ".join(parts))
+    elif primary_phase == "canary":
+        cmds.append(f"{base} canary")
+    elif primary_phase == "vortex-lite":
+        cmds.append(_format_vortex_repro_command(primary_report))
     else:
         cmds.append(f"{base} corpus --jobs 4 --seed-timeout 60")
         cmds.append(f"{base} run --seeds 1 --assert-coverage --seed-timeout 60")
@@ -363,12 +582,22 @@ def format_issue(
     perf_report: Optional[dict[str, Any]] = None,
     perf_err: Optional[str] = None,
     perf_rc: Optional[int] = None,
+    fuzz_report: Optional[dict[str, Any]] = None,
+    fuzz_err: Optional[str] = None,
+    fuzz_rc: Optional[int] = None,
+    canary_rc: Optional[int] = None,
+    vortex_report: Optional[dict[str, Any]] = None,
+    vortex_err: Optional[str] = None,
+    vortex_rc: Optional[int] = None,
 ) -> tuple[str, str]:
     """Render `(title, body)` for a failed DST soak workflow run."""
     soak_failed = report_has_failure(soak_report, soak_rc)
     corpus_failed = report_has_failure(corpus_report, corpus_rc)
     gate_a_failed = report_has_failure(gate_a_report, gate_a_rc)
+    fuzz_failed = fuzz_report_has_failure(fuzz_report, fuzz_rc)
+    canary_failed = canary_has_failure(canary_rc)
     perf_failed = perf_report_has_failure(perf_report, perf_rc)
+    vortex_failed = vortex_report_has_failure(vortex_report, vortex_rc)
 
     primary_phase = "fallback"
     primary_report: Optional[dict[str, Any]] = None
@@ -392,9 +621,17 @@ def format_issue(
         failures = gate_a_report.get("failures") or []
         if failures:
             primary_failure = failures[0]
+    elif fuzz_failed:
+        primary_phase = "fuzz"
+        primary_report = fuzz_report
+    elif canary_failed:
+        primary_phase = "canary"
     elif perf_failed and perf_report is not None:
         primary_phase = "Perf Mode"
         primary_report = perf_report
+    elif vortex_failed:
+        primary_phase = "vortex-lite"
+        primary_report = vortex_report
 
     # 1. Title
     if primary_phase == "soak" and primary_report is not None:
@@ -417,10 +654,31 @@ def format_issue(
         else:
             detail = coverage_failure_summary(primary_report)
         title = _truncate_title(f"[DST] Scheduled DST {primary_phase} failed (", detail, ")")
+    elif primary_phase == "fuzz":
+        if primary_report is not None and primary_report.get("error"):
+            detail = extract_headline(str(primary_report["error"]))
+        elif fuzz_rc is not None:
+            detail = f"exit {fuzz_rc}"
+        else:
+            detail = "micro-fuzzer failure"
+        title = _truncate_title("[DST] Scheduled DST Micro-Fuzzers failed (", detail, ")")
+    elif primary_phase == "canary":
+        detail = f"exit {canary_rc}" if canary_rc is not None else "canary probe failed"
+        title = _truncate_title("[DST] Scheduled DST Canary probe failed (", detail, ")")
     elif primary_phase == "Perf Mode" and primary_report is not None:
         violations = primary_report.get("budget_violations") or []
         detail = _clean_single_line(str(violations[0])) if violations else "budget exceeded"
         title = _truncate_title("[DST] Scheduled DST Perf Mode failed (", detail, ")")
+    elif primary_phase == "vortex-lite":
+        if primary_report is not None:
+            fphase = str(primary_report.get("failing_phase") or "unknown")
+            vseed = _strict_nonneg_int(primary_report.get("seed"))
+            detail = f"{fphase} seed={vseed}" if vseed is not None else fphase
+        elif vortex_rc is not None:
+            detail = f"exit {vortex_rc}"
+        else:
+            detail = "real-process calibration failure"
+        title = _truncate_title("[DST] Scheduled DST Vortex-Lite failed (", detail, ")")
     else:
         ref_label = ref.strip() or "unknown"
         run_label = f"run #{run_number}" if run_number else "run #unknown"
@@ -451,6 +709,14 @@ def format_issue(
         sc_name = str(primary_failure.get("scenario") or "unknown")
         profile = primary_failure.get("profile")
         phase_scenario_cell = f"`{primary_phase}` / `{sc_name}` (`{profile}`)" if profile else f"`{primary_phase}` / `{sc_name}`"
+    elif primary_phase == "vortex-lite":
+        fphase = str((primary_report or {}).get("failing_phase") or "unknown")
+        phase_scenario_cell = f"`vortex-lite` / `{fphase}`"
+    elif primary_phase == "fuzz":
+        ftarget = str((primary_report or {}).get("target") or "all")
+        phase_scenario_cell = f"`fuzz` / `{ftarget}`"
+    elif primary_phase == "canary":
+        phase_scenario_cell = "`canary` / `canary` (probe failure)"
     elif primary_phase != "fallback":
         sc_name = str((primary_report or {}).get("scenario") or primary_phase)
         phase_scenario_cell = f"`{primary_phase}` / `{sc_name}` (gate failure)"
@@ -469,6 +735,14 @@ def format_issue(
         failing_seed_cell = f"`{seed_val}` (`ops={ops_val}`){timeout_tag}"
         fp = str(primary_failure.get("fingerprint") or "").strip()
         fingerprint_cell = f"`{_escape_table_cell(fp)}`" if fp else "n/a"
+    elif primary_phase in ("vortex-lite", "fuzz") and primary_report is not None:
+        seed_val = _strict_nonneg_int(primary_report.get("seed"))
+        ops_val = _strict_nonneg_int(primary_report.get("ops"))
+        if seed_val is not None:
+            failing_seed_cell = f"`{seed_val}` (`ops={ops_val}`)" if ops_val is not None else f"`{seed_val}`"
+        else:
+            failing_seed_cell = "n/a"
+        fingerprint_cell = "n/a"
     else:
         failing_seed_cell = "n/a"
         fingerprint_cell = "n/a"
@@ -519,6 +793,41 @@ def format_issue(
         else:
             perf_msg = f"Perf Mode budget check failed ({_format_perf_result_line(primary_report, perf_err, perf_rc)})"
         sections.append(f"## Failure Message\n\n{_fence_block(perf_msg, 'text')}")
+    elif primary_phase == "fuzz":
+        if primary_report is not None and primary_report.get("error"):
+            fuzz_msg = str(primary_report["error"])
+        else:
+            fuzz_msg = f"Micro-fuzzers failed ({_format_fuzz_result_line(fuzz_report, fuzz_err, fuzz_rc)})"
+        capped_fuzz = _truncate_utf8(
+            fuzz_msg,
+            MAX_ERROR_BLOCK_BYTES,
+            "\n... [error message truncated; see full log in workflow artifact]",
+        )
+        sections.append(f"## Failure Message\n\n{_fence_block(capped_fuzz, 'text')}")
+    elif primary_phase == "canary":
+        canary_msg = (
+            f"Canary probe failed ({_format_canary_result_line(canary_rc)}).\n"
+            "canban-sim canary is expected to exit non-zero to prove failure reporting has not rotted."
+        )
+        sections.append(f"## Failure Message\n\n{_fence_block(canary_msg, 'text')}")
+    elif primary_phase == "vortex-lite":
+        if primary_report is not None:
+            v_lines = [
+                f"Failing Phase: {primary_report.get('failing_phase') or 'unknown'}",
+                f"Mode: {primary_report.get('mode') or 'unknown'} | Seed: {primary_report.get('seed', 'n/a')}",
+                f"Cold Upgrade: {(primary_report.get('cold_upgrade') or {}).get('status', 'SKIPPED') if isinstance(primary_report.get('cold_upgrade'), dict) else 'SKIPPED'}",
+            ]
+            if primary_report.get("error"):
+                v_lines.append(f"Error: {primary_report['error']}")
+            vortex_msg = "\n".join(v_lines)
+        else:
+            vortex_msg = f"Vortex-Lite failed ({_format_vortex_result_line(vortex_report, vortex_err, vortex_rc)})"
+        capped_vortex = _truncate_utf8(
+            vortex_msg,
+            MAX_ERROR_BLOCK_BYTES,
+            "\n... [error message truncated; see full log in workflow artifact]",
+        )
+        sections.append(f"## Failure Message\n\n{_fence_block(capped_vortex, 'text')}")
     elif primary_report is not None:
         cov_msg = coverage_failure_summary(primary_report)
         sections.append(f"## Failure Message\n\n{_fence_block(cov_msg, 'text')}")
@@ -526,7 +835,14 @@ def format_issue(
         notes: list[str] = [
             "No structured failure JSON report was produced (build failure, runner crash, or corrupt report)."
         ]
-        for label, err_txt in (("corpus", corpus_err), ("Gate A", gate_a_err), ("Perf Mode", perf_err), ("soak", soak_err)):
+        for label, err_txt in (
+            ("corpus", corpus_err),
+            ("Micro-Fuzzers", fuzz_err),
+            ("Gate A", gate_a_err),
+            ("Perf Mode", perf_err),
+            ("soak", soak_err),
+            ("Vortex-Lite", vortex_err),
+        ):
             if err_txt and err_txt != "not provided":
                 notes.append(f"- {label} report: {err_txt}")
         if log_tail:
@@ -606,11 +922,18 @@ def format_issue(
         "## Coverage & Fault Gate Snapshot",
         "",
         f"- **Corpus**: {_format_phase_result_line(corpus_report, corpus_err, corpus_rc)}",
-        f"- **Gate A**: {_format_phase_result_line(gate_a_report, gate_a_err, gate_a_rc)}",
     ]
+    if _fuzz_phase_requested(fuzz_report, fuzz_err, fuzz_rc):
+        cov_lines.append(f"- **Micro-Fuzzers**: {_format_fuzz_result_line(fuzz_report, fuzz_err, fuzz_rc)}")
+    if canary_rc is not None:
+        cov_lines.append(f"- **Canary Probe**: {_format_canary_result_line(canary_rc)}")
+    cov_lines.append(f"- **Gate A**: {_format_phase_result_line(gate_a_report, gate_a_err, gate_a_rc)}")
     if _perf_phase_requested(perf_report, perf_err, perf_rc):
         cov_lines.append(f"- **Perf Mode**: {_format_perf_result_line(perf_report, perf_err, perf_rc)}")
     cov_lines.append(f"- **Chaos Soak**: {_format_phase_result_line(soak_report, soak_err, soak_rc)}")
+    if _vortex_phase_requested(vortex_report, vortex_err, vortex_rc):
+        cov_lines.append(f"- **Vortex-Lite**: {_format_vortex_result_line(vortex_report, vortex_err, vortex_rc)}")
+        cov_lines.extend(_format_vortex_detail_bullets(vortex_report, vortex_rc))
     soak_throughput = _format_soak_throughput(soak_report)
     if soak_throughput:
         cov_lines.append(f"- **Soak Throughput**: `{soak_throughput}`")
@@ -662,6 +985,11 @@ def format_issue(
         cold_str = _format_cold_top_10(cov_source)
         if cold_str:
             cov_lines.append(f"- **Coldest Properties (`cold_top_10`)**: {cold_str}")
+        zero_hit = _extract_zero_hit_warnings(cov_source)
+        if zero_hit:
+            shown_zero = ", ".join(f"`{name}`" for name in zero_hit[:15])
+            extra_zero = f" (+{len(zero_hit) - 15} more)" if len(zero_hit) > 15 else ""
+            cov_lines.append(f"- **Zero-Hit `dst_mark!` / Chaos Ops Warning**: {shown_zero}{extra_zero}")
     sections.append("\n".join(cov_lines))
 
     # 9. Checklist
@@ -707,14 +1035,31 @@ def format_step_summary(
     perf_report: Optional[dict[str, Any]] = None,
     perf_err: Optional[str] = None,
     perf_rc: Optional[int] = None,
+    fuzz_report: Optional[dict[str, Any]] = None,
+    fuzz_err: Optional[str] = None,
+    fuzz_rc: Optional[int] = None,
+    canary_rc: Optional[int] = None,
+    vortex_report: Optional[dict[str, Any]] = None,
+    vortex_err: Optional[str] = None,
+    vortex_rc: Optional[int] = None,
 ) -> str:
     """Render a concise Markdown summary for `$GITHUB_STEP_SUMMARY` (both pass and fail)."""
     any_failed = (
         report_has_failure(corpus_report, corpus_rc)
+        or fuzz_report_has_failure(fuzz_report, fuzz_rc)
+        or canary_has_failure(canary_rc)
         or report_has_failure(gate_a_report, gate_a_rc)
         or perf_report_has_failure(perf_report, perf_rc)
         or report_has_failure(soak_report, soak_rc)
-        or (soak_report is None and gate_a_report is None and corpus_report is None and perf_report is None)
+        or vortex_report_has_failure(vortex_report, vortex_rc)
+        or (
+            soak_report is None
+            and gate_a_report is None
+            and corpus_report is None
+            and perf_report is None
+            and fuzz_report is None
+            and vortex_report is None
+        )
     )
     badge = "FAILED" if any_failed else "PASSED"
     short_sha = commit[:7] if commit else "n/a"
@@ -726,11 +1071,23 @@ def format_step_summary(
         "| Phase | Result |",
         "| --- | --- |",
         f"| Corpus | {_escape_table_cell(_format_phase_result_line(corpus_report, corpus_err, corpus_rc))} |",
-        f"| Gate A | {_escape_table_cell(_format_phase_result_line(gate_a_report, gate_a_err, gate_a_rc))} |",
     ]
+    if _fuzz_phase_requested(fuzz_report, fuzz_err, fuzz_rc):
+        lines.append(f"| Micro-Fuzzers | {_escape_table_cell(_format_fuzz_result_line(fuzz_report, fuzz_err, fuzz_rc))} |")
+    if canary_rc is not None:
+        lines.append(f"| Canary Probe | {_escape_table_cell(_format_canary_result_line(canary_rc))} |")
+    lines.append(f"| Gate A | {_escape_table_cell(_format_phase_result_line(gate_a_report, gate_a_err, gate_a_rc))} |")
     if _perf_phase_requested(perf_report, perf_err, perf_rc):
         lines.append(f"| Perf Mode | {_escape_table_cell(_format_perf_result_line(perf_report, perf_err, perf_rc))} |")
     lines.append(f"| Chaos Soak | {_escape_table_cell(_format_phase_result_line(soak_report, soak_err, soak_rc))} |")
+    if _vortex_phase_requested(vortex_report, vortex_err, vortex_rc):
+        lines.append(f"| Vortex-Lite | {_escape_table_cell(_format_vortex_result_line(vortex_report, vortex_err, vortex_rc))} |")
+
+    if vortex_report is not None:
+        v_bullets = _format_vortex_detail_bullets(vortex_report, vortex_rc)
+        if v_bullets:
+            lines.append("")
+            lines.extend(v_bullets)
 
     if perf_report is not None:
         violations = perf_report.get("budget_violations") or []
@@ -774,6 +1131,11 @@ def format_step_summary(
         cold_str = _format_cold_top_10(cov)
         if cold_str:
             lines.append(f"- **Coldest Properties (`cold_top_10`)**: {cold_str}")
+        zero_hit = _extract_zero_hit_warnings(cov)
+        if zero_hit:
+            shown_zero = ", ".join(f"`{name}`" for name in zero_hit[:15])
+            extra_zero = f" (+{len(zero_hit) - 15} more)" if len(zero_hit) > 15 else ""
+            lines.append(f"- **Zero-Hit `dst_mark!` / Chaos Ops Warning**: {shown_zero}{extra_zero}")
     return "\n".join(lines) + "\n"
 
 
@@ -787,9 +1149,11 @@ def _write_text(path: str, content: str) -> None:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Format GitHub Issues and step summaries for Canban DST soak runs")
     parser.add_argument("--corpus-report", default=None)
+    parser.add_argument("--fuzz-report", default=None)
     parser.add_argument("--gate-a-report", default=None)
     parser.add_argument("--perf-report", default=None)
     parser.add_argument("--soak-report", default=None)
+    parser.add_argument("--vortex-json", "--vortex-report", dest="vortex_json", default=None)
     parser.add_argument("--log-file", default=None)
     parser.add_argument("--run-url", default="")
     parser.add_argument("--run-number", default="")
@@ -801,15 +1165,20 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--out-body", default=None)
     parser.add_argument("--out-summary", default=None)
     parser.add_argument("--corpus-rc", type=int, default=None)
+    parser.add_argument("--fuzz-rc", type=int, default=None)
+    parser.add_argument("--canary-rc", type=int, default=None)
     parser.add_argument("--gate-a-rc", type=int, default=None)
     parser.add_argument("--perf-rc", type=int, default=None)
     parser.add_argument("--soak-rc", type=int, default=None)
+    parser.add_argument("--vortex-rc", type=int, default=None)
 
     args = parser.parse_args(argv)
     corpus_report, corpus_err = load_report(args.corpus_report)
+    fuzz_report, fuzz_err = load_report(args.fuzz_report)
     gate_a_report, gate_a_err = load_report(args.gate_a_report)
     perf_report, perf_err = load_report(args.perf_report)
     soak_report, soak_err = load_report(args.soak_report)
+    vortex_report, vortex_err = load_report(args.vortex_json)
     log_tail = read_log_tail(args.log_file, MAX_LOG_TAIL_LINES)
 
     if args.out_summary:
@@ -829,6 +1198,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             perf_report=perf_report,
             perf_err=perf_err,
             perf_rc=args.perf_rc,
+            fuzz_report=fuzz_report,
+            fuzz_err=fuzz_err,
+            fuzz_rc=args.fuzz_rc,
+            canary_rc=args.canary_rc,
+            vortex_report=vortex_report,
+            vortex_err=vortex_err,
+            vortex_rc=args.vortex_rc,
         )
         _write_text(args.out_summary, summary)
 
@@ -853,6 +1229,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             perf_report=perf_report,
             perf_err=perf_err,
             perf_rc=args.perf_rc,
+            fuzz_report=fuzz_report,
+            fuzz_err=fuzz_err,
+            fuzz_rc=args.fuzz_rc,
+            canary_rc=args.canary_rc,
+            vortex_report=vortex_report,
+            vortex_err=vortex_err,
+            vortex_rc=args.vortex_rc,
         )
         if args.out_title:
             _write_text(args.out_title, title + "\n")

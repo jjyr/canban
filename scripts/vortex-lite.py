@@ -77,7 +77,7 @@ def resolve_binary(explicit_bin: str | None) -> Path:
     target_dirs.append(REPO / "target")
 
     for target_dir in target_dirs:
-        for profile in ("debug", "release"):
+        for profile in ("sim-release", "debug", "release"):
             candidate = target_dir / profile / "canban"
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return candidate.resolve()
@@ -1679,6 +1679,35 @@ def run_cold_upgrade_probe(
         shutil.rmtree(workspace, ignore_errors=True)
 
 
+def _build_repro_command(
+    *,
+    binary: Path,
+    seed: int,
+    ops: int,
+    duration: float,
+    active_writers: int,
+    prev_binary: Path | None,
+) -> str:
+    parts = [
+        "python3",
+        "scripts/vortex-lite.py",
+        "--bin",
+        str(binary),
+        "--seed",
+        str(seed),
+    ]
+    if duration > 0.0:
+        dur_str = str(int(duration)) if float(duration).is_integer() else str(duration)
+        parts.extend(["--duration", dur_str])
+    else:
+        parts.extend(["--ops", str(ops)])
+    if active_writers != 3:
+        parts.extend(["--active-writers", str(active_writers)])
+    if prev_binary is not None:
+        parts.extend(["--prev-binary", str(prev_binary)])
+    return " ".join(parts)
+
+
 def run_vortex_lite(
     binary: Path,
     seed: int,
@@ -1710,6 +1739,15 @@ def run_vortex_lite(
     local_ops_completed = 0
     multihost_cycles = 0
     phases_passed: list[str] = []
+    current_phase = "startup"
+    repro_command = _build_repro_command(
+        binary=binary,
+        seed=seed,
+        ops=ops,
+        duration=duration,
+        active_writers=active_writers,
+        prev_binary=prev_binary,
+    )
 
     try:
         proxy.start()
@@ -1801,6 +1839,7 @@ def run_vortex_lite(
             step = 0
             while time.monotonic() < deadline or cycle == 0:
                 cycle += 1
+                current_phase = "continuous_workload"
                 proxy.set_faults_enabled(True)
                 burst = rng.randint(3, 6)
                 for _ in range(burst):
@@ -1819,14 +1858,17 @@ def run_vortex_lite(
                 local_model.reconcile(lambda m, p=None: tcp_rpc(proxy.host, proxy.port, m, p))
 
                 # Multi-host Noise_XX fault cycle (delay + mid-stream RST + byte-level corrupt + reconcile).
+                current_phase = "noise_multihost_corrupt"
                 multihost.run_fault_cycle(canban_home, env, cycle)
                 multihost_cycles += 1
 
                 # Alternate real OS faults across cycles: SIGSTOP/SIGCONT and concurrent active-write SIGKILL.
                 if cycle % 2 == 1:
+                    current_phase = "sigstop_cont"
                     _run_sigstop_cycle(server, current_pid, proxy, local_model)
                     sigstop_events += 1
                 else:
+                    current_phase = "active_write_sigkill"
                     server, aw_stats = _run_active_write_sigkill_cycle(
                         binary=binary,
                         canban_home=canban_home,
@@ -1847,6 +1889,7 @@ def run_vortex_lite(
 
             # Ensure at least one SIGKILL cycle ran even for very short --duration values.
             if sigkill_restarts == 0:
+                current_phase = "active_write_sigkill"
                 server, aw_stats = _run_active_write_sigkill_cycle(
                     binary=binary,
                     canban_home=canban_home,
@@ -1868,6 +1911,7 @@ def run_vortex_lite(
             phases_passed.extend(["continuous_workload", "noise_multihost_corrupt", "sigstop_cont", "active_write_sigkill"])
         else:
             # Fast PR calibration mode (< 15s): deterministic proxy faults, SIGSTOP, multi-host Noise_XX corrupt, active-write SIGKILL.
+            current_phase = "noise_tcp_resets"
             proxy.set_faults_enabled(True)
             forced_pre_rst_at = max(1, ops // 4)
             forced_mid_req_rst_at = max(2, ops // 2)
@@ -1883,8 +1927,10 @@ def run_vortex_lite(
                     proxy.force_next_fault("mid_response_rst")
 
                 if step == sigstop_at:
+                    current_phase = "sigstop_cont"
                     _run_sigstop_cycle(server, current_pid, proxy, local_model)
                     sigstop_events += 1
+                    current_phase = "noise_tcp_resets"
                     proxy.set_faults_enabled(True)
 
                 _execute_local_mutation(rng, seed, step, workspace, local_model, call_with_recovery)
@@ -1921,11 +1967,13 @@ def run_vortex_lite(
                 phases_passed.append("sigstop_cont")
 
             # Phase 2: Real 2-process multi-host Noise_XX fault & byte-corruption probe.
+            current_phase = "noise_multihost_corrupt"
             multihost.run_fault_cycle(canban_home, env, cycle_idx=1)
             multihost_cycles += 1
             phases_passed.append("noise_multihost_corrupt")
 
             # Phase 3: Real concurrent active-write SIGKILL recovery.
+            current_phase = "active_write_sigkill"
             server, aw_stats = _run_active_write_sigkill_cycle(
                 binary=binary,
                 canban_home=canban_home,
@@ -1946,6 +1994,7 @@ def run_vortex_lite(
             phases_passed.append("active_write_sigkill")
 
         # Post-recovery liveness check on local host.
+        current_phase = "post_recovery_liveness"
         proxy.set_faults_enabled(False)
         if local_model.card_ids():
             target_cid = local_model.card_ids()[0]
@@ -1984,6 +2033,7 @@ def run_vortex_lite(
         phases_passed.append("post_recovery_liveness")
 
         # Graceful shutdown + direct on-disk SQLite integrity checks on BOTH hosts.
+        current_phase = "sqlite_integrity"
         tcp_rpc(proxy.host, proxy.port, "app.shutdown", {"expected_pid": server.pid})
         server.wait(timeout=15.0)
         server = None
@@ -1992,8 +2042,13 @@ def run_vortex_lite(
         sqlite_remote = multihost.shutdown_and_verify_sqlite()
         phases_passed.append("sqlite_integrity")
 
-        cold_upgrade_report: dict[str, Any] | None = None
+        cold_upgrade_report: dict[str, Any] = {
+            "status": "SKIPPED",
+            "prev_binary": None,
+            "curr_binary": str(binary),
+        }
         if prev_binary is not None:
+            current_phase = "cold_upgrade"
             cold_upgrade_report = run_cold_upgrade_probe(
                 prev_binary=prev_binary,
                 curr_binary=binary,
@@ -2011,8 +2066,12 @@ def run_vortex_lite(
             "ops": local_ops_completed,
             "duration_requested": duration,
             "binary": str(binary),
+            "prev_binary": str(prev_binary) if prev_binary is not None else None,
             "elapsed_seconds": elapsed_s,
             "phases_passed": phases_passed,
+            "failing_phase": None,
+            "error": None,
+            "repro_command": repro_command,
             "faults": {
                 "latency_injections": proxy.stats["latency_injections"],
                 "pre_forward_resets": proxy.stats["pre_forward_resets"],
@@ -2048,15 +2107,70 @@ def run_vortex_lite(
             "verified_final": verified_local_final,
             "sqlite": sqlite_local,
             "sqlite_remote": sqlite_remote,
+            "cold_upgrade": cold_upgrade_report,
         }
-        if cold_upgrade_report is not None:
-            report["cold_upgrade"] = cold_upgrade_report
 
         if report_json is not None:
             report_json.parent.mkdir(parents=True, exist_ok=True)
             report_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
         return report
+    except Exception as exc:
+        if report_json is not None:
+            elapsed_s = round(time.monotonic() - started_at, 3)
+            noise_stats = multihost.faulty_proxy.stats if multihost.faulty_proxy is not None else {}
+            if prev_binary is None:
+                cu_status = "SKIPPED"
+            elif current_phase == "cold_upgrade":
+                cu_status = "FAIL"
+            else:
+                cu_status = "NOT_REACHED"
+            fail_report: dict[str, Any] = {
+                "status": "FAIL",
+                "mode": "continuous" if duration > 0.0 else "fast",
+                "seed": seed,
+                "ops": local_ops_completed,
+                "duration_requested": duration,
+                "binary": str(binary),
+                "prev_binary": str(prev_binary) if prev_binary is not None else None,
+                "elapsed_seconds": elapsed_s,
+                "phases_passed": phases_passed,
+                "failing_phase": current_phase,
+                "error": f"{type(exc).__name__}: {exc}",
+                "repro_command": repro_command,
+                "faults": {
+                    "latency_injections": proxy.stats["latency_injections"],
+                    "pre_forward_resets": proxy.stats["pre_forward_resets"],
+                    "mid_request_resets": proxy.stats["mid_request_resets"],
+                    "mid_response_resets": proxy.stats["mid_response_resets"],
+                    "mid_stream_reset_burst_survived": mid_stream_reset_burst_survived,
+                    "transport_retries": transport_retries,
+                    "ambiguous_writes_reconciled": ambiguous_writes_reconciled,
+                    "sigstop_cont_cycles": sigstop_events,
+                    "sigkill_restarts": sigkill_restarts,
+                },
+                "multihost": {
+                    "cycles": multihost_cycles,
+                    "noise_rpcs_ok": multihost.noise_rpcs_ok,
+                    "delay_injections": noise_stats.get("delay_injections", 0),
+                    "mid_stream_resets": noise_stats.get("mid_stream_resets", 0),
+                    "rst_rejections": multihost.rst_rejections,
+                    "byte_corruptions": noise_stats.get("byte_corruptions", 0),
+                    "corrupt_rejections": multihost.corrupt_rejections,
+                    "reconnects_ok": multihost.reconnects_ok,
+                },
+                "cold_upgrade": {
+                    "status": cu_status,
+                    "prev_binary": str(prev_binary) if prev_binary is not None else None,
+                    "curr_binary": str(binary),
+                },
+            }
+            try:
+                report_json.parent.mkdir(parents=True, exist_ok=True)
+                report_json.write_text(json.dumps(fail_report, indent=2) + "\n", encoding="utf-8")
+            except OSError:
+                pass
+        raise
     finally:
         proxy.close()
         multihost.close()
@@ -2142,8 +2256,8 @@ def main(argv: list[str] | None = None) -> int:
     v = report["verified_final"]
     phases = ",".join(report["phases_passed"])
     upg_part = ""
-    if "cold_upgrade" in report:
-        cu = report["cold_upgrade"]
+    cu = report.get("cold_upgrade")
+    if isinstance(cu, dict) and cu.get("status") == "PASS":
         upg_part = (
             f" | cold_upgrade(cards={cu['retained']['cards']}, wf_rev={cu['workflow_revision']}, "
             f"sqlite={cu['sqlite']['quick_check']})"
