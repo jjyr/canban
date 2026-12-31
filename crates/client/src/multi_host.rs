@@ -1779,6 +1779,7 @@ impl MultiHostClient {
                 card_id: None,
             },
         );
+        self.trigger_global_snippet_sync(Some(&host_id), true);
         Ok(summary)
     }
 
@@ -1967,6 +1968,7 @@ impl MultiHostClient {
                     card_id: None,
                 },
             );
+            self.trigger_global_snippet_sync(Some(&hid), true);
             return Ok(summary);
         }
 
