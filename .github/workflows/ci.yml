@@ -61,7 +61,15 @@ jobs:
         run: mise run test
       - name: Run Deterministic Simulation Testing (DST)
         if: ${{ !cancelled() }}
-        run: mise exec -- python3 scripts/run-dst-ci.py
+        run: mise exec -- python3 scripts/run-dst-ci.py --arch-label macos-arm64 --digest-out .local/sim-failures/dst-digest-macos-arm64.json
+      - name: Upload macOS DST fixed-seed digest manifest
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: dst-digest-macos-arm64
+          path: .local/sim-failures/dst-digest-macos-arm64.json
+          retention-days: 3
+          if-no-files-found: error
       - name: Run script and packaging tests
         if: ${{ !cancelled() }}
         run: |
@@ -150,7 +158,15 @@ jobs:
         run: python3 scripts/run-acceptance.py -- scripts/test-install.py --bundle .local/canban
       - name: Run Deterministic Simulation Testing (DST)
         if: ${{ !cancelled() }}
-        run: mise exec -- python3 scripts/run-dst-ci.py
+        run: mise exec -- python3 scripts/run-dst-ci.py --arch-label linux-${{ matrix.arch }} --digest-out .local/sim-failures/dst-digest-linux-${{ matrix.arch }}.json
+      - name: Upload Linux DST fixed-seed digest manifest
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: dst-digest-linux-${{ matrix.arch }}
+          path: .local/sim-failures/dst-digest-linux-${{ matrix.arch }}.json
+          retention-days: 3
+          if-no-files-found: error
       - name: Run Vortex-Lite real-process calibration
         if: ${{ !cancelled() }}
         run: mise run vortex-lite
@@ -163,6 +179,20 @@ jobs:
             target/acceptance-logs/
             .local/sim-failures/
           if-no-files-found: ignore
+
+  dst-cross-arch-parity:
+    needs: [macos, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dst-digest-*
+          path: dst-digests/
+          merge-multiple: true
+      - name: Verify cross-arch fixed-seed DST digest parity
+        run: python3 scripts/run-dst-ci.py --compare-digests dst-digests --min-manifests 3
 
   cache-prune:
     needs: [macos, linux]
