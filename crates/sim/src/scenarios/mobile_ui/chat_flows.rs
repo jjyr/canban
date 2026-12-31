@@ -2886,19 +2886,42 @@ fn verify_mobile_reopen_truncated_incremental_catchup(
         updated_at: now_ms + seq * 100,
     };
 
-    // seq=2 is > 200 KiB (terminal); seq=3 + seq=4 also exceed 256 KiB together so both
-    // terminal `after_sequence` and `truncated_by_bytes` continuation are exercised!
+    // seq=2 is > 200 KiB (terminal assistant turn with large tool output); seq=3 is > 256 KiB
+    // so BOTH terminal `after_sequence` and `truncated_by_bytes` continuation are exercised
+    // while keeping rendered rows compact inside the 844px mobile viewport!
     let msg1 = make_msg(1, ChatSenderKind::User, "Turn 1 prompt".to_owned());
-    let msg2 = make_msg(2, ChatSenderKind::Bot, "A".repeat(220_000));
-    let msg3 = make_msg(
+    let mut msg2 = make_msg(2, ChatSenderKind::Bot, "Turn 1 reply".to_owned());
+    msg2.parts.insert(
+        0,
+        ChatContentPart::ToolCall {
+            id: "mob-trunc-tc-2".to_owned(),
+            name: "git diff".to_owned(),
+            arguments: json!({}),
+            status: "completed".to_owned(),
+            output: Some(json!("A".repeat(220_000))),
+            error: None,
+        },
+    );
+    let mut msg3 = make_msg(
         3,
-        ChatSenderKind::User,
-        format!("{} Turn 2 prompt after background", "B".repeat(160_000)),
+        ChatSenderKind::Bot,
+        "Turn 2 intermediate update".to_owned(),
+    );
+    msg3.parts.insert(
+        0,
+        ChatContentPart::ToolCall {
+            id: "mob-trunc-tc-3".to_owned(),
+            name: "cargo test".to_owned(),
+            arguments: json!({}),
+            status: "completed".to_owned(),
+            output: Some(json!("B".repeat(262_000))),
+            error: None,
+        },
     );
     let msg4 = make_msg(
         4,
         ChatSenderKind::Bot,
-        format!("{} Turn 2 reply after background", "C".repeat(160_000)),
+        "Turn 2 reply after background".to_owned(),
     );
     let server_msgs = [msg1.clone(), msg2.clone(), msg3, msg4];
     let cached_msgs = vec![msg1, msg2];
@@ -3016,7 +3039,11 @@ fn verify_mobile_reopen_truncated_incremental_catchup(
     );
     ensure!(
         mounted.contains_text("Turn 2 reply after background"),
-        "mobile_ui.reopen_truncated_incremental_catchup must render seq=4 reply without chat.send"
+        "mobile_ui.reopen_truncated_incremental_catchup must render seq=4 reply without chat.send (visible_texts={:?})",
+        mounted
+            .text_nodes()
+            .map(|(_, t)| t.chars().take(48).collect::<String>())
+            .collect::<Vec<_>>()
     );
     record_coverage_hit("mobile_ui.reopen_truncated_incremental_catchup");
     Ok(())
@@ -3199,10 +3226,14 @@ fn verify_mobile_reopen_wake_transport_fault_no_stale_poison(
         "empty chat.messages.list response poisoned highwater_sequence to {hw_after_empty} (expected 0)"
     );
 
-    // Pop and reopen WITHOUT `chat.send` -> must fetch Turn 1 + Turn 2 cleanly.
+    // Pop and reopen WITHOUT `chat.send` (two separate ticks so `thread_view_inner`
+    // genuinely unmounts and remounts) -> must fetch Turn 1 + Turn 2 cleanly.
+    driver.lock().next.replace(Box::new(|_, st| {
+        st.pop();
+    }));
+    mounted.press(&mut core, &clock, "__wake_act")?;
     let tid_reopen1 = thread_id.clone();
     driver.lock().next.replace(Box::new(move |_, st| {
-        st.pop();
         st.push_chat(tid_reopen1);
     }));
     mounted.press(&mut core, &clock, "__wake_act")?;
@@ -3243,7 +3274,7 @@ fn verify_mobile_reopen_wake_transport_fault_no_stale_poison(
         st.pop();
         ui.chats.threads.update(|map| {
             map.insert(
-                tid_seed.clone(),
+                tid_seed,
                 ThreadMessagesState {
                     messages: t1_seed,
                     loading: false,
@@ -3256,7 +3287,11 @@ fn verify_mobile_reopen_wake_transport_fault_no_stale_poison(
                 },
             );
         });
-        st.push_chat(tid_seed);
+    }));
+    mounted.press(&mut core, &clock, "__wake_act")?;
+    let tid_push2 = thread_id.clone();
+    driver.lock().next.replace(Box::new(move |_, st| {
+        st.push_chat(tid_push2);
     }));
     mounted.press(&mut core, &clock, "__wake_act")?;
     while let Some((method, _params, tx)) = driver.lock().requests.pop_front() {
