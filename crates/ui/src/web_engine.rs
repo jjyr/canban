@@ -512,6 +512,7 @@ pub enum WsAction {
 struct PingProbe {
     probe_gen: u64,
     deadline_ms: u64,
+    force_resync: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1107,6 +1108,7 @@ impl WsConnectionMachine {
         *ping_probe = Some(PingProbe {
             probe_gen,
             deadline_ms: now_ms.saturating_add(delay_ms),
+            force_resync: include_presence,
         });
         let mut actions = Vec::with_capacity(3);
         if include_presence {
@@ -1135,12 +1137,17 @@ impl WsConnectionMachine {
         else {
             return Vec::new();
         };
-        if *active_sock != socket_gen || ping_probe.is_none() {
+        if *active_sock != socket_gen {
             return Vec::new();
         }
-        *ping_probe = None;
+        let Some(probe) = ping_probe.take() else {
+            return Vec::new();
+        };
         let mut actions = vec![WsAction::FlushOutbox];
-        if self.coalescer.should_resync_on_reconnect(now_ms, false) {
+        if self
+            .coalescer
+            .should_resync_on_reconnect(now_ms, probe.force_resync)
+        {
             actions.push(WsAction::Resync);
         }
         actions

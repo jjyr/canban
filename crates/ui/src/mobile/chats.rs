@@ -935,6 +935,24 @@ fn thread_view_inner(
                         continue;
                     }
                     if let canban_types::ChatDeltaPatch::FullMessage { message } = patch {
+                        let prev_highwater = list
+                            .iter()
+                            .filter(|m| !chat_state::is_placeholder_message(m))
+                            .map(|m| m.sequence)
+                            .max()
+                            .unwrap_or(0);
+                        let has_sequence_gap = message.sequence != u64::MAX
+                            && prev_highwater > 0
+                            && message.sequence > prev_highwater.saturating_add(1);
+                        let has_earlier_streaming = message.sequence != u64::MAX
+                            && list.iter().any(|m| {
+                                !chat_state::is_placeholder_message(m)
+                                    && m.status == ChatMessageStatus::Streaming
+                                    && m.sequence < message.sequence
+                            });
+                        if has_sequence_gap || has_earlier_streaming {
+                            needs_fallback = true;
+                        }
                         if let Some(key) = message.client_request_key.as_deref() {
                             list.retain(|m| {
                                 !(chat_state::is_placeholder_message(m)
@@ -1132,25 +1150,48 @@ fn thread_view_inner(
 
     let fetch_inputs = computed(move || {
         let chat_epoch = ui.chats.epoch.get();
-        model.with(|m| {
-            (
-                m.thread_id.clone(),
-                m.last_sequence,
-                m.open_actions.len(),
-                m.active_acp_state,
-                chat_epoch,
-            )
-        })
+        let (thread_id, last_sequence, open_actions_len, active_acp_state, host_id) =
+            model.with(|m| {
+                (
+                    m.thread_id.clone(),
+                    m.last_sequence,
+                    m.open_actions.len(),
+                    m.active_acp_state,
+                    m.host_id.clone(),
+                )
+            });
+        let resync_epoch = ui.chats.sync_cursors.resync_epochs.with(|map| {
+            let host_key = if host_id.is_empty() {
+                "local"
+            } else {
+                host_id.as_str()
+            };
+            map.get(host_key)
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(map.get("*").copied().unwrap_or(0))
+        });
+        (
+            thread_id,
+            last_sequence,
+            open_actions_len,
+            active_acp_state,
+            chat_epoch,
+            resync_epoch,
+        )
     });
+    let last_resync_epoch = stored(fetch_inputs.with_untracked(|t| t.5));
     let last_force_tick = stored(0u64);
     let last_actions_by_thread: Stored<BTreeMap<String, Vec<(String, PendingActionStatus)>>> =
         stored(BTreeMap::new());
     effect(move || {
-        let (tid, seq, _open_actions_len, active_acp_state, _chat_epoch) = fetch_inputs.get();
+        let (tid, seq, _open_actions_len, active_acp_state, _chat_epoch, resync_epoch) =
+            fetch_inputs.get();
         let _r_tick = retry_tick.get();
         let r_epoch = ui.reconnect_epoch.get();
         let reconnect_bumped = last_reconnect_epoch.replace(r_epoch) != r_epoch;
-        if reconnect_bumped {
+        let resync_bumped = last_resync_epoch.replace(resync_epoch) != resync_epoch;
+        if reconnect_bumped || resync_bumped {
             load_error.set(String::new());
         }
         let f_tick = force_reload_tick.get();
@@ -1173,7 +1214,8 @@ fn thread_view_inner(
                 false
             }
         });
-        let must_reload = force_reload || has_pending_action_change || reconnect_bumped;
+        let must_reload =
+            force_reload || has_pending_action_change || reconnect_bumped || resync_bumped;
 
         chat_state::hydrate_thread_from_cache(ui, &tid);
 
@@ -1288,117 +1330,188 @@ fn thread_view_inner(
         let delta_flush_timer = std::rc::Rc::clone(&delta_flush_timer);
         let pending_delta_patches = std::rc::Rc::clone(&pending_delta_patches);
         ui.spawn(async move {
-            let mut req_limit = MOBILE_MESSAGES_PAGE_LIMIT;
-            let mut req_max_bytes = crate::web_sync::WEB_CHAT_INITIAL_MAX_BYTES;
-            let res: anyhow::Result<(Vec<ChatMessage>, Option<bool>)> = loop {
-                let mut req_params = json!({
-                    "thread_id": tid.clone(),
-                    "limit": req_limit,
-                    "max_bytes": req_max_bytes,
-                });
-                if let Some(after) = after_seq {
-                    req_params["after_sequence"] = json!(after.saturating_sub(1));
-                }
-                if let Some(ref h) = remote_host {
-                    req_params["host_id"] = json!(h);
-                }
-                match ui
-                    .call_routed_async("chat.messages.list", req_params, None)
-                    .await
-                {
-                    Ok(val) => {
-                        let parsed = val
-                            .get("messages")
-                            .cloned()
-                            .and_then(|v| serde_json::from_value(v).ok())
-                            .unwrap_or_default();
-                        let more = val.get("has_more_before").and_then(Value::as_bool);
-                        break Ok((parsed, more));
+            struct FetchedMobileMessagesPage {
+                messages: Vec<ChatMessage>,
+                has_more_before: Option<bool>,
+                truncated_by_bytes: bool,
+                response_last_seq: Option<u64>,
+            }
+            const MAX_CATCHUP_PAGES: usize = 8;
+            let mut cur_after_seq = after_seq;
+            let mut page_attempt = 0usize;
+            loop {
+                let mut req_limit = MOBILE_MESSAGES_PAGE_LIMIT;
+                let mut req_max_bytes = crate::web_sync::WEB_CHAT_INITIAL_MAX_BYTES;
+                let res: anyhow::Result<FetchedMobileMessagesPage> = loop {
+                    let mut req_params = json!({
+                        "thread_id": tid.clone(),
+                        "limit": req_limit,
+                        "max_bytes": req_max_bytes,
+                    });
+                    if let Some(after) = cur_after_seq {
+                        req_params["after_sequence"] = json!(after);
                     }
-                    Err(err) => {
-                        if crate::web_sync::is_timeout_error_text(&err.to_string())
-                            && let Some((next_limit, next_bytes)) =
-                                crate::web_sync::next_shrunk_chat_page_budget(
-                                    req_limit,
-                                    req_max_bytes,
-                                )
+                    if let Some(ref h) = remote_host {
+                        req_params["host_id"] = json!(h);
+                    }
+                    match ui
+                        .call_routed_async("chat.messages.list", req_params, None)
+                        .await
+                    {
+                        Ok(val) => {
+                            let parsed = val
+                                .get("messages")
+                                .cloned()
+                                .and_then(|v| serde_json::from_value(v).ok())
+                                .unwrap_or_default();
+                            let more = val.get("has_more_before").and_then(Value::as_bool);
+                            let truncated_by_bytes = val
+                                .get("truncated_by_bytes")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let response_last_seq = val
+                                .get("thread")
+                                .and_then(|t| t.get("last_sequence"))
+                                .and_then(Value::as_u64);
+                            break Ok(FetchedMobileMessagesPage {
+                                messages: parsed,
+                                has_more_before: more,
+                                truncated_by_bytes,
+                                response_last_seq,
+                            });
+                        }
+                        Err(err) => {
+                            if crate::web_sync::is_timeout_error_text(&err.to_string())
+                                && let Some((next_limit, next_bytes)) =
+                                    crate::web_sync::next_shrunk_chat_page_budget(
+                                        req_limit,
+                                        req_max_bytes,
+                                    )
+                            {
+                                req_limit = next_limit;
+                                req_max_bytes = next_bytes;
+                                continue;
+                            }
+                            break Err(err);
+                        }
+                    }
+                };
+
+                if fetch_epoch.try_with(|v| *v) != Some(ticket) {
+                    return;
+                }
+                let _ = loading.try_set(false);
+                match res {
+                    Ok(FetchedMobileMessagesPage {
+                        messages: parsed,
+                        has_more_before: incoming_has_more,
+                        truncated_by_bytes,
+                        response_last_seq,
+                    }) => {
+                        if let Some(handle) = delta_flush_timer.borrow_mut().take() {
+                            handle.cancel();
+                        }
+                        pending_delta_patches.borrow_mut().clear();
+                        let page_mode = if cur_after_seq.is_none() {
+                            FetchPageMode::Full {
+                                has_more_before: incoming_has_more,
+                            }
+                        } else {
+                            FetchPageMode::Incremental
+                        };
+                        let Some(outcome) = turn_engine::reconcile_fetched_messages(
+                            ui,
+                            FetchedMessagesReconcileInput {
+                                thread_id: tid.clone(),
+                                incoming: parsed,
+                                page_mode,
+                                fallback_highwater_hint: None,
+                                session_usage: None,
+                                local_messages: Some(messages),
+                            },
+                        ) else {
+                            return;
+                        };
+                        if cur_after_seq.is_none() || outcome.has_more_before {
+                            let _ = has_more_before.try_set(outcome.has_more_before);
+                        }
+                        let last_seq = outcome.new_highwater;
+                        let _ = hydrated.try_set(true);
+                        let _ = load_error.try_set(String::new());
+
+                        let target_last_seq = response_last_seq.unwrap_or_else(|| {
+                            ui.snapshot.with_untracked(|snap| {
+                                snap.chat_threads
+                                    .iter()
+                                    .find(|t| t.id == tid)
+                                    .map_or(seq, |t| t.last_sequence.max(seq))
+                            })
+                        });
+                        if cur_after_seq.is_some()
+                            && page_attempt + 1 < MAX_CATCHUP_PAGES
+                            && (truncated_by_bytes || target_last_seq > outcome.new_highwater)
                         {
-                            req_limit = next_limit;
-                            req_max_bytes = next_bytes;
+                            page_attempt += 1;
+                            if outcome.new_highwater > outcome.prev_highwater {
+                                let local_min_streaming = messages.try_get().and_then(|list| {
+                                    list.iter()
+                                        .filter(|m| {
+                                            !chat_state::is_placeholder_message(m)
+                                                && m.status == ChatMessageStatus::Streaming
+                                        })
+                                        .map(|m| m.sequence)
+                                        .min()
+                                });
+                                cur_after_seq = turn_engine::compute_incremental_after_seq(
+                                    ui,
+                                    &tid,
+                                    local_min_streaming,
+                                    Some(target_last_seq),
+                                    MOBILE_MESSAGES_PAGE_LIMIT,
+                                );
+                            } else {
+                                // Single huge message prevented highwater progress: fall back
+                                // to full tail page (`after_sequence: None`) so catch-up can
+                                // never stall.
+                                cur_after_seq = None;
+                            }
                             continue;
                         }
-                        break Err(err);
-                    }
-                }
-            };
 
-            if fetch_epoch.try_with(|v| *v) != Some(ticket) {
-                return;
-            }
-            let _ = loading.try_set(false);
-            match res {
-                Ok((parsed, incoming_has_more)) => {
-                    if let Some(handle) = delta_flush_timer.borrow_mut().take() {
-                        handle.cancel();
-                    }
-                    pending_delta_patches.borrow_mut().clear();
-                    let page_mode = if after_seq.is_none() {
-                        FetchPageMode::Full {
-                            has_more_before: incoming_has_more,
-                        }
-                    } else {
-                        FetchPageMode::Incremental
-                    };
-                    let Some(outcome) = turn_engine::reconcile_fetched_messages(
-                        ui,
-                        FetchedMessagesReconcileInput {
-                            thread_id: tid.clone(),
-                            incoming: parsed,
-                            page_mode,
-                            fallback_highwater_hint: Some(seq),
-                            session_usage: None,
-                            local_messages: Some(messages),
-                        },
-                    ) else {
-                        return;
-                    };
-                    if after_seq.is_none() || outcome.has_more_before {
-                        let _ = has_more_before.try_set(outcome.has_more_before);
-                    }
-                    let last_seq = outcome.new_highwater;
-                    let _ = hydrated.try_set(true);
-                    let _ = load_error.try_set(String::new());
-                    let already_marked = last_marked_read.try_get().flatten().is_some_and(
-                        |(marked_tid, marked_seq)| marked_tid == tid && marked_seq >= last_seq,
-                    );
-                    if last_seq > 0 && !already_marked {
-                        let _ = last_marked_read.try_set(Some((tid.clone(), last_seq)));
-                        let op_id =
-                            ui.begin_in_flight(tid.clone(), InFlightMutationKind::ThreadMarkRead);
-                        let tid_read = tid.clone();
-                        let mut mark_params =
-                            json!({ "thread_id": tid_read, "sequence": last_seq });
-                        if let Some(ref h) = remote_host {
-                            mark_params["host_id"] = json!(h);
-                        }
-                        let res = ui
-                            .call_routed_async("chat.mark_read", mark_params, None)
-                            .await;
-                        match res {
-                            Ok(val) => {
-                                ui.record_committed_write("chat.mark_read", &val, "");
-                                ui.finish_in_flight(op_id, true, None);
+                        let already_marked = last_marked_read.try_get().flatten().is_some_and(
+                            |(marked_tid, marked_seq)| marked_tid == tid && marked_seq >= last_seq,
+                        );
+                        if last_seq > 0 && !already_marked {
+                            let _ = last_marked_read.try_set(Some((tid.clone(), last_seq)));
+                            let op_id = ui
+                                .begin_in_flight(tid.clone(), InFlightMutationKind::ThreadMarkRead);
+                            let tid_read = tid.clone();
+                            let mut mark_params =
+                                json!({ "thread_id": tid_read, "sequence": last_seq });
+                            if let Some(ref h) = remote_host {
+                                mark_params["host_id"] = json!(h);
                             }
-                            Err(_) => ui.finish_in_flight(op_id, false, None),
+                            let res = ui
+                                .call_routed_async("chat.mark_read", mark_params, None)
+                                .await;
+                            match res {
+                                Ok(val) => {
+                                    ui.record_committed_write("chat.mark_read", &val, "");
+                                    ui.finish_in_flight(op_id, true, None);
+                                }
+                                Err(_) => ui.finish_in_flight(op_id, false, None),
+                            }
                         }
+                        break;
                     }
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    let has_cached = messages.try_get().is_some_and(|list| !list.is_empty());
-                    let _ = hydrated.try_set(true);
-                    if !has_cached && !msg.contains("Chat thread not found") {
-                        let _ = load_error.try_set(msg);
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let has_cached = messages.try_get().is_some_and(|list| !list.is_empty());
+                        let _ = hydrated.try_set(true);
+                        if !has_cached && !msg.contains("Chat thread not found") {
+                            let _ = load_error.try_set(msg);
+                        }
+                        break;
                     }
                 }
             }

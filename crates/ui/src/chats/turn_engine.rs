@@ -258,21 +258,44 @@ pub(crate) fn settled_highwater_sequence(messages: &[ChatMessage]) -> u64 {
         .unwrap_or(0)
 }
 
-/// Computes the incremental `chat.messages.list` cursor (`after_sequence = cursor.saturating_sub(1)`).
-/// Always rewinds to the lowest still-`Streaming` non-placeholder message sequence so newer messages
-/// (`RichEmbed`, `ActionCard`, system/workflow notices, `chat.steer`, external channel messages) at
-/// `seq > N` never advance `after_sequence` past an in-place-updated streaming message at `seq == N`.
-pub(crate) fn incremental_fetch_cursor(messages: &[ChatMessage], highwater: u64) -> u64 {
-    messages
+/// Computes the wire `after_sequence` cursor for an incremental `chat.messages.list` fetch
+/// (`WHERE sequence > after_sequence ORDER BY sequence ASC`).
+///
+/// - When any non-placeholder message is still `Streaming`, rewinds to
+///   `min_streaming.saturating_sub(1)` so in-place streaming updates on that message are
+///   re-fetched cleanly.
+/// - When the message at `highwater` is already terminal (`status != Streaming`) and no
+///   earlier message is `Streaming`, returns `highwater` directly so a large completed
+///   previous turn is not re-fetched into the byte budget.
+pub(crate) fn incremental_fetch_cursor(
+    messages: &[ChatMessage],
+    highwater: u64,
+    extra_min_streaming: Option<u64>,
+) -> u64 {
+    let min_streaming = messages
         .iter()
         .filter(|m| !is_placeholder_message(m) && m.status == ChatMessageStatus::Streaming)
         .map(|m| m.sequence)
-        .min()
-        .map_or(highwater, |s| s.min(highwater))
+        .min();
+    let effective_streaming = match (min_streaming, extra_min_streaming) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if let Some(streaming_seq) = effective_streaming {
+        return streaming_seq.min(highwater).saturating_sub(1);
+    }
+    let has_terminal_highwater = messages
+        .iter()
+        .any(|m| !is_placeholder_message(m) && m.sequence == highwater);
+    if has_terminal_highwater {
+        highwater
+    } else {
+        highwater.saturating_sub(1)
+    }
 }
 
-/// Computes `after_sequence` for an incremental `chat.messages.list` fetch using the shared thread
-/// cache plus any caller-supplied streaming floor and sequence hint.
+/// Computes the wire `after_sequence` for an incremental `chat.messages.list` fetch using the
+/// shared thread cache plus any caller-supplied streaming floor and sequence hint.
 pub(crate) fn compute_incremental_after_seq(
     ui: Ui,
     thread_id: &str,
@@ -284,13 +307,15 @@ pub(crate) fn compute_incremental_after_seq(
         map.get(thread_id)
             .filter(|st| st.initialized && st.highwater_sequence > 0)
             .and_then(|st| {
-                let cursor = incremental_fetch_cursor(&st.messages, st.highwater_sequence);
-                let cursor = extra_min_streaming.map_or(cursor, |s| s.min(cursor));
+                let wire_after = incremental_fetch_cursor(
+                    &st.messages,
+                    st.highwater_sequence,
+                    extra_min_streaming,
+                );
                 let known_high = known_seq_hint
                     .filter(|&s| s != u64::MAX)
                     .map_or(st.highwater_sequence, |s| st.highwater_sequence.max(s));
-                (cursor > 0 && known_high.saturating_sub(cursor.saturating_sub(1)) < page_limit)
-                    .then_some(cursor)
+                (known_high.saturating_sub(wire_after) < page_limit).then_some(wire_after)
             })
     })
 }

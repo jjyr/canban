@@ -2921,9 +2921,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                 params["host_id"] = json!(host_id);
             }
             if let Some(after) = after_seq {
-                // Re-fetch from the last known sequence - 1 so in-place streaming updates on the latest
-                // message are picked up cleanly without missing chunks.
-                params["after_sequence"] = json!(after.saturating_sub(1));
+                params["after_sequence"] = json!(after);
             }
             match ui.call_pane_rpc("chat.messages.list", params).await {
                 Ok(val) => break Ok(val),
@@ -2940,6 +2938,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                 }
             }
         };
+        let mut fallback_full_reload = false;
         let scope_alive = match res {
             Ok(val) => {
                 let incoming: Vec<ChatMessage> =
@@ -2981,9 +2980,9 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                 );
                 if let Some(outcome) = outcome {
                     // If an incremental catch-up (e.g. after long sleep) returned a partial page
-                    // (`>100` messages or `>1 MiB` `truncated_by_bytes`) and made monotonic progress,
-                    // queue a follow-up incremental fetch so the newest messages are never stranded.
-                    if after_seq.is_some() && outcome.new_highwater > outcome.prev_highwater {
+                    // (`>100` messages or `>1 MiB` `truncated_by_bytes`), queue a follow-up fetch
+                    // (or fall back to a full tail page if a single huge message stalled progress).
+                    if after_seq.is_some() {
                         let target_last_seq = response_last_seq.unwrap_or_else(|| {
                             ui.snapshot.with_untracked(|snap| {
                                 snap.chat_threads
@@ -2993,9 +2992,13 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                             })
                         });
                         if truncated_by_bytes || target_last_seq > outcome.new_highwater {
-                            ui.chats.turn_sync.pending_thread_reloads.with(|set| {
-                                set.insert(tid_cb.clone());
-                            });
+                            if outcome.new_highwater > outcome.prev_highwater {
+                                ui.chats.turn_sync.pending_thread_reloads.with(|set| {
+                                    set.insert(tid_cb.clone());
+                                });
+                            } else {
+                                fallback_full_reload = true;
+                            }
                         }
                     }
                     if outcome.settled_highwater > 0 && is_thread_viewed_on_chats(ui, &tid_cb) {
@@ -3031,7 +3034,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                 .turn_sync
                 .pending_thread_reloads
                 .with(|set| set.remove(&tid_cb));
-            if needs_reload {
+            if needs_reload || fallback_full_reload {
                 let offline_and_initialized = ui
                     .snapshot
                     .with_untracked(|s| s.is_host_offline(s.host_of(&tid_cb)))
@@ -3040,7 +3043,12 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                         .threads
                         .with_untracked(|m| m.get(&tid_cb).is_some_and(|st| st.initialized));
                 if !offline_and_initialized {
-                    load_thread_messages_inner(ui, tid_cb, true, false);
+                    load_thread_messages_inner(
+                        ui,
+                        tid_cb,
+                        !fallback_full_reload,
+                        fallback_full_reload,
+                    );
                 }
             }
         }

@@ -348,6 +348,7 @@ impl Drop for RpcHealthGuard {
 #[derive(Default)]
 struct WebState {
     projection_dirty: bool,
+    snapshot_painted: bool,
     subscribers: Vec<UnboundedSender<BackendEvent>>,
     ws_installed: bool,
     ws_ping_probe_timer: Option<CancelOnDrop>,
@@ -906,6 +907,7 @@ pub async fn has_cached_session() -> bool {
 
 fn clear_sync_runtime_caches(st: &mut WebState) {
     st.projection_dirty = false;
+    st.snapshot_painted = false;
     st.sync.last_ws_seq = None;
     st.sync.last_delta_seq = None;
     st.sync.seq_at_disconnect = None;
@@ -936,6 +938,7 @@ fn reset_sync_for_session(
     st.persist_worker_running = false;
     st.outbox_flush = OutboxFlushState::Idle;
     st.projection_dirty = false;
+    st.snapshot_painted = false;
     st.outbox_retry_timer_gen = st.outbox_retry_timer_gen.wrapping_add(1);
     for key in [
         WEB_SESSION_PREFS_STORAGE_KEY,
@@ -1181,6 +1184,9 @@ pub async fn bootstrap_cached_session() -> Option<(CachedWebSession, Option<Snap
             .last_server_snapshot
             .as_ref()
             .map(|snap| project_snapshot_with_health(&st, snap, now));
+        if projected.is_some() {
+            st.snapshot_painted = true;
+        }
         (projected, needs_persist, hydrated_any)
     });
 
@@ -1197,11 +1203,16 @@ pub async fn bootstrap_cached_session() -> Option<(CachedWebSession, Option<Snap
 pub fn projected_snapshot() -> Option<Snapshot> {
     let now = now_ms();
     STATE.with(|s| {
-        let st = s.borrow();
-        st.sync
+        let mut st = s.borrow_mut();
+        let projected = st
+            .sync
             .last_server_snapshot
             .as_ref()
-            .map(|snap| project_snapshot_with_health(&st, snap, now))
+            .map(|snap| project_snapshot_with_health(&st, snap, now));
+        if projected.is_some() {
+            st.snapshot_painted = true;
+        }
+        projected
     })
 }
 
@@ -1216,7 +1227,9 @@ pub fn commit_snapshot_hash(hash: Option<String>) {
 pub fn clear_snapshot_hash() {
     engine().clear_snapshot_hash();
     STATE.with(|s| {
-        s.borrow_mut().sync.last_server_snapshot = None;
+        let mut st = s.borrow_mut();
+        st.sync.last_server_snapshot = None;
+        st.snapshot_painted = false;
     });
 }
 
@@ -1895,6 +1908,9 @@ pub async fn call_routed(
         if offline && let QueueDecision::RejectOffline(msg) = decision {
             return PreCallAction::Return(Err(anyhow!("{msg}")));
         }
+        if offline && method == "chat.messages.list" {
+            return PreCallAction::Return(Err(anyhow!("Offline")));
+        }
         if offline
             && canban_sync::is_read_cacheable_method(method)
             && let Some(cached) = st.sync.cached_read(method, &params, now)
@@ -1997,7 +2013,8 @@ pub async fn call_routed(
                     }
                     return Some((res, true, dirty));
                 }
-                if canban_sync::is_read_cacheable_method(method)
+                if method != "chat.messages.list"
+                    && canban_sync::is_read_cacheable_method(method)
                     && let Some(cached) = st.sync.cached_read(method, &wire_params, err_now)
                 {
                     return Some((Ok(cached), false, false));
@@ -2049,6 +2066,7 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
                 .map(|snap| project_snapshot_with_health(&st, snap, now_start))
         {
             st.projection_dirty = false;
+            st.snapshot_painted = true;
             return (Some(projected), None, session_gen);
         }
         (None, eng.last_state_hash(), session_gen)
@@ -2067,17 +2085,42 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
         Err(RpcCallError::Server(msg)) => anyhow::bail!("{msg}"),
         Err(RpcCallError::Transport(msg)) => {
             let err_now = now_ms();
-            if let Some(projected) = STATE.with(|s| {
+            let cold_boot_fallback = STATE.with(|s| {
                 let mut st = s.borrow_mut();
-                if st.session_gen != captured_session_gen || !eng.is_authenticated() {
+                if st.session_gen != captured_session_gen
+                    || !eng.is_authenticated()
+                    || st.snapshot_painted
+                {
                     return None;
                 }
-                st.projection_dirty = false;
-                st.sync
+                let projected = st
+                    .sync
                     .last_server_snapshot
                     .as_ref()
-                    .map(|snap| project_snapshot_with_health(&st, snap, err_now))
-            }) {
+                    .map(|snap| project_snapshot_with_health(&st, snap, err_now))?;
+                st.projection_dirty = false;
+                st.snapshot_painted = true;
+                st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
+                Some((projected, st.ws_deferred_resync_timer_gen, st.session_gen))
+            });
+            if let Some((projected, timer_gen, session_gen)) = cold_boot_fallback {
+                // Cold-boot paint fell back to the cached snapshot on a transient transport error;
+                // schedule a deferred resync so live server state is fetched once connectivity recovers.
+                set_timeout_root(Duration::from_millis(2_000), move || {
+                    let should_fire = STATE.with(|s| {
+                        let st = s.borrow();
+                        st.ws_deferred_resync_timer_gen == timer_gen
+                            && st.session_gen == session_gen
+                            && engine().is_authenticated()
+                            && !is_offline_now()
+                    });
+                    if should_fire {
+                        broadcast_event(BackendEvent::local(AppEvent::Changed {
+                            topic: "resync",
+                            card_id: None,
+                        }));
+                    }
+                });
                 return Ok(Some(projected));
             }
             anyhow::bail!("{msg}")
@@ -2109,6 +2152,7 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
                     .map(|snap| project_snapshot_with_health(&st, snap, sync_now))
             {
                 st.projection_dirty = false;
+                st.snapshot_painted = true;
                 return Some(projected);
             }
             None
@@ -2129,6 +2173,7 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
         st.sync
             .update_server_snapshot_at(snapshot.clone(), sync_now);
         st.projection_dirty = false;
+        st.snapshot_painted = true;
         st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
         eng.mark_ws_resynced();
         st.sync.mark_resynced(sync_now);
