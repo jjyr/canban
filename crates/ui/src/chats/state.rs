@@ -2996,7 +2996,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                                 ui.chats.turn_sync.pending_thread_reloads.with(|set| {
                                     set.insert(tid_cb.clone());
                                 });
-                            } else {
+                            } else if truncated_by_bytes {
                                 fallback_full_reload = true;
                             }
                         }

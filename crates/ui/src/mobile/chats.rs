@@ -1451,8 +1451,8 @@ fn thread_view_inner(
                             && page_attempt + 1 < MAX_CATCHUP_PAGES
                             && (truncated_by_bytes || target_last_seq > outcome.new_highwater)
                         {
-                            page_attempt += 1;
                             if outcome.new_highwater > outcome.prev_highwater {
+                                page_attempt += 1;
                                 let local_min_streaming = messages.try_get().and_then(|list| {
                                     list.iter()
                                         .filter(|m| {
@@ -1469,13 +1469,15 @@ fn thread_view_inner(
                                     Some(target_last_seq),
                                     MOBILE_MESSAGES_PAGE_LIMIT,
                                 );
-                            } else {
+                                continue;
+                            } else if truncated_by_bytes {
                                 // Single huge message prevented highwater progress: fall back
                                 // to full tail page (`after_sequence: None`) so catch-up can
                                 // never stall.
+                                page_attempt += 1;
                                 cur_after_seq = None;
+                                continue;
                             }
-                            continue;
                         }
 
                         let already_marked = last_marked_read.try_get().flatten().is_some_and(

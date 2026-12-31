@@ -314,7 +314,9 @@ pub(super) fn desktop_chat_cache_gap_and_reload_regressions(
         highwater_before_reload
     );
 
-    // Find the triggered incremental reload RPC and assert after_sequence == 1.
+    // Find the triggered incremental reload RPC and assert after_sequence == 2
+    // (terminal highwater cursor: `msg-2` is Completed, so `sequence > 2` fetches 3..=5
+    // without needlessly re-fetching a potentially large completed turn).
     let gap_reqs = s.requests();
     let mut reload_req = None;
     for req in gap_reqs {
@@ -327,15 +329,14 @@ pub(super) fn desktop_chat_cache_gap_and_reload_regressions(
     let reload_req = reload_req
         .context("ChatDelta gap did not trigger incremental chat.messages.list reload")?;
     ensure!(
-        reload_req.params["after_sequence"] == json!(1),
-        "ChatDelta gap reload requested after_sequence={}, expected 1",
+        reload_req.params["after_sequence"] == json!(2),
+        "ChatDelta gap reload requested after_sequence={}, expected 2",
         reload_req.params["after_sequence"]
     );
     s.respond(
         reload_req,
         Ok(json!({
             "messages": [
-                make_chat_msg("thread-gap", 2, "msg-2", ChatMessageStatus::Completed, now_ms),
                 make_chat_msg("thread-gap", 3, "msg-3", ChatMessageStatus::Completed, now_ms),
                 make_chat_msg("thread-gap", 4, "msg-4", ChatMessageStatus::Completed, now_ms),
                 make_chat_msg("thread-gap", 5, "msg-5", ChatMessageStatus::Completed, now_ms),
@@ -411,7 +412,8 @@ pub(super) fn desktop_chat_cache_gap_and_reload_regressions(
         s.respond(req, Ok(json!({ "ok": true })))?;
     }
 
-    // Resolve RPC #1 with [1, 2]; RPC #2 must fire automatically with after_sequence == 1.
+    // Resolve RPC #1 with [1, 2]; RPC #2 must fire automatically with after_sequence == 2
+    // (terminal highwater cursor: `reply-2` is Completed).
     s.respond(
         rpc1,
         Ok(json!({
@@ -433,15 +435,14 @@ pub(super) fn desktop_chat_cache_gap_and_reload_regressions(
         "queued pending_thread_reloads RPC #2 did not automatically fire on RPC #1 settle",
     )?;
     ensure!(
-        rpc2.params["after_sequence"] == json!(1),
-        "queued follow-up reload #2 expected after_sequence=1, got {}",
+        rpc2.params["after_sequence"] == json!(2),
+        "queued follow-up reload #2 expected after_sequence=2, got {}",
         rpc2.params["after_sequence"]
     );
     s.respond(
         rpc2,
         Ok(json!({
             "messages": [
-                make_chat_msg("thread-reload", 2, "reply-2", ChatMessageStatus::Completed, now_ms),
                 make_chat_msg("thread-reload", 3, "queued-reply-3", ChatMessageStatus::Completed, now_ms),
             ]
         })),
