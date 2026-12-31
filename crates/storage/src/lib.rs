@@ -313,6 +313,44 @@ struct ScheduledReadFault {
     kind: StorageFaultKind,
 }
 
+/// Bounded deterministic probabilistic background storage grey-fault configuration for
+/// [`StorageFaultInjector`]. Uses pure integer arithmetic (zero floats) and a hard `max_fires`
+/// budget so background faults never starve liveness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackgroundStorageFaultConfig {
+    /// Deterministic PRNG seed for per-write fault selection.
+    pub seed: u64,
+    /// Probability in parts-per-million (`0..=1_000_000`, e.g. `200_000` = 20%).
+    /// `0` disables background fault firing.
+    pub rate_ppm: u32,
+    /// Hard maximum number of background faults allowed to fire before auto-disarming.
+    pub max_fires: u32,
+    /// Deterministic virtual-clock delay (in ms) used when [`StorageFaultKind::SlowIo`] is picked.
+    pub slow_io_delay_ms: u64,
+    /// Relative integer weight for [`StorageFaultKind::SlowIo`].
+    pub weight_slow_io: u32,
+    /// Relative integer weight for [`StorageFaultKind::Busy`].
+    pub weight_busy: u32,
+    /// Relative integer weight for [`StorageFaultKind::FsyncError`].
+    pub weight_fsync_error: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BackgroundFaultState {
+    cfg: BackgroundStorageFaultConfig,
+    prng_state: u64,
+    writes_seen: u64,
+    fires_remaining: u32,
+}
+
+fn next_bg_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// Thread-safe, per-[`Store`] deterministic fault injector for storage durability testing.
 ///
 /// Uses zero process-global state so concurrent multi-worker DST runs (`--jobs N`) remain
@@ -321,6 +359,7 @@ struct ScheduledReadFault {
 pub struct StorageFaultInjector {
     queue: std::sync::Mutex<std::collections::VecDeque<ScheduledStorageFault>>,
     read_queue: std::sync::Mutex<std::collections::VecDeque<ScheduledReadFault>>,
+    background: std::sync::Mutex<Option<BackgroundFaultState>>,
     pending_reads: std::sync::atomic::AtomicUsize,
     needs_page_cache_flush: std::sync::atomic::AtomicBool,
     triggered: std::sync::atomic::AtomicU64,
@@ -332,9 +371,12 @@ pub struct StorageFaultInjector {
     torn_wal_tail_fired: std::sync::atomic::AtomicU64,
     bitflip_armed: std::sync::atomic::AtomicU64,
     bitflip_fired: std::sync::atomic::AtomicU64,
+    background_armed: std::sync::atomic::AtomicU64,
+    background_fired: std::sync::atomic::AtomicU64,
     total_slow_io_ms: std::sync::atomic::AtomicU64,
     slow_io_observer: std::sync::Mutex<Option<SlowIoObserver>>,
     fault_observer: std::sync::Mutex<Option<FaultObserver>>,
+    background_fault_observer: std::sync::Mutex<Option<FaultObserver>>,
 }
 
 impl std::fmt::Debug for StorageFaultInjector {
@@ -388,6 +430,22 @@ impl std::fmt::Debug for StorageFaultInjector {
                 &self.bitflip_fired.load(std::sync::atomic::Ordering::SeqCst),
             )
             .field(
+                "background_armed",
+                &self
+                    .background_armed
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .field(
+                "background_fired",
+                &self
+                    .background_fired
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .field(
+                "background_active",
+                &self.background.lock().unwrap().is_some(),
+            )
+            .field(
                 "total_slow_io_ms",
                 &self
                     .total_slow_io_ms
@@ -419,6 +477,59 @@ impl StorageFaultInjector {
     /// Configures an observer invoked whenever any injected storage fault fires.
     pub fn set_fault_observer(&self, observer: Option<FaultObserver>) {
         *self.fault_observer.lock().unwrap() = observer;
+    }
+
+    /// Configures an observer invoked strictly when a continuous background grey-fault fires.
+    pub fn set_background_fault_observer(&self, observer: Option<FaultObserver>) {
+        *self.background_fault_observer.lock().unwrap() = observer;
+    }
+
+    /// Arms bounded deterministic probabilistic continuous background grey-faults
+    /// (`SlowIo` / `Busy` / `FsyncError`) that fire asynchronously across concurrent store writes
+    /// until `cfg.max_fires` is exhausted or [`Self::clear`] / [`Self::clear_background_faults`]
+    /// is called.
+    pub fn arm_background_faults(&self, cfg: BackgroundStorageFaultConfig) {
+        let total_weight = cfg
+            .weight_slow_io
+            .saturating_add(cfg.weight_busy)
+            .saturating_add(cfg.weight_fsync_error);
+        if cfg.rate_ppm == 0 || cfg.max_fires == 0 || total_weight == 0 {
+            self.clear_background_faults();
+            return;
+        }
+        self.background_armed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.background.lock().unwrap() = Some(BackgroundFaultState {
+            cfg,
+            prng_state: cfg.seed ^ 0xA076_1D64_78BD_642F,
+            writes_seen: 0,
+            fires_remaining: cfg.max_fires,
+        });
+    }
+
+    /// Disarms continuous background grey-faults without resetting telemetry counters.
+    pub fn clear_background_faults(&self) {
+        *self.background.lock().unwrap() = None;
+    }
+
+    /// Returns `true` when a continuous background grey-fault schedule is currently armed.
+    pub fn has_active_background_faults(&self) -> bool {
+        self.background
+            .lock()
+            .unwrap()
+            .is_some_and(|bg| bg.fires_remaining > 0)
+    }
+
+    /// Total number of times continuous background grey-faults were armed on this injector.
+    pub fn background_armed_count(&self) -> u64 {
+        self.background_armed
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Total number of continuous background grey-faults actually fired on this injector.
+    pub fn background_fired_count(&self) -> u64 {
+        self.background_fired
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Schedule `kind` to trigger on the very next matching operation (write transaction, or
@@ -540,10 +651,12 @@ impl StorageFaultInjector {
             .fetch_add(count, std::sync::atomic::Ordering::Release);
     }
 
-    /// Remove all pending scheduled write and read faults without resetting telemetry counters.
+    /// Remove all pending scheduled write, read, and continuous background faults without
+    /// resetting telemetry counters.
     pub fn clear(&self) {
         self.queue.lock().unwrap().clear();
         self.read_queue.lock().unwrap().clear();
+        *self.background.lock().unwrap() = None;
         self.pending_reads
             .store(0, std::sync::atomic::Ordering::Release);
     }
@@ -674,14 +787,69 @@ impl StorageFaultInjector {
         fired
     }
 
-    fn take_next_fault(&self) -> Option<StorageFaultKind> {
-        let mut guard = self.queue.lock().unwrap();
-        let front = guard.front_mut()?;
-        if front.skip_writes > 0 {
-            front.skip_writes -= 1;
+    fn take_next_fault(&self, allow_background_fsync: bool) -> Option<(StorageFaultKind, bool)> {
+        {
+            let mut guard = self.queue.lock().unwrap();
+            if let Some(front) = guard.front_mut() {
+                if front.skip_writes > 0 {
+                    front.skip_writes -= 1;
+                    return None;
+                }
+                return guard.pop_front().map(|fault| (fault.kind, false));
+            }
+        }
+        let mut bg_guard = self.background.lock().unwrap();
+        let bg = bg_guard.as_mut()?;
+        if bg.fires_remaining == 0 || bg.cfg.rate_ppm == 0 {
+            *bg_guard = None;
             return None;
         }
-        guard.pop_front().map(|fault| fault.kind)
+        let w_slow = bg.cfg.weight_slow_io;
+        let w_busy = bg.cfg.weight_busy;
+        let w_fsync = if allow_background_fsync {
+            bg.cfg.weight_fsync_error
+        } else {
+            0
+        };
+        let total_weight = w_slow.saturating_add(w_busy).saturating_add(w_fsync);
+        if total_weight == 0 {
+            return None;
+        }
+        bg.writes_seen = bg.writes_seen.saturating_add(1);
+        let roll = (next_bg_u64(&mut bg.prng_state) % 1_000_000) as u32;
+        if roll >= bg.cfg.rate_ppm {
+            return None;
+        }
+        bg.fires_remaining -= 1;
+        let pick = (next_bg_u64(&mut bg.prng_state) % u64::from(total_weight)) as u32;
+        let kind = if pick < w_slow {
+            StorageFaultKind::SlowIo {
+                delay_ms: bg.cfg.slow_io_delay_ms.max(1),
+            }
+        } else if pick < w_slow.saturating_add(w_busy) {
+            StorageFaultKind::Busy
+        } else {
+            StorageFaultKind::FsyncError
+        };
+        if bg.fires_remaining == 0 {
+            *bg_guard = None;
+        }
+        Some((kind, true))
+    }
+
+    fn refund_background_fire(&self) {
+        if let Some(bg) = self.background.lock().unwrap().as_mut() {
+            bg.fires_remaining = bg.fires_remaining.saturating_add(1);
+        }
+    }
+
+    fn fired_background(&self, kind: StorageFaultKind) {
+        self.background_fired
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let observer = self.background_fault_observer.lock().unwrap().clone();
+        if let Some(cb) = observer {
+            cb(kind);
+        }
     }
 
     fn fired_kind(&self, kind: StorageFaultKind) {
@@ -747,6 +915,7 @@ pub struct Store {
     pub home: PathBuf,
     on_commit: Option<CommitHook>,
     fault_injector: Option<std::sync::Arc<StorageFaultInjector>>,
+    synchronous_off: bool,
 }
 #[derive(Clone, Copy)]
 pub struct Db<'a> {
@@ -917,6 +1086,7 @@ impl Store {
             home: home.to_owned(),
             on_commit: None,
             fault_injector: options.fault_injector,
+            synchronous_off: options.synchronous_off,
         })
     }
     pub fn set_on_commit(&mut self, hook: impl Fn(u64, &'static str) + Send + Sync + 'static) {
@@ -955,11 +1125,13 @@ impl Store {
                 wal_fault::release_page_cache(&self.conn);
             }
         }
-        let injected_fault = self
-            .fault_injector
-            .as_deref()
-            .and_then(|injector| injector.take_next_fault().map(|kind| (injector, kind)));
-        if let Some((injector, StorageFaultKind::Busy)) = injected_fault {
+        let allow_bg_fsync = !self.synchronous_off;
+        let injected_fault = self.fault_injector.as_deref().and_then(|injector| {
+            injector
+                .take_next_fault(allow_bg_fsync)
+                .map(|(kind, is_bg)| (injector, kind, is_bg))
+        });
+        if let Some((injector, StorageFaultKind::Busy, is_bg)) = injected_fault {
             let mut competing = Connection::open(self.home.join("canban.sqlite"))?;
             competing.busy_timeout(std::time::Duration::ZERO)?;
             let _held =
@@ -974,19 +1146,25 @@ impl Store {
                 "Expected SQLITE_BUSY from competing write transaction, got {err}"
             );
             injector.fired_kind(StorageFaultKind::Busy);
+            if is_bg {
+                injector.fired_background(StorageFaultKind::Busy);
+            }
             return Err(
                 anyhow::Error::new(err).context("SQLITE_BUSY from competing write transaction")
             );
         }
-        if let Some((injector, StorageFaultKind::SlowIo { delay_ms })) = injected_fault {
+        if let Some((injector, StorageFaultKind::SlowIo { delay_ms }, is_bg)) = injected_fault {
             injector.observe_slow_io(delay_ms);
+            if is_bg {
+                injector.fired_background(StorageFaultKind::SlowIo { delay_ms });
+            }
         }
         let before = self.conn.total_changes();
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let out = f(Db { conn: &tx });
-        let out = if let Some((injector, StorageFaultKind::IoError)) = injected_fault {
+        let out = if let Some((injector, StorageFaultKind::IoError, _is_bg)) = injected_fault {
             let value = match out {
                 Ok(value) => value,
                 Err(err) => {
@@ -1011,11 +1189,15 @@ impl Store {
             commit?;
             drop(tx);
             value
-        } else if let Some((injector, StorageFaultKind::FsyncError)) = injected_fault {
+        } else if let Some((injector, StorageFaultKind::FsyncError, is_bg)) = injected_fault {
             let value = match out {
                 Ok(value) => value,
                 Err(err) => {
-                    injector.retry_on_next_write(StorageFaultKind::FsyncError);
+                    if is_bg {
+                        injector.refund_background_fire();
+                    } else {
+                        injector.retry_on_next_write(StorageFaultKind::FsyncError);
+                    }
                     return Err(err);
                 }
             };
@@ -1027,16 +1209,23 @@ impl Store {
                     "Expected SQLITE_IOERR_FSYNC from SQLite WAL fsync, got {commit:?}"
                 );
                 injector.fired_fsync();
+                if is_bg {
+                    injector.fired_background(StorageFaultKind::FsyncError);
+                }
                 return commit
                     .context("SQLITE_IOERR_FSYNC from SQLite WAL commit")
                     .map(|()| value);
             }
             // A no-op or `PRAGMA synchronous = OFF` commit may not reach WAL xSync.
-            injector.retry_on_next_write(StorageFaultKind::FsyncError);
+            if is_bg {
+                injector.refund_background_fire();
+            } else {
+                injector.retry_on_next_write(StorageFaultKind::FsyncError);
+            }
             commit?;
             drop(tx);
             value
-        } else if let Some((injector, StorageFaultKind::TornWalTail)) = injected_fault {
+        } else if let Some((injector, StorageFaultKind::TornWalTail, _is_bg)) = injected_fault {
             let value = match out {
                 Ok(value) => value,
                 Err(err) => {
