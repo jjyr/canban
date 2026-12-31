@@ -489,65 +489,95 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
 }
 
 fn card_has_workspace(card: &canban_types::Card) -> bool {
-    card.worktree.is_some()
+    card.checkout().is_some()
         || card.branch.is_some()
         || card.is_github_pr()
         || card.pull_request.is_some()
 }
 
-fn thread_diff_card_id(ui: Ui, m: &ChatThreadViewModel) -> Option<String> {
-    let selected_wt = ui.snapshot.with_untracked(|s| {
-        s.chat_threads
-            .iter()
-            .find(|t| t.id == m.thread_id)
-            .and_then(|t| t.selected_worktree_path.as_deref())
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned)
-    });
-    if let Some(ref wt_path) = selected_wt {
-        let norm_wt = if wt_path.len() > 1 {
-            wt_path.trim_end_matches('/')
+fn thread_diff_target(ui: Ui, m: &ChatThreadViewModel) -> Option<super::diff::DiffTarget> {
+    fn normalize(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        if trimmed.len() > 1 {
+            trimmed.trim_end_matches('/')
         } else {
-            wt_path.as_str()
-        };
-        if let Some(matched) = ui.snapshot.with_untracked(|s| {
-            s.cards
-                .iter()
-                .find(|c| {
-                    c.removed_at.is_none()
-                        && c.worktree
-                            .as_deref()
-                            .or_else(|| c.workspace.as_ref().map(|w| w.path.as_str()))
-                            .map(str::trim)
-                            .map(|p| {
-                                if p.len() > 1 {
-                                    p.trim_end_matches('/')
-                                } else {
-                                    p
-                                }
-                            })
-                            .is_some_and(|p| p == norm_wt)
-                })
-                .map(|c| c.id.clone())
-        }) {
-            return Some(matched);
+            trimmed
         }
     }
-    if let Some(cid) = m.card_id.as_deref() {
-        return ui.snapshot.with_untracked(|s| {
-            s.cards
+    ui.snapshot.with_untracked(|s| {
+        let thread = s.chat_threads.iter().find(|t| t.id == m.thread_id);
+        let selected_wt = thread
+            .and_then(|t| t.selected_worktree_path.as_deref())
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+
+        if let Some(wt_path) = selected_wt {
+            let norm_wt = normalize(wt_path);
+            if let Some(matched) = s.cards.iter().find(|c| {
+                c.removed_at.is_none()
+                    && s.card_host(&c.id) == m.host_id
+                    && c.checkout().is_some_and(|co| normalize(co.path) == norm_wt)
+            }) {
+                return Some(super::diff::DiffTarget::Card(matched.id.clone()));
+            }
+            let pid = m
+                .scope_id
+                .as_deref()
+                .filter(|p| !is_global_project(p))
+                .or_else(|| {
+                    m.card_id
+                        .as_deref()
+                        .and_then(|cid| s.cards.iter().find(|c| c.id == cid))
+                        .map(|c| c.project_id.as_str())
+                });
+            if let Some(pid) = pid
+                && let Some(project) = s.projects.iter().find(|p| p.id == pid)
+            {
+                let wt_branch = s
+                    .worktrees
+                    .iter()
+                    .find(|w| w.project_id == pid && normalize(&w.path) == norm_wt)
+                    .map(|w| w.branch.clone())
+                    .filter(|b| !b.trim().is_empty())
+                    .or_else(|| {
+                        (normalize(&project.directory) == norm_wt)
+                            .then(|| project.target_branch.clone())
+                            .flatten()
+                    });
+                let title = wt_branch.clone().unwrap_or_else(|| {
+                    wt_path
+                        .rsplit('/')
+                        .find(|seg| !seg.is_empty())
+                        .unwrap_or(&project.name)
+                        .to_owned()
+                });
+                return Some(super::diff::DiffTarget::Checkout {
+                    project_id: project.id.clone(),
+                    cwd: wt_path.to_owned(),
+                    branch: wt_branch,
+                    title,
+                });
+            }
+        }
+        if let Some(cid) = m.card_id.as_deref()
+            && let Some(card) = s
+                .cards
                 .iter()
                 .find(|c| c.id == cid && card_has_workspace(c))
-                .map(|c| c.id.clone())
-        });
-    }
-    let pid = m.scope_id.as_deref().filter(|p| !is_global_project(p))?;
-    ui.snapshot.with_untracked(|s| {
-        s.cards
+        {
+            return Some(super::diff::DiffTarget::Card(card.id.clone()));
+        }
+        let pid = m.scope_id.as_deref().filter(|p| !is_global_project(p))?;
+        let project = s
+            .projects
             .iter()
-            .find(|c| c.project_id == pid && c.active() && card_has_workspace(c))
-            .map(|c| c.id.clone())
+            .find(|p| p.id == pid && !p.directory.trim().is_empty())?;
+        Some(super::diff::DiffTarget::Checkout {
+            project_id: project.id.clone(),
+            cwd: project.directory.clone(),
+            branch: project.target_branch.clone(),
+            title: project.name.clone(),
+        })
     })
 }
 
@@ -594,13 +624,17 @@ fn handle_workbench_action(
             }
             state.select_tab(MobileTab::Board);
         }
-        "diff" => {
-            if let Some(cid) = thread_diff_card_id(ui, m) {
+        "diff" => match thread_diff_target(ui, m) {
+            Some(super::diff::DiffTarget::Card(cid)) => {
                 state.push_card(cid, CardSegment::Diff);
-            } else {
-                ui.notify("No active Card diff");
             }
-        }
+            Some(target) => {
+                state.push_diff(target);
+            }
+            None => {
+                ui.notify("No active diff");
+            }
+        },
         #[cfg(not(target_arch = "wasm32"))]
         "shell" => {
             if let Some(tid) = m.shell_terminal_id.clone() {
@@ -2570,7 +2604,7 @@ fn chat_actions_sheet_body(
     }
     actions.push(("copy_link", "Copy Link", Icon::Copy, false));
     actions.push(("board", "Board", Icon::Board, false));
-    if thread_diff_card_id(ui, &m).is_some() {
+    if thread_diff_target(ui, &m).is_some() {
         actions.push(("diff", "Diff", Icon::Compare, false));
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -2763,7 +2797,7 @@ fn pushed_page_shell(
                         handle_workbench_action(ui, state, &m_board, "board", bot_settings_open)
                     }),
             );
-            if thread_diff_card_id(ui, &m).is_some() {
+            if thread_diff_target(ui, &m).is_some() {
                 let m_diff = m.clone();
                 items.push(
                     MenuItem::new("Diff")

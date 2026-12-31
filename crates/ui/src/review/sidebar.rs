@@ -1051,12 +1051,17 @@ pub(crate) fn compact_branch_base(ui: Ui) -> Option<(String, bool)> {
     on_non_default.then_some((base, true))
 }
 
-fn is_single_commit_ref(compare_ref: &str) -> bool {
+fn is_single_commit_ref(base_ref: &str, compare_ref: &str) -> bool {
     !compare_ref.is_empty()
         && !matches!(
             compare_ref,
             "UNCOMMITTED" | "WORKDIR" | "STAGED" | "UNSTAGED" | "HEAD"
         )
+        && (base_ref.ends_with("~1")
+            || base_ref.contains('^')
+            || (compare_ref.len() >= 7
+                && compare_ref.len() <= 40
+                && compare_ref.bytes().all(|b| b.is_ascii_hexdigit())))
 }
 
 /// Compact Commits panel for the Right Workbench `Diff` tab:
@@ -1085,8 +1090,9 @@ pub(super) fn render_compact_active_commit_bar(ui: Ui) -> impl IntoElement {
         if !st.compact.get() || st.mode.get() != "git" || st.three_dot.get() {
             return view().into_element();
         }
+        let base_ref = st.base_ref.get();
         let compare_ref = st.compare_ref.get();
-        if !is_single_commit_ref(&compare_ref) {
+        if !is_single_commit_ref(&base_ref, &compare_ref) {
             return view().into_element();
         }
         let (short_sha, subject) = st.log_commits.with(|list| {
@@ -1194,52 +1200,165 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
         if st.mode.get() == "github_pr" {
             return view().into_element();
         }
-        let Some((base, _)) = branch_base.get() else {
+        let default_base = st.refs_data.with(|refs| {
+            refs["default_base_ref"]
+                .as_str()
+                .or_else(|| refs["default_branch"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let cur_branch_base = branch_base.get();
+        let has_branches = st
+            .refs_data
+            .with(|refs| refs["branches"].as_array().is_some_and(|a| !a.is_empty()));
+        if cur_branch_base.is_none() && (!has_branches || default_base.is_none()) {
             return view().into_element();
-        };
-        let active_base = base.clone();
+        }
         let is_active = computed(move || {
             st.mode.get() == "git"
-                && st.base_ref.get() == active_base
-                && st.compare_ref.get() == "WORKDIR"
                 && st.three_dot.get()
+                && !st.compare_ref.get().is_empty()
+                && !matches!(
+                    st.compare_ref.get().as_str(),
+                    "UNCOMMITTED" | "STAGED" | "UNSTAGED"
+                )
         });
-        let click_base = base.clone();
-        let tip = format!("{base}...WORKDIR");
-        view()
-            .min_w(px(0.))
+        let pill_label = computed(move || {
+            if is_active.get() {
+                let cmp = st.compare_ref.get();
+                if cmp == "WORKDIR" {
+                    st.base_ref.get()
+                } else {
+                    cmp
+                }
+            } else {
+                "Branch".to_owned()
+            }
+        });
+        let trigger = press_target()
+            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+            .h(px(22.))
+            .px_1p5()
+            .max_w(px(92.))
+            .overflow_hidden()
             .flex_shrink(1.)
-            .tooltip(hint_tooltip(tip).placement(Placement::Bottom))
-            .child(
-                compact_toggle_pill(
-                    is_active,
-                    format!("Compare branch against {base}"),
-                    move || {
-                        st.compare_open.set(false);
-                        st.three_dot.set(true);
-                        select_git_pair(ui, click_base.clone(), "WORKDIR");
-                    },
-                )
-                .max_w(px(92.))
-                .overflow_hidden()
-                .gap_1()
-                .child(
-                    icon_tinted(
-                        Icon::Branch,
-                        move || if is_active.get() { ACCENT } else { MUTED },
-                    )
-                    .w(px(10.5))
-                    .h(px(10.5))
-                    .flex_shrink_0(),
-                )
-                .child(
-                    compact_toggle_label(base, is_active)
-                        .font_family(MONO_FONT)
-                        .truncate()
-                        .min_w(px(0.)),
-                ),
+            .rounded(px(RADIUS_SM))
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .bg(move || if is_active.get() { SELECTED } else { CLEAR })
+            .hover(|s| s.bg(INSET))
+            .focus(|s| s.bg(INSET))
+            .accessibility_label("Diff branch")
+            .tooltip(
+                hint_tooltip("Compare any local or remote branch").placement(Placement::Bottom),
             )
-            .into_element()
+            .child(
+                icon_tinted(
+                    Icon::Branch,
+                    move || if is_active.get() { ACCENT } else { MUTED },
+                )
+                .w(px(10.5))
+                .h(px(10.5))
+                .flex_shrink_0(),
+            )
+            .child(
+                text(move || pill_label.get())
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(move || if is_active.get() { ACCENT } else { MUTED })
+                    .truncate()
+                    .min_w(px(0.)),
+            )
+            .child(
+                icon_tinted(Icon::ChevronDown, move || {
+                    if is_active.get() { ACCENT } else { MUTED }
+                })
+                .w(px(9.5))
+                .h(px(9.5))
+                .flex_shrink_0(),
+            );
+
+        let cur_branch_base_opts = cur_branch_base.clone();
+        let default_base_opts = default_base.clone();
+        let cur_branch_base_sel = cur_branch_base;
+        let default_base_sel = default_base;
+
+        search_popover(
+            trigger,
+            move || {
+                let mut opts = Vec::new();
+                let active_cmp = st.compare_ref.get_untracked();
+                let active_three = st.three_dot.get_untracked();
+                if let Some((ref base, _)) = cur_branch_base_opts {
+                    opts.push(
+                        PickerOption::new("__WORKDIR__", format!("Current ({base}...WORKDIR)"))
+                            .icon(Icon::Branch)
+                            .selected(active_three && active_cmp == "WORKDIR")
+                            .keywords(["current", "workdir", base.as_str()]),
+                    );
+                }
+                let base_filter = default_base_opts.as_deref().unwrap_or("");
+                st.refs_data.with_untracked(|refs| {
+                    if let Some(arr) = refs["branches"].as_array() {
+                        for item in arr {
+                            let Some(name) = item["name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            if name == base_filter {
+                                continue;
+                            }
+                            let is_remote = item["kind"].as_str() == Some("remote");
+                            let detail = if is_remote { "remote" } else { "local" };
+                            opts.push(
+                                PickerOption::new(name, name)
+                                    .detail(detail)
+                                    .icon(Icon::Branch)
+                                    .selected(active_three && active_cmp == name)
+                                    .keywords([name, detail]),
+                            );
+                        }
+                    }
+                });
+                opts
+            },
+            move |selected| {
+                if selected == "__WORKDIR__" {
+                    if let Some((ref base, _)) = cur_branch_base_sel
+                        && !base.trim().is_empty()
+                    {
+                        batch(|| {
+                            st.compare_open.set(false);
+                            st.compact_commits_open.set(false);
+                            st.three_dot.set(true);
+                        });
+                        select_git_pair(ui, base.clone(), "WORKDIR");
+                    }
+                } else if let Some(ref base) = default_base_sel
+                    && !base.trim().is_empty()
+                {
+                    batch(|| {
+                        st.compare_open.set(false);
+                        st.compact_commits_open.set(false);
+                        st.three_dot.set(true);
+                    });
+                    select_git_pair(ui, base.clone(), selected);
+                }
+            },
+        )
+        .loading(move || st.refs_loading.get())
+        .align(Align::Start)
+        .placeholder("Filter branches…")
+        .empty_text("No branches")
+        .width(268.)
+        .list_height(260.)
+        .into_element()
     });
 
     let commits_btn = when(
@@ -1249,7 +1368,7 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
                 st.compact_commits_open.get()
                     || (st.mode.get() == "git"
                         && !st.three_dot.get()
-                        && is_single_commit_ref(&st.compare_ref.get()))
+                        && is_single_commit_ref(&st.base_ref.get(), &st.compare_ref.get()))
             });
             view()
                 .flex_shrink_0()

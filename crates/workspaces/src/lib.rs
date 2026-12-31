@@ -1650,6 +1650,7 @@ mod tests {
 }
 
 pub mod batch;
+pub mod checkouts;
 pub mod compare;
 pub mod context;
 pub mod git_client;

@@ -2734,11 +2734,27 @@ pub fn run(seed: u64) -> Result<u64> {
         exec.write_worktree_file(&ext_wt_dir, "ext.rs", "pub fn external() {}\n")?;
         let refs_with_ext =
             world.client_call("git.refs", json!({ "project_id": pid_git }), Some(&pid_git))?;
+        let ext_checkouts = refs_with_ext["checkouts"]
+            .as_array()
+            .context("refs_with_ext.checkouts array")?;
         ensure!(
-            refs_with_ext["checkouts"]
-                .as_array()
-                .is_some_and(|a| a.len() == 3 && a.iter().any(|c| c["branch"] == "fix/external-wt")),
-            "git.refs must discover external worktree: {refs_with_ext}"
+            ext_checkouts.len() == 3
+                && ext_checkouts
+                    .iter()
+                    .all(|c| { c.get("card_number").is_none() && c.get("label").is_none() })
+                && ext_checkouts.iter().any(|c| c["kind"] == "project")
+                && ext_checkouts.iter().any(|c| {
+                    c["kind"] == "managed_worktree"
+                        && c["branch"] == "feat/git-ui"
+                        && c["managed_worktree_id"].is_string()
+                })
+                && ext_checkouts.iter().any(|c| {
+                    c["kind"] == "external_worktree"
+                        && c["branch"] == "fix/external-wt"
+                        && c.get("card_id").is_none()
+                        && c.get("managed_worktree_id").is_none()
+                }),
+            "git.refs must emit clean ProjectCheckout schema for project/managed/external worktrees: {refs_with_ext}"
         );
         let ext_refs = world.client_call(
             "git.refs",
@@ -2748,6 +2764,166 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(
             ext_refs["current_branch"] == "fix/external-wt" && ext_refs["dirty"] == true,
             "git.refs(external worktree) mismatch: {ext_refs}"
+        );
+        // External worktree & external branch compare must work directly without any Card.
+        let ext_wt_cmp = world.client_call(
+            "git.compare",
+            json!({
+                "project_id": pid_git,
+                "cwd": ext_wt_dir,
+                "base": "HEAD",
+                "compare": "UNCOMMITTED",
+            }),
+            Some(&pid_git),
+        )?;
+        ensure!(
+            ext_wt_cmp["files"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|f| f["filename"] == "ext.rs")),
+            "git.compare(external worktree working) must show ext.rs: {ext_wt_cmp}"
+        );
+        let ext_branch_cmp = world.client_call(
+            "git.compare",
+            json!({
+                "project_id": pid_git,
+                "base": "main",
+                "compare": "fix/external-wt",
+                "three_dot": true,
+            }),
+            Some(&pid_git),
+        )?;
+        ensure!(
+            ext_branch_cmp["files"].is_array(),
+            "git.compare(external branch) must succeed without a Card: {ext_branch_cmp}"
+        );
+        // Chat thread update must accept and persist an external git worktree path.
+        let ext_thread = world.client_call(
+            "chat.thread.create",
+            json!({ "project_id": pid_git, "title": "External WT Thread" }),
+            Some(&pid_git),
+        )?;
+        let ext_thread_id = ext_thread["thread"]["id"]
+            .as_str()
+            .context("ext_thread id")?
+            .to_owned();
+        let updated_ext_thread = world.client_call(
+            "chat.thread.update",
+            json!({
+                "thread_id": ext_thread_id,
+                "selected_worktree_path": ext_wt_dir.to_string_lossy(),
+            }),
+            Some(&pid_git),
+        )?;
+        ensure!(
+            updated_ext_thread["thread"]["selected_worktree_path"]
+                .as_str()
+                .is_some_and(|p| p == ext_wt_dir.to_string_lossy()),
+            "chat.thread.update must persist external git worktree path: {updated_ext_thread}"
+        );
+        // Terminal created inside a nested subdirectory of an external git worktree must
+        // immediately attribute to the Project and external worktree root (not shadowed by project root).
+        let ext_sub_dir = ext_wt_dir.join("sub");
+        exec.write_worktree_file(&ext_wt_dir, "sub/mod.rs", "// nested\n")?;
+        let ext_term = world.client_call(
+            "terminal.create",
+            json!({ "cwd": ext_sub_dir.to_string_lossy() }),
+            Some(&pid_git),
+        )?;
+        let ext_term_id = ext_term["id"].as_str().context("ext_term id")?.to_owned();
+        let runtime_after_term = world
+            .server("remote-a")
+            .context("remote-a server missing")?
+            .runtime_state()?;
+        let term_ctx = runtime_after_term
+            .terminal_contexts
+            .iter()
+            .find(|tc| tc.terminal_id == ext_term_id)
+            .with_context(|| {
+                format!(
+                    "terminal context for external worktree terminal {ext_term_id} missing; contexts={:?}",
+                    runtime_after_term.terminal_contexts
+                )
+            })?;
+        ensure!(
+            term_ctx.project_id.as_deref() == Some(pid_git.as_str())
+                && term_ctx
+                    .directory_root
+                    .as_deref()
+                    .is_some_and(|p| p == ext_wt_dir.to_string_lossy())
+                && term_ctx
+                    .git
+                    .as_ref()
+                    .is_some_and(|g| g.root == ext_wt_dir.to_string_lossy()),
+            "terminal.create inside nested external worktree subdir must attribute to external worktree: {term_ctx:?}"
+        );
+        // Phase 4: Generalized `worktree.status` and `worktree.promote` for external git worktrees.
+        let ext_status_by_path = world.client_call(
+            "worktree.status",
+            json!({ "project_id": pid_git, "path": ext_wt_dir.to_string_lossy() }),
+            Some(&pid_git),
+        )?;
+        ensure!(
+            ext_status_by_path["worktree_id"].is_null()
+                && ext_status_by_path["branch"] == "fix/external-wt"
+                && ext_status_by_path["dirty"] == true,
+            "worktree.status(project_id, path) must support external worktree: {ext_status_by_path}"
+        );
+        let ext_status_by_branch = world.client_call(
+            "worktree.status",
+            json!({ "project_id": pid_git, "branch": "fix/external-wt" }),
+            Some(&pid_git),
+        )?;
+        ensure!(
+            ext_status_by_branch["branch"] == "fix/external-wt"
+                && ext_status_by_branch["path"]
+                    .as_str()
+                    .is_some_and(|p| p == ext_wt_dir.to_string_lossy()),
+            "worktree.status(project_id, branch) must resolve external worktree: {ext_status_by_branch}"
+        );
+        ensure!(
+            world
+                .client_call(
+                    "worktree.promote",
+                    json!({
+                        "project_id": pid_git,
+                        "path": git_dir,
+                        "title": "Should refuse main repo",
+                    }),
+                    Some(&pid_git),
+                )
+                .is_err(),
+            "worktree.promote must refuse promoting main repository directory"
+        );
+        let promote_req = json!({
+            "project_id": pid_git,
+            "path": ext_wt_dir.to_string_lossy(),
+            "title": "Adopt external git worktree",
+            "request_key": format!("promote-ext-wt-{seed}"),
+        });
+        let promoted_card =
+            world.client_call("worktree.promote", promote_req.clone(), Some(&pid_git))?;
+        let promoted_replay = world.client_call("worktree.promote", promote_req, Some(&pid_git))?;
+        ensure!(
+            promoted_card["id"] == promoted_replay["id"]
+                && promoted_card["branch"] == "fix/external-wt"
+                && promoted_card["worktree"]
+                    .as_str()
+                    .is_some_and(|p| p == ext_wt_dir.to_string_lossy()),
+            "worktree.promote(external worktree) must adopt worktree idempotently: {promoted_card}"
+        );
+        ensure!(
+            world
+                .client_call(
+                    "worktree.promote",
+                    json!({
+                        "project_id": pid_git,
+                        "path": ext_wt_dir.to_string_lossy(),
+                        "title": "Duplicate promote must fail",
+                    }),
+                    Some(&pid_git),
+                )
+                .is_err(),
+            "worktree.promote must reject an external worktree already bound to an active Card"
         );
         ensure!(
             world

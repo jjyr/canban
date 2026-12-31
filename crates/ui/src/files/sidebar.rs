@@ -1670,86 +1670,204 @@ impl WorkbenchCheckoutTarget {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ProjectWorktreeOptions {
-    pub(crate) project_dir: String,
-    pub(crate) project_branch: Option<String>,
-    pub(crate) card_worktrees: Vec<(u64, String, String)>,
-    pub(crate) managed_worktrees: Vec<(String, String)>,
+pub fn parse_git_discovery(v: &Value) -> super::ProjectGitDiscovery {
+    let checkouts = v
+        .get("checkouts")
+        .and_then(|arr| {
+            serde_json::from_value::<Vec<canban_types::ProjectCheckout>>(arr.clone()).ok()
+        })
+        .unwrap_or_default();
+    let default_branch = v["default_branch"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let default_base_ref = v["default_base_ref"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut local_branches = Vec::new();
+    let mut remote_branches = Vec::new();
+    if let Some(arr) = v["branches"].as_array() {
+        for item in arr {
+            let Some(name) = item["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            match item["kind"].as_str() {
+                Some("remote") => remote_branches.push(name.to_owned()),
+                _ => local_branches.push(name.to_owned()),
+            }
+        }
+    }
+    super::ProjectGitDiscovery {
+        checkouts,
+        default_branch,
+        default_base_ref,
+        local_branches,
+        remote_branches,
+    }
 }
 
-pub(crate) fn collect_project_worktree_options(
+pub fn set_project_git_discovery(ui: Ui, project_id: &str, next: super::ProjectGitDiscovery) {
+    if project_id.trim().is_empty() {
+        return;
+    }
+    let changed = ui
+        .files
+        .discovered_checkouts
+        .with_untracked(|map| map.get(project_id) != Some(&next));
+    if changed {
+        ui.files.discovered_checkouts.update(|map| {
+            map.insert(project_id.to_owned(), next);
+        });
+    }
+}
+
+pub(crate) fn record_project_git_discovery(ui: Ui, project_id: &str, v: &Value) {
+    if project_id.trim().is_empty() {
+        return;
+    }
+    set_project_git_discovery(ui, project_id, parse_git_discovery(v));
+}
+
+/// Canonical checkout list for a Project, merging live `git.refs` discovery with `Snapshot`
+/// Project / active Card (`Card::checkout()`) / ManagedWorktree overlays.
+pub fn collect_project_checkouts(
     s: &canban_types::Snapshot,
     project_id: &str,
-) -> ProjectWorktreeOptions {
-    let (project_dir, project_branch) = s
-        .projects
-        .iter()
-        .find(|p| p.id == project_id)
-        .map(|p| (p.directory.clone(), p.target_branch.clone()))
-        .unwrap_or_default();
-    let mut seen = BTreeSet::new();
-    if !project_dir.trim().is_empty() {
-        seen.insert(normalize_dir_for_cmp(&project_dir).to_owned());
-    }
+    discovery: Option<&super::ProjectGitDiscovery>,
+) -> Vec<canban_types::ProjectCheckout> {
+    let project = s.projects.iter().find(|p| p.id == project_id);
+    let project_dir = project.map(|p| p.directory.as_str()).unwrap_or("");
+    let project_branch = project.and_then(|p| p.target_branch.clone());
 
-    let mut cards_wt: Vec<(u64, String, String)> = Vec::new();
-    for c in &s.cards {
-        if c.project_id != project_id || c.removed_at.is_some() || c.archived_at.is_some() {
-            continue;
-        }
-        let Some(path) = c
-            .worktree
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                c.workspace
-                    .as_ref()
-                    .map(|w| w.path.trim())
-                    .filter(|p| !p.is_empty())
-            })
-        else {
-            continue;
-        };
-        let norm = normalize_dir_for_cmp(path).to_owned();
-        if seen.insert(norm) {
-            let branch = c
+    let mut live_branch_by_norm: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(disc) = discovery {
+        for co in &disc.checkouts {
+            let norm = normalize_dir_for_cmp(&co.path).to_owned();
+            if let Some(br) = co
                 .branch
                 .as_deref()
-                .or_else(|| c.workspace.as_ref().and_then(|w| w.branch.as_deref()))
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            cards_wt.push((c.number, path.to_owned(), branch));
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+            {
+                live_branch_by_norm
+                    .entry(norm)
+                    .or_insert_with(|| br.to_owned());
+            }
         }
     }
-    cards_wt.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-    let mut managed_wt: Vec<(String, String)> = Vec::new();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    // 1. Project root always comes first.
+    if !project_dir.trim().is_empty() {
+        let norm = normalize_dir_for_cmp(project_dir).to_owned();
+        seen.insert(norm.clone());
+        let branch = live_branch_by_norm.get(&norm).cloned().or(project_branch);
+        out.push(canban_types::ProjectCheckout {
+            kind: canban_types::ProjectCheckoutKind::Project,
+            path: project_dir.to_owned(),
+            branch,
+            card_id: None,
+            managed_worktree_id: None,
+        });
+    }
+
+    // 2. Active Card worktrees (via canonical `Card::checkout()`), newest card number first.
+    let mut active_cards: Vec<&canban_types::Card> = s
+        .cards
+        .iter()
+        .filter(|c| c.project_id == project_id && c.removed_at.is_none() && c.archived_at.is_none())
+        .collect();
+    active_cards.sort_by_key(|c| std::cmp::Reverse(c.number));
+    let active_card_ids: BTreeSet<&str> = active_cards.iter().map(|c| c.id.as_str()).collect();
+
+    for c in active_cards {
+        let Some(co) = c.checkout() else {
+            continue;
+        };
+        let norm = normalize_dir_for_cmp(co.path).to_owned();
+        if seen.insert(norm.clone()) {
+            let branch = live_branch_by_norm
+                .get(&norm)
+                .cloned()
+                .or_else(|| co.branch.map(str::to_owned));
+            out.push(canban_types::ProjectCheckout {
+                kind: canban_types::ProjectCheckoutKind::Card,
+                path: co.path.to_owned(),
+                branch,
+                card_id: Some(c.id.clone()),
+                managed_worktree_id: None,
+            });
+        }
+    }
+
+    // 3. Managed worktrees from Snapshot.
     for w in &s.worktrees {
         if w.project_id != project_id || w.path.trim().is_empty() {
             continue;
         }
         let norm = normalize_dir_for_cmp(&w.path).to_owned();
-        if seen.insert(norm) {
-            managed_wt.push((w.path.clone(), w.branch.clone()));
+        if seen.insert(norm.clone()) {
+            let branch = live_branch_by_norm
+                .get(&norm)
+                .cloned()
+                .or_else(|| (!w.branch.trim().is_empty()).then(|| w.branch.trim().to_owned()));
+            out.push(canban_types::ProjectCheckout {
+                kind: canban_types::ProjectCheckoutKind::ManagedWorktree,
+                path: w.path.clone(),
+                branch,
+                card_id: None,
+                managed_worktree_id: Some(w.id.clone()),
+            });
         }
     }
 
-    ProjectWorktreeOptions {
-        project_dir,
-        project_branch,
-        card_worktrees: cards_wt,
-        managed_worktrees: managed_wt,
+    // 4. Remaining discovered checkouts (e.g. external git worktrees created outside Canban).
+    if let Some(disc) = discovery {
+        for co in &disc.checkouts {
+            let norm = normalize_dir_for_cmp(&co.path).to_owned();
+            if norm.is_empty() || !seen.insert(norm) {
+                continue;
+            }
+            let valid_card_id = co
+                .card_id
+                .as_deref()
+                .filter(|cid| active_card_ids.contains(*cid))
+                .map(str::to_owned);
+            let kind = if valid_card_id.is_some() {
+                canban_types::ProjectCheckoutKind::Card
+            } else if co.managed_worktree_id.is_some() {
+                canban_types::ProjectCheckoutKind::ManagedWorktree
+            } else {
+                canban_types::ProjectCheckoutKind::ExternalWorktree
+            };
+            out.push(canban_types::ProjectCheckout {
+                kind,
+                path: co.path.clone(),
+                branch: co.branch.clone(),
+                card_id: valid_card_id,
+                managed_worktree_id: co.managed_worktree_id.clone(),
+            });
+        }
     }
+
+    out
 }
 
 fn validate_project_worktree_path(
     s: &canban_types::Snapshot,
     project_id: &str,
     selected_path: &str,
-) -> Option<(String, String, Option<CardWorktreeOption>)> {
+    discovery: Option<&super::ProjectGitDiscovery>,
+) -> Option<(String, Option<String>, Option<CardWorktreeOption>)> {
     let norm = normalize_dir_for_cmp(selected_path);
     if norm.is_empty() {
         return None;
@@ -1758,27 +1876,11 @@ fn validate_project_worktree_path(
         if c.project_id != project_id || c.removed_at.is_some() {
             continue;
         }
-        let Some(p) = c
-            .worktree
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                c.workspace
-                    .as_ref()
-                    .map(|w| w.path.trim())
-                    .filter(|p| !p.is_empty())
-            })
-        else {
+        let Some(co) = c.checkout() else {
             continue;
         };
-        if normalize_dir_for_cmp(p) == norm {
-            let br = c
-                .branch
-                .as_deref()
-                .or_else(|| c.workspace.as_ref().and_then(|w| w.branch.as_deref()))
-                .unwrap_or("")
-                .trim();
+        if normalize_dir_for_cmp(co.path) == norm {
+            let br = co.branch.unwrap_or("").trim();
             let lbl = if br.is_empty() {
                 format!("#{}", c.number)
             } else {
@@ -1788,29 +1890,70 @@ fn validate_project_worktree_path(
                 card_id: c.id.clone(),
                 card_number: c.number,
                 project_id: c.project_id.clone(),
-                worktree_path: p.to_owned(),
+                worktree_path: co.path.to_owned(),
                 branch: br.to_owned(),
             };
-            return Some((p.to_owned(), lbl, Some(card_opt)));
+            return Some((co.path.to_owned(), Some(lbl), Some(card_opt)));
         }
     }
     for w in &s.worktrees {
         if w.project_id == project_id && normalize_dir_for_cmp(&w.path) == norm {
-            let lbl = if w.branch.trim().is_empty() {
-                filename(&w.path).to_owned()
-            } else {
-                w.branch.trim().to_owned()
-            };
+            let lbl = (!w.branch.trim().is_empty()).then(|| w.branch.trim().to_owned());
             return Some((w.path.clone(), lbl, None));
         }
     }
-    None
+    // If live `git.refs` discovery has populated checkouts for this project, validate against it
+    // so externally-removed worktrees self-heal cleanly back to default checkout.
+    if let Some(disc) = discovery
+        && !disc.checkouts.is_empty()
+    {
+        return disc
+            .checkouts
+            .iter()
+            .find(|co| normalize_dir_for_cmp(&co.path) == norm)
+            .map(|co| {
+                let lbl = co
+                    .branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .map(str::to_owned);
+                (co.path.clone(), lbl, None)
+            });
+    }
+    // Before `git.refs` finishes loading, trust server-persisted `selected_worktree_path`.
+    // Leave `selected_worktree_label = None` when branch is unknown so live `current_git.branch`
+    // is never masked by a folder basename.
+    let term_branch = s
+        .terminal_contexts
+        .iter()
+        .find(|ctx| {
+            ctx.project_id.as_deref() == Some(project_id)
+                && ctx
+                    .directory_root
+                    .as_deref()
+                    .or(ctx.cwd.as_deref())
+                    .is_some_and(|p| normalize_dir_for_cmp(p) == norm)
+        })
+        .and_then(|ctx| ctx.branch.as_deref())
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_owned);
+    Some((selected_path.to_owned(), term_branch, None))
 }
 
 /// Pure single-source-of-truth checkout target resolution for any chat thread from `Snapshot`.
 pub(crate) fn resolve_thread_checkout_target_in_snapshot(
     s: &canban_types::Snapshot,
     tid: &str,
+) -> Option<WorkbenchCheckoutTarget> {
+    resolve_thread_checkout_target_in_snapshot_with_discovery(s, tid, None)
+}
+
+pub fn resolve_thread_checkout_target_in_snapshot_with_discovery(
+    s: &canban_types::Snapshot,
+    tid: &str,
+    discovery: Option<&BTreeMap<String, super::ProjectGitDiscovery>>,
 ) -> Option<WorkbenchCheckoutTarget> {
     let thread = s.chat_threads.iter().find(|t| t.id == tid);
     let selected_wt_path = thread
@@ -1820,6 +1963,7 @@ pub(crate) fn resolve_thread_checkout_target_in_snapshot(
 
     if let Some(card) = crate::chats::state::card_for_thread(s, tid) {
         let project = s.projects.iter().find(|p| p.id == card.project_id)?;
+        let proj_disc = discovery.and_then(|m| m.get(&project.id));
         let host_id = s.project_host(&project.id).to_owned();
         let host_offline = s.is_host_offline(&host_id);
         let default_card_worktree = card_worktree_option_in_snapshot(s, &project.id, &card.id);
@@ -1835,11 +1979,11 @@ pub(crate) fn resolve_thread_checkout_target_in_snapshot(
                         default_card_worktree,
                     )
                 }
-                Some(sel) => match validate_project_worktree_path(s, &project.id, sel) {
+                Some(sel) => match validate_project_worktree_path(s, &project.id, sel, proj_disc) {
                     Some((valid_path, lbl, matched_card)) => (
                         valid_path,
                         true,
-                        Some(lbl),
+                        lbl,
                         matched_card.or(default_card_worktree),
                     ),
                     None => match &default_card_worktree {
@@ -1915,15 +2059,14 @@ pub(crate) fn resolve_thread_checkout_target_in_snapshot(
     if project.directory.trim().is_empty() {
         return None;
     }
+    let proj_disc = discovery.and_then(|m| m.get(&project.id));
     let host_id = s.project_host(&project.id).to_owned();
     let host_offline = s.is_host_offline(&host_id);
     let (cwd, using_card_worktree, selected_worktree_label, card_worktree) = match selected_wt_path
     {
         Some(sel) if normalize_dir_for_cmp(sel) != normalize_dir_for_cmp(&project.directory) => {
-            match validate_project_worktree_path(s, &project.id, sel) {
-                Some((valid_path, lbl, matched_card)) => {
-                    (valid_path, true, Some(lbl), matched_card)
-                }
+            match validate_project_worktree_path(s, &project.id, sel, proj_disc) {
+                Some((valid_path, lbl, matched_card)) => (valid_path, true, lbl, matched_card),
                 None => (project.directory.clone(), false, None, None),
             }
         }
@@ -1945,8 +2088,11 @@ pub(crate) fn resolve_thread_checkout_target_in_snapshot(
 
 /// Resolve the git checkout target for a specific chat thread (`Task` or `Project Conversation`).
 pub fn resolve_thread_checkout_target(ui: Ui, thread_id: &str) -> Option<WorkbenchCheckoutTarget> {
-    ui.snapshot
-        .with(|s| resolve_thread_checkout_target_in_snapshot(s, thread_id))
+    ui.files.discovered_checkouts.with(|disc| {
+        ui.snapshot.with(|s| {
+            resolve_thread_checkout_target_in_snapshot_with_discovery(s, thread_id, Some(disc))
+        })
+    })
 }
 
 /// Resolve the git checkout target for the currently selected chat thread when it is a
@@ -2051,13 +2197,17 @@ pub(crate) fn fetch_checkout_git_status(
     }
     let project_id = target.project_id.clone();
     let host_id_check = target.host_id.clone();
+    let is_non_root_cwd = target.using_card_worktree && !project_id.is_empty();
     ui.spawn(async move {
-        let res = ui.call_in_window("git.refs", params, project_id).await;
+        let res = ui
+            .call_in_window("git.refs", params, project_id.clone())
+            .await;
         if git_fetch_ticket.try_get() != Some(ticket) {
             return;
         }
         match res {
             Ok(val) => {
+                record_project_git_discovery(ui, &project_id, &val);
                 let _ = git_status.try_set(Some((key, parse_git_refs_status(&val))));
             }
             Err(_) => {
@@ -2068,6 +2218,19 @@ pub(crate) fn fetch_checkout_git_status(
                     git_status.with_untracked(|cur| cur.as_ref().is_some_and(|(k, _)| k == &key));
                 if !(is_now_offline && has_same_key) {
                     let _ = git_status.try_set(Some((key, WorkbenchGitStatus::default())));
+                }
+                // Self-heal stale externally-removed worktrees by refreshing project-root discovery once.
+                if !is_now_offline && is_non_root_cwd {
+                    let fallback_params = json!({
+                        "host_id": host_id_check,
+                        "project_id": project_id,
+                    });
+                    if let Ok(root_val) = ui
+                        .call_in_window("git.refs", fallback_params, project_id.clone())
+                        .await
+                    {
+                        record_project_git_discovery(ui, &project_id, &root_val);
+                    }
                 }
             }
         }
@@ -2195,8 +2358,10 @@ fn resolve_workbench_checkout_inner(ui: Ui, track: SignalTrack) -> Option<Workbe
     let pane = ui.focused_pane();
     if track.get(pane.page) == "chats" && track.get(ui.files.drilled_card).is_none() {
         let tid = track.get(pane.chats.selected_thread);
-        if let Some(chat_target) = track.with(ui.snapshot, |s| {
-            resolve_thread_checkout_target_in_snapshot(s, &tid)
+        if let Some(chat_target) = track.with(ui.files.discovered_checkouts, |disc| {
+            track.with(ui.snapshot, |s| {
+                resolve_thread_checkout_target_in_snapshot_with_discovery(s, &tid, Some(disc))
+            })
         }) {
             return Some(chat_target);
         }
@@ -2488,12 +2653,26 @@ fn build_checkout_menu_items(ui: Ui, target: &WorkbenchCheckoutTarget) -> Vec<Me
         None
     };
 
-    let opts = ui
-        .snapshot
-        .with_untracked(|s| collect_project_worktree_options(s, &project_id));
-    let project_dir = opts.project_dir;
-    let card_worktrees = opts.card_worktrees;
-    let managed_worktrees = opts.managed_worktrees;
+    let discovery = ui
+        .files
+        .discovered_checkouts
+        .with_untracked(|m| m.get(&project_id).cloned());
+    let (project_dir, checkouts, card_numbers) = ui.snapshot.with_untracked(|s| {
+        let pdir = s
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.directory.clone())
+            .unwrap_or_default();
+        let list = collect_project_checkouts(s, &project_id, discovery.as_ref());
+        let card_nums: BTreeMap<String, u64> = s
+            .cards
+            .iter()
+            .filter(|c| c.project_id == project_id && c.removed_at.is_none())
+            .map(|c| (c.id.clone(), c.number))
+            .collect();
+        (pdir, list, card_nums)
+    });
 
     let is_root = !target.using_card_worktree || normalize_dir_for_cmp(&project_dir) == cur_norm;
     let chat_tid_root = chat_thread_id.clone();
@@ -2557,64 +2736,41 @@ fn build_checkout_menu_items(ui: Ui, target: &WorkbenchCheckoutTarget) -> Vec<Me
         );
     }
 
-    let extra_cards: Vec<_> = card_worktrees
+    let extra_checkouts: Vec<_> = checkouts
         .into_iter()
-        .filter(|(_, path, _)| {
-            focused_wt_norm
-                .as_deref()
-                .is_none_or(|f| f != normalize_dir_for_cmp(path))
+        .filter(|co| {
+            co.kind != canban_types::ProjectCheckoutKind::Project
+                && focused_wt_norm
+                    .as_deref()
+                    .is_none_or(|f| f != normalize_dir_for_cmp(&co.path))
         })
-        .take(15)
+        .take(30)
         .collect();
 
-    if !extra_cards.is_empty() || !managed_worktrees.is_empty() {
+    if !extra_checkouts.is_empty() {
         items.push(MenuItem::separator());
     }
-    for (num, path, branch) in extra_cards {
-        let norm = normalize_dir_for_cmp(&path).to_owned();
-        let lbl = if branch.is_empty() {
-            format!("#{num}")
+    for co in extra_checkouts {
+        let norm = normalize_dir_for_cmp(&co.path).to_owned();
+        let branch = co.branch.unwrap_or_default();
+        let lbl = if let Some(num) = co
+            .card_id
+            .as_deref()
+            .and_then(|cid| card_numbers.get(cid).copied())
+        {
+            if branch.trim().is_empty() {
+                format!("#{num}")
+            } else {
+                format!("#{num} · {}", branch.trim())
+            }
+        } else if !branch.trim().is_empty() {
+            branch.trim().to_owned()
         } else {
-            format!("#{num} · {branch}")
+            filename(&co.path).to_owned()
         };
         let wt_target = WorkbenchWorktreeTarget {
             project_id: project_id.clone(),
-            worktree_path: path,
-            branch,
-        };
-        let chat_tid_extra = chat_thread_id.clone();
-        items.push(
-            MenuItem::new(lbl)
-                .checked(norm == cur_norm)
-                .disabled(chat_thread_id.is_some() && host_offline)
-                .on_select(move || {
-                    if let Some(tid) = chat_tid_extra.clone() {
-                        select_thread_checkout(
-                            ui,
-                            tid,
-                            host_offline,
-                            Some(wt_target.worktree_path.clone()),
-                        );
-                    } else {
-                        let wt = wt_target.clone();
-                        batch(move || {
-                            let _ = ui.files.workbench_worker_worktree.try_set(None);
-                            let _ = ui.files.workbench_worktree.try_set(Some(wt));
-                        });
-                    }
-                }),
-        );
-    }
-    for (path, branch) in managed_worktrees.into_iter().take(15) {
-        let norm = normalize_dir_for_cmp(&path).to_owned();
-        let lbl = if branch.trim().is_empty() {
-            filename(&path).to_owned()
-        } else {
-            branch.clone()
-        };
-        let wt_target = WorkbenchWorktreeTarget {
-            project_id: project_id.clone(),
-            worktree_path: path,
+            worktree_path: co.path,
             branch,
         };
         let chat_tid_wt = chat_thread_id.clone();
@@ -2733,8 +2889,17 @@ fn workbench_context_and_git_ribbon(
         } else {
             let switcher_anchor = element_ref();
             let target_menu = target.clone();
+            let expected_key = target.checkout_key();
+            let live_branch = git_status.with(|entry| {
+                entry
+                    .as_ref()
+                    .filter(|(k, st)| k == &expected_key && st.is_git && !st.branch.is_empty())
+                    .map(|(_, st)| st.branch.clone())
+            });
             let active_label = if let Some(ref wt_lbl) = target.selected_worktree_label {
                 wt_lbl.clone()
+            } else if target.using_card_worktree {
+                live_branch.unwrap_or_else(|| filename(&target.cwd).to_owned())
             } else {
                 target.project_name.clone()
             };

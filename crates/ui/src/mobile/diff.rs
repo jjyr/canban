@@ -3,9 +3,10 @@
 use super::{
     MobileSheet, MobileState,
     chrome::{
-        MOBILE_CODE, effective_keyboard_height, hairline_list, is_mobile_os, is_web_offline,
-        mobile_button, mobile_button_inline, mobile_field, mobile_footnote, mobile_subhead,
-        trigger_haptic,
+        MOBILE_CODE, effective_keyboard_height, hairline_list, ios_header_reconnect_item, is_ios,
+        is_mobile_os, is_web_offline, mobile_button, mobile_button_inline,
+        mobile_connection_alert_strip, mobile_field, mobile_footnote, mobile_pushed_header,
+        mobile_subhead, mobile_title, trigger_haptic,
     },
 };
 use crate::{
@@ -13,9 +14,48 @@ use crate::{
     review::model::{DiffLine, parse_unified_hunks},
 };
 use canban_ui_kit::{tokens::*, *};
+use nsh_base::nav_page;
 use nsh_core::{Haptic, prelude::*};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+
+/// General diff target for Mobile Diff: either a Card (derived via `card_id`) or any
+/// physical Project checkout (Main, Managed worktree, or External git worktree).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffTarget {
+    Card(String),
+    Checkout {
+        project_id: String,
+        cwd: String,
+        branch: Option<String>,
+        title: String,
+    },
+}
+
+impl DiffTarget {
+    pub fn route_key(&self) -> String {
+        match self {
+            Self::Card(cid) => format!("card:{cid}"),
+            Self::Checkout {
+                project_id, cwd, ..
+            } => format!("checkout:{project_id}:{cwd}"),
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Card(_) => "Diff",
+            Self::Checkout { title, .. } => title.as_str(),
+        }
+    }
+
+    pub fn card_id(&self) -> Option<&str> {
+        match self {
+            Self::Card(cid) => Some(cid.as_str()),
+            Self::Checkout { .. } => None,
+        }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct DiffFileItem {
@@ -132,6 +172,50 @@ fn render_diff_line(line: DiffLine, wrap: bool, font_size: f32, line_height: f32
 }
 
 pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl IntoElement {
+    diff_view(ui, state, DiffTarget::Card(card_id))
+}
+
+pub(crate) fn pushed_page(ui: Ui, state: MobileState, target: DiffTarget) -> impl IntoElement {
+    let page_title = target.title().to_owned();
+    let target_host = match &target {
+        DiffTarget::Card(cid) => ui
+            .snapshot
+            .with_untracked(|s| Some(s.card_host(cid).to_owned())),
+        DiffTarget::Checkout { project_id, .. } => ui
+            .snapshot
+            .with_untracked(|s| Some(s.project_host(project_id).to_owned())),
+    };
+    let mut page = nav_page().title(page_title.clone());
+    if is_ios() {
+        let mut items = Vec::new();
+        if let Some(item) = ios_header_reconnect_item(ui, state, target_host.as_deref()) {
+            items.push(item);
+        }
+        page = page.header_right_items(items);
+    } else {
+        let back = state.back_label();
+        page = page.header(mobile_pushed_header(
+            ui,
+            state,
+            target_host.clone(),
+            back,
+            move || state.pop(),
+            mobile_title(page_title).truncate().min_w(px(0.)),
+            None,
+        ));
+    }
+    page.child(
+        view()
+            .flex_1()
+            .flex_col()
+            .min_h(px(0.))
+            .bg(BACKGROUND)
+            .child(mobile_connection_alert_strip(ui, state, target_host))
+            .child(diff_view(ui, state, target)),
+    )
+}
+
+pub(crate) fn diff_view(ui: Ui, state: MobileState, target: DiffTarget) -> impl IntoElement {
     let loaded_data = signal(Option::<Value>::None);
     let loading = signal(false);
     let error = signal(String::new());
@@ -152,43 +236,70 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
     let note_body = signal(String::new());
     let retry_tick = signal(0u64);
     let fetch_epoch = stored(0u64);
+    let is_card_target = target.card_id().is_some();
+    let card_id = target.card_id().unwrap_or("").to_owned();
     let draft_cid = card_id.clone();
 
     let query = computed({
-        let cid = card_id.clone();
+        let target = target.clone();
         move || {
             let web_offline = is_web_offline();
-            ui.snapshot.with(|s| {
-                let card = s.cards.iter().find(|c| c.id == cid)?.clone();
-                let project = s.projects.iter().find(|p| p.id == card.project_id);
-                let host = s.card_host(&card.id).to_owned();
-                let offline = s.is_host_offline(&host) || web_offline;
-                let has_workspace = card.worktree.is_some()
-                    || card.branch.is_some()
-                    || card.is_github_pr()
-                    || card.pull_request.is_some();
-                let target = crate::review::card_target_branch(&card, project);
-                let params = crate::review::card_compare_params(&card, &target);
-                let rework_run = s
-                    .workflow_runs
-                    .iter()
-                    .find(|r| {
-                        r.active()
-                            && r.card_id.as_deref() == Some(cid.as_str())
-                            && matches!(r.state.as_str(), "waiting_approval" | "stale")
-                    })
-                    .map(|r| (r.id.clone(), r.visit));
-                let can_deliver =
-                    card.active() && card.worktree.is_some() && card.delivery.is_none();
-                Some((
-                    card.project_id,
-                    card.revision,
-                    offline,
-                    has_workspace,
-                    params,
-                    rework_run,
-                    can_deliver,
-                ))
+            ui.snapshot.with(|s| match &target {
+                DiffTarget::Card(cid) => {
+                    let card = s.cards.iter().find(|c| c.id == *cid)?.clone();
+                    let project = s.projects.iter().find(|p| p.id == card.project_id);
+                    let host = s.card_host(&card.id).to_owned();
+                    let offline = s.is_host_offline(&host) || web_offline;
+                    let has_workspace = card.checkout().is_some()
+                        || card.branch.is_some()
+                        || card.is_github_pr()
+                        || card.pull_request.is_some();
+                    let target_branch = crate::review::card_target_branch(&card, project);
+                    let params = crate::review::card_compare_params(&card, &target_branch);
+                    let rework_run = s
+                        .workflow_runs
+                        .iter()
+                        .find(|r| {
+                            r.active()
+                                && r.card_id.as_deref() == Some(cid.as_str())
+                                && matches!(r.state.as_str(), "waiting_approval" | "stale")
+                        })
+                        .map(|r| (r.id.clone(), r.visit));
+                    let can_deliver =
+                        card.active() && card.checkout().is_some() && card.delivery.is_none();
+                    Some((
+                        card.project_id,
+                        card.revision,
+                        offline,
+                        has_workspace,
+                        params,
+                        rework_run,
+                        can_deliver,
+                    ))
+                }
+                DiffTarget::Checkout {
+                    project_id, cwd, ..
+                } => {
+                    let project = s.projects.iter().find(|p| p.id == *project_id)?;
+                    let host = s.project_host(&project.id).to_owned();
+                    let offline = s.is_host_offline(&host) || web_offline;
+                    let has_workspace = !cwd.trim().is_empty();
+                    let params = json!({
+                        "project_id": project.id,
+                        "cwd": cwd,
+                        "base": "HEAD",
+                        "compare": "UNCOMMITTED",
+                    });
+                    Some((
+                        project.id.clone(),
+                        0,
+                        offline,
+                        has_workspace,
+                        params,
+                        None,
+                        false,
+                    ))
+                }
             })
         }
     });
@@ -291,6 +402,9 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
     let active_review_memo = computed({
         let cid = card_id.clone();
         move || {
+            if !is_card_target {
+                return None;
+            }
             ui.snapshot
                 .with(|s| crate::review::active_review_for_card(s, &cid))
         }
@@ -916,7 +1030,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                                     });
                                                 }),
                                         )
-                                        .child(
+                                        .children(is_card_target.then(|| {
                                             press_target()
                                                 .min_h(px(44.))
                                                 .min_w(px(44.))
@@ -951,8 +1065,8 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                                         )));
                                                         note_body.set(String::new());
                                                     }
-                                                }),
-                                        )
+                                                })
+                                        }))
                                         .child(
                                             press_target()
                                                 .min_h(px(44.))
@@ -975,7 +1089,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                                 .on_press(move |_: &()| {
                                                     trigger_haptic(Haptic::Selection);
                                                     copy_text(ui, citation.clone());
-                                                    if can_rework_hunk {
+                                                    if is_card_target && can_rework_hunk {
                                                         super::card::set_pending_rework_quote(
                                                             quote_card_id.clone(),
                                                             format!("> {citation}\n\n"),
@@ -988,9 +1102,12 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                         ),
                                 );
                                         if !is_collapsed {
-                                            let server_draft = ui
-                                                .index
-                                                .with(|idx| idx.review_draft(&draft_cid).cloned());
+                                            let server_draft = if is_card_target {
+                                                ui.index
+                                                    .with(|idx| idx.review_draft(&draft_cid).cloned())
+                                            } else {
+                                                None
+                                            };
                                             let active_note_target = note_target.get();
                                             let mut lines_col = if wrap {
                                                 view().w_full()
@@ -1217,6 +1334,9 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                 ),
         )
         .child(dynamic(move || {
+            if !is_card_target {
+                return view().hidden();
+            }
             let m = model.get();
             let active_rev = active_review_memo.get();
             let show_reviewer = !m.empty_workspace;

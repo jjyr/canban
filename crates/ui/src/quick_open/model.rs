@@ -9,6 +9,11 @@ pub enum Target {
     Agent(String),
     Terminal(String),
     Worktree(String),
+    ExternalWorktree {
+        project_id: String,
+        path: String,
+        branch: String,
+    },
     Schedule(String),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,9 +62,24 @@ pub(crate) fn github_search_fields(card: &Card) -> Vec<String> {
 }
 
 pub fn candidates(s: &Snapshot) -> Vec<Candidate> {
-    candidates_with_tags(s, &BTreeSet::new())
+    candidates_with_tags_and_discovery(
+        s,
+        &BTreeSet::new(),
+        &std::collections::BTreeMap::<String, crate::files::ProjectGitDiscovery>::new(),
+    )
 }
 pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<Candidate> {
+    candidates_with_tags_and_discovery(
+        s,
+        local_tags,
+        &std::collections::BTreeMap::<String, crate::files::ProjectGitDiscovery>::new(),
+    )
+}
+pub fn candidates_with_tags_and_discovery(
+    s: &Snapshot,
+    local_tags: &BTreeSet<String>,
+    discovered: &std::collections::BTreeMap<String, crate::files::ProjectGitDiscovery>,
+) -> Vec<Candidate> {
     let known_tags = crate::tags::known_map(s, local_tags, None);
     let project = |id: &str| {
         s.projects
@@ -233,6 +253,40 @@ pub fn candidates_with_tags(s: &Snapshot, local_tags: &BTreeSet<String>) -> Vec<
             ],
             tags: Vec::new(),
         });
+    }
+    for proj in &s.projects {
+        let Some(disc) = discovered.get(&proj.id) else {
+            continue;
+        };
+        let owner = project(&proj.id);
+        for co in crate::files::sidebar::collect_project_checkouts(s, &proj.id, Some(disc)) {
+            if co.kind != ProjectCheckoutKind::ExternalWorktree {
+                continue;
+            }
+            let branch = co.branch.clone().unwrap_or_default();
+            let display = if branch.trim().is_empty() {
+                co.path
+                    .rsplit('/')
+                    .find(|seg| !seg.is_empty())
+                    .unwrap_or(&co.path)
+                    .to_owned()
+            } else {
+                branch.trim().to_owned()
+            };
+            rows.push(Candidate {
+                id: format!("ext-worktree:{}:{}", proj.id, co.path),
+                title: format!("⎇ {display}"),
+                detail: format!("Worktree · {owner}"),
+                kind: "Worktree",
+                target: Target::ExternalWorktree {
+                    project_id: proj.id.clone(),
+                    path: co.path.clone(),
+                    branch,
+                },
+                fields: vec![display, owner.clone(), co.path.clone()],
+                tags: Vec::new(),
+            });
+        }
     }
     for st in &s.schedule_states {
         let shid = if st.host_id.is_empty() {

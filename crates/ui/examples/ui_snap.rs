@@ -866,8 +866,6 @@ steps:
                 {
                     "kind": "card",
                     "card_id": CARD_PROOF_ID,
-                    "card_number": 42,
-                    "label": "#42 Deterministic review proof strip & inline findings",
                     "path": proof_worktree,
                     "branch": "feat/review-proof-strip"
                 }

@@ -783,6 +783,48 @@ impl AppServer {
                 let _ = self.ensure_card_worktree(cid, None)?;
             }
         }
+        // Pre-resolve physical checkout attribution (including nested or sibling external Git
+        // worktrees) outside the SQLite store lock and under a scoped `self.check()` permit.
+        let pre_resolved_checkout = {
+            let explicit_cwd = p["cwd"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    (!explicit_card_arg && !explicit_project_arg)
+                        .then(|| inherited_dir.clone())
+                        .flatten()
+                });
+            if let Some(target_cwd) = explicit_cwd
+                && Path::new(&target_cwd).is_absolute()
+                && host.is_dir(Path::new(&target_cwd))
+            {
+                let (projects, cards, managed) = {
+                    let store = self.store.lock().unwrap();
+                    let db = store.db();
+                    let projects =
+                        if let Some(pid) = p["project_id"].as_str().filter(|id| !id.is_empty()) {
+                            db.get::<Project>(pid).ok().into_iter().collect()
+                        } else {
+                            db.list::<Project>().unwrap_or_default()
+                        };
+                    let cards: Vec<Card> = db
+                        .list::<Card>()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|c| c.removed_at.is_none())
+                        .collect();
+                    let managed = db.list::<ManagedWorktree>().unwrap_or_default();
+                    (projects, cards, managed)
+                };
+                let ops = self.ops();
+                let _permit = self.check();
+                ops.find_project_checkout_containing(&projects, &cards, &managed, &target_cwd)
+            } else {
+                None
+            }
+        };
         let mut launch = None;
         let saved = self.mutate("terminal.create", &p, |db| {
             let mut project = p["project_id"]
@@ -835,7 +877,8 @@ impl AppServer {
                 })
                 .or_else(|| {
                     card.as_ref()
-                        .and_then(|c| c.worktree.clone())
+                        .and_then(|c| c.checkout())
+                        .map(|co| co.path.to_owned())
                         .filter(|wt| valid_dir(wt))
                 })
                 .or(directory)
@@ -862,7 +905,9 @@ impl AppServer {
                 None
             };
             if project.is_none() {
-                if let Some(wt) = db
+                if let Some((ref matched_proj, _)) = pre_resolved_checkout {
+                    project = Some(matched_proj.clone());
+                } else if let Some(wt) = db
                     .list::<ManagedWorktree>()?
                     .into_iter()
                     .find(|w| super::path_within(&w.path, &cwd))
@@ -873,9 +918,8 @@ impl AppServer {
                     .into_iter()
                     .filter(|c| c.archived_at.is_none())
                     .find(|c| {
-                        c.worktree
-                            .as_deref()
-                            .is_some_and(|wt| super::path_within(wt, &cwd))
+                        c.checkout()
+                            .is_some_and(|co| super::path_within(co.path, &cwd))
                     })
                 {
                     project = db.get::<Project>(&c.project_id).ok();
@@ -927,60 +971,59 @@ impl AppServer {
             // Seed an initial TerminalContext before emitting the `starting` snapshot so
             // newly created project/worktree terminals appear directly under their Project
             // in the sidebar instead of transiently landing in Other until discovery runs.
-            let managed_wt = db
-                .list::<ManagedWorktree>()
-                .ok()
-                .and_then(|wts| wts.into_iter().find(|w| super::path_within(&w.path, &cwd)));
-            let initial_context = if managed_wt.is_some() || card.is_some() || project.is_some() {
-                let (directory_root, ctx_project_id, ctx_card_id, ctx_worktree_id, ctx_branch) =
-                    if let Some(wt) = &managed_wt {
-                        (
-                            Some(wt.path.clone()),
-                            Some(wt.project_id.clone()),
-                            None,
-                            Some(wt.id.clone()),
-                            Some(wt.branch.clone()),
-                        )
-                    } else if let Some(c) = &card
-                        && c.worktree
-                            .as_deref()
-                            .is_some_and(|w| !w.is_empty() && super::path_within(w, &cwd))
-                    {
-                        (
-                            c.worktree.clone(),
-                            Some(c.project_id.clone()),
-                            Some(c.id.clone()),
-                            None,
-                            c.branch.clone(),
-                        )
-                    } else if let Some(proj) = &project {
-                        (
-                            Some(proj.directory.clone()),
-                            Some(proj.id.clone()),
-                            None,
-                            None,
-                            proj.target_branch.clone(),
-                        )
-                    } else {
-                        (Some(cwd.clone()), None, None, None, None)
+            let resolved_for_project = pre_resolved_checkout
+                .as_ref()
+                .filter(|(p, _)| project.as_ref().is_none_or(|ep| ep.id == p.id));
+            let initial_context =
+                if resolved_for_project.is_some() || card.is_some() || project.is_some() {
+                    let (directory_root, ctx_project_id, ctx_card_id, ctx_worktree_id, ctx_branch) =
+                        if let Some((matched_proj, matched_co)) = resolved_for_project {
+                            (
+                                Some(matched_co.path.clone()),
+                                Some(matched_proj.id.clone()),
+                                matched_co.card_id.clone(),
+                                matched_co.managed_worktree_id.clone(),
+                                matched_co.branch.clone(),
+                            )
+                        } else if let Some(c) = &card
+                            && let Some(co) = c.checkout()
+                            && super::path_within(co.path, &cwd)
+                        {
+                            (
+                                Some(co.path.to_owned()),
+                                Some(c.project_id.clone()),
+                                Some(c.id.clone()),
+                                None,
+                                co.branch.map(str::to_owned),
+                            )
+                        } else if let Some(proj) = &project {
+                            (
+                                Some(proj.directory.clone()),
+                                Some(proj.id.clone()),
+                                None,
+                                None,
+                                proj.target_branch.clone(),
+                            )
+                        } else {
+                            (Some(cwd.clone()), None, None, None, None)
+                        };
+                    let seeded = TerminalContext {
+                        terminal_id: item.id.clone(),
+                        core_id: String::new(),
+                        terminal: String::new(),
+                        cwd: Some(cwd.clone()),
+                        directory_root,
+                        project_id: ctx_project_id,
+                        card_id: ctx_card_id,
+                        worktree_id: ctx_worktree_id,
+                        branch: ctx_branch,
+                        ..Default::default()
                     };
-                let seeded = TerminalContext {
-                    terminal_id: item.id.clone(),
-                    core_id: String::new(),
-                    terminal: String::new(),
-                    cwd: Some(cwd.clone()),
-                    directory_root,
-                    project_id: ctx_project_id,
-                    card_id: ctx_card_id,
-                    worktree_id: ctx_worktree_id,
-                    branch: ctx_branch,
-                    ..Default::default()
+                    self.upsert_terminal_context(seeded.clone());
+                    Some(seeded)
+                } else {
+                    None
                 };
-                self.upsert_terminal_context(seeded.clone());
-                Some(seeded)
-            } else {
-                None
-            };
             // Persist the launch intent before network IO, but cwd is only an argument.
             launch = Some((item.clone(), cwd, project, card, initial_context));
             Ok(serde_json::to_value(item)?)

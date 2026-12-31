@@ -119,6 +119,9 @@ pub enum MobileRoute {
         card_id: String,
         initial_segment: CardSegment,
     },
+    Diff {
+        target: diff::DiffTarget,
+    },
     Terminal {
         terminal_id: String,
     },
@@ -145,6 +148,7 @@ impl MobileRoute {
         match self {
             Self::Chat { thread_id } => format!("chat:{thread_id}"),
             Self::Card { card_id, .. } => format!("card:{card_id}"),
+            Self::Diff { target } => format!("diff:{}", target.route_key()),
             Self::Terminal { terminal_id } => format!("term:{terminal_id}"),
             Self::HostDetail { host_id } => format!("host:{host_id}"),
             Self::Schedules => "schedules".to_owned(),
@@ -311,6 +315,7 @@ impl MobileState {
                 match &routes[routes.len() - 2] {
                     MobileRoute::Chat { .. } => "Chat",
                     MobileRoute::Card { .. } => "Card",
+                    MobileRoute::Diff { .. } => "Diff",
                     MobileRoute::Terminal { .. } => "Shell",
                     MobileRoute::HostDetail { .. } => "Host",
                     MobileRoute::Schedules => "Schedules",
@@ -390,6 +395,10 @@ impl MobileState {
             card_id,
             initial_segment: segment,
         });
+    }
+
+    pub fn push_diff(self, target: diff::DiffTarget) {
+        self.push_route(MobileRoute::Diff { target });
     }
 
     pub fn push_terminal(self, terminal_id: String) {
@@ -631,6 +640,11 @@ impl MobileState {
                         })
                         .unwrap_or_else(|| "Card · Canban".to_owned())
                 });
+                (hash, title)
+            }
+            Some(MobileRoute::Diff { target }) => {
+                let hash = format!("#diff/{}", encode_hash_segment(&target.route_key()));
+                let title = format!("{} · Diff · Canban", target.title());
                 (hash, title)
             }
             Some(MobileRoute::Schedules) => (
@@ -1804,6 +1818,7 @@ fn render_pushed_route(ui: Ui, state: MobileState, route: MobileRoute) -> AnyEle
             card_id,
             initial_segment,
         } => card::pushed_page(ui, state, card_id, initial_segment).into_element(),
+        MobileRoute::Diff { target } => diff::pushed_page(ui, state, target).into_element(),
         #[cfg(not(target_arch = "wasm32"))]
         MobileRoute::Terminal { terminal_id } => {
             terminals::pushed_page(ui, state, terminal_id).into_element()
