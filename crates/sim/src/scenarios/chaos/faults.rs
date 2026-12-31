@@ -4015,12 +4015,19 @@ impl ChaosRunner<'_> {
                     ("project.list", json!({}))
                 };
 
-                // Retry up to 3 times in case a concurrent background server read (e.g. websocket
-                // or subscription tick) consumes the 1-shot `ReadError` before our RPC arrives.
+                // Retry up to 3 times in case a concurrent background server read (e.g. websocket,
+                // outbox retry, or scheduler tick during high-latency WAN transit) consumes a
+                // 1-shot `ReadError` before our RPC arrives; escalate armed count on retries and
+                // clear immediately after `client_call` returns so our target RPC hits the fault.
                 let mut surfaced_err = false;
                 for attempt in 0..3u32 {
                     let pre_fired = faults.read_fired_count();
-                    world.inject_storage_read_error(&host)?;
+                    let arm_count = match attempt {
+                        0 => 1,
+                        1 => 4,
+                        _ => 16,
+                    };
+                    world.inject_storage_read_errors(&host, arm_count)?;
                     let mut res = world.client_call(method, params.clone(), Some(&pid));
                     if faults.read_fired_count() == pre_fired && res.is_err() {
                         world.advance(Duration::from_millis(100))?;
@@ -4363,10 +4370,20 @@ impl ChaosRunner<'_> {
                     ("project.list", json!({}))
                 };
 
+                // Retry up to 3 times in case a concurrent background server read (e.g. scheduler,
+                // outbox retry, or subscription tick during high-latency WAN transit) consumes a
+                // 1-shot `SilentPageBitFlip` before our RPC arrives; escalate armed count on
+                // retries and clear immediately after `client_call` returns so our target RPC
+                // hits the bitflip and must surface `SQLITE_CORRUPT`.
                 let mut surfaced_err = false;
                 for attempt in 0..3u32 {
                     let pre_fired = faults.bitflip_fired_count();
-                    world.inject_storage_silent_page_bitflip(&host)?;
+                    let arm_count = match attempt {
+                        0 => 1,
+                        1 => 4,
+                        _ => 16,
+                    };
+                    world.inject_storage_silent_page_bitflips(&host, arm_count)?;
                     let mut res = world.client_call(method, params.clone(), Some(&pid));
                     if faults.bitflip_fired_count() == pre_fired && res.is_err() {
                         world.advance(Duration::from_millis(100))?;
