@@ -780,9 +780,6 @@ struct ChaosRunner<'a> {
     core: ChaosCoreState,
     faults: FaultState,
     wf: WorkflowDeliveryState,
-    /// Per-seed Swarm `ReadCache` instance configured with `profile.read_cache_budget_bytes`
-    /// and fed live read responses (`card.list`, `timeline.list`) to verify eviction/budget bounds.
-    swarm_read_cache: canban_ui::web_sync::WebSyncEngine,
     /// Last virtual-time (ms) partition/heal transition per remote host, enforcing
     /// `profile.partition_stability_ms` and `profile.unpartition_stability_ms`.
     partition_state_changed_ms: BTreeMap<String, u64>,
@@ -921,9 +918,6 @@ impl<'a> ChaosRunner<'a> {
             },
             faults,
             wf,
-            swarm_read_cache: canban_ui::web_sync::WebSyncEngine::with_cache_budget(
-                profile.read_cache_budget_bytes,
-            ),
             partition_state_changed_ms: BTreeMap::new(),
         })
     }
@@ -1596,9 +1590,12 @@ impl<'a> ChaosRunner<'a> {
             ChaosOp::ListCards { host_idx } => {
                 let (host, pid) =
                     &self.core.host_projects[*host_idx % self.core.host_projects.len()];
-                let params = json!({ "project_id": pid, "limit": 5 });
-                if let Some(val) = self.check_chaos_err(
-                    world.client_call("card.list", params.clone(), Some(pid)),
+                let _ = self.check_chaos_err(
+                    world.client_call(
+                        "card.list",
+                        json!({ "project_id": pid, "limit": 5 }),
+                        Some(pid),
+                    ),
                     world,
                     ChaosErrCheck {
                         op: "card.list",
@@ -1607,85 +1604,57 @@ impl<'a> ChaosRunner<'a> {
                         target_host: Some(host.as_str()),
                         extra: ChaosActiveFaults::default(),
                     },
-                )? {
-                    let _ = self.swarm_read_cache.record_online_read(
-                        "card.list",
-                        &params,
-                        &val,
-                        world.now_ms(),
-                    );
-                    ensure!(
-                        self.swarm_read_cache.reads.total_bytes()
-                            <= self.profile.read_cache_budget_bytes,
-                        "Swarm ReadCache byte budget exceeded after card.list: {} > {}",
-                        self.swarm_read_cache.reads.total_bytes(),
-                        self.profile.read_cache_budget_bytes
-                    );
-                }
+                )?;
                 world.hit("chaos.card_list");
             }
             ChaosOp::ReadTimeline { card_pick } => {
-                let tl_params_opt = pick_active_card(
+                if let Some((host, pid, cid)) = pick_active_card(
                     world,
                     PRIMARY_CLIENT,
                     &self.core.cards,
                     &self.core.archived_cards,
                     *card_pick,
-                );
-                if let Some((host, pid, cid)) = tl_params_opt {
-                    let tl_params = json!({ "card_id": cid, "tail": true, "limit": 30 });
-                    if let Some(val) = self.check_chaos_err(
-                        world.client_call(
+                ) && let Some(val) = self.check_chaos_err(
+                    world.client_call(
+                        "timeline.list",
+                        canban_ui::with_ui_projection(
                             "timeline.list",
-                            canban_ui::with_ui_projection("timeline.list", tl_params.clone()),
-                            Some(&pid),
+                            json!({ "card_id": cid, "tail": true, "limit": 30 }),
                         ),
-                        world,
-                        ChaosErrCheck {
-                            op: "timeline.list",
-                            domain: ChaosOpDomain::Card,
-                            client_id: Some(PRIMARY_CLIENT),
-                            target_host: Some(&host),
-                            extra: ChaosActiveFaults::default(),
-                        },
-                    )? {
-                        let _ = self.swarm_read_cache.record_online_read(
-                            "timeline.list",
-                            &tl_params,
-                            &val,
-                            world.now_ms(),
-                        );
-                        ensure!(
-                            self.swarm_read_cache.reads.total_bytes()
-                                <= self.profile.read_cache_budget_bytes,
-                            "Swarm ReadCache byte budget exceeded after timeline.list: {} > {}",
-                            self.swarm_read_cache.reads.total_bytes(),
-                            self.profile.read_cache_budget_bytes
-                        );
-                        let parsed = canban_ui::presenter::parse_timeline_page(&val);
-                        let mut tl_state = canban_ui::presenter::CardTimelineState::default();
-                        let writes = self.oracle.shadow_ui_writes_mut(PRIMARY_CLIENT);
-                        canban_ui::presenter::apply_tail_page(
-                            &mut tl_state,
-                            parsed.events,
-                            parsed.highwater,
-                            parsed.has_more_before,
-                            parsed.oldest_sequence,
-                            writes,
-                            &cid,
-                        );
-                        ensure!(
-                            tl_state.initialized
-                                && tl_state.highwater < u64::MAX
-                                && tl_state
-                                    .events
-                                    .windows(2)
-                                    .all(|w| w[0].sequence <= w[1].sequence),
-                            "UI CardTimelineState invariant failed on {cid}: highwater={} len={}",
-                            tl_state.highwater,
-                            tl_state.events.len()
-                        );
-                    }
+                        Some(&pid),
+                    ),
+                    world,
+                    ChaosErrCheck {
+                        op: "timeline.list",
+                        domain: ChaosOpDomain::Card,
+                        client_id: Some(PRIMARY_CLIENT),
+                        target_host: Some(&host),
+                        extra: ChaosActiveFaults::default(),
+                    },
+                )? {
+                    let parsed = canban_ui::presenter::parse_timeline_page(&val);
+                    let mut tl_state = canban_ui::presenter::CardTimelineState::default();
+                    let writes = self.oracle.shadow_ui_writes_mut(PRIMARY_CLIENT);
+                    canban_ui::presenter::apply_tail_page(
+                        &mut tl_state,
+                        parsed.events,
+                        parsed.highwater,
+                        parsed.has_more_before,
+                        parsed.oldest_sequence,
+                        writes,
+                        &cid,
+                    );
+                    ensure!(
+                        tl_state.initialized
+                            && tl_state.highwater < u64::MAX
+                            && tl_state
+                                .events
+                                .windows(2)
+                                .all(|w| w[0].sequence <= w[1].sequence),
+                        "UI CardTimelineState invariant failed on {cid}: highwater={} len={}",
+                        tl_state.highwater,
+                        tl_state.events.len()
+                    );
                 }
             }
             ChaosOp::OpenAndCheckCard { card_pick } => {
@@ -3662,13 +3631,31 @@ impl<'a> ChaosRunner<'a> {
                 );
             }
         }
-        ensure!(
-            self.swarm_read_cache.reads.total_bytes() <= self.profile.read_cache_budget_bytes,
-            "Swarm ReadCache byte budget exceeded at quiescence: {} > {}",
-            self.swarm_read_cache.reads.total_bytes(),
-            self.profile.read_cache_budget_bytes
-        );
-        world.hit("chaos.swarm_read_cache_budget_verified");
+        let mut observed_real_read_cache_activity = false;
+        for cname in world.client_names() {
+            for probe in world.client_leak_probe_on(&cname) {
+                ensure!(
+                    probe.read_cache_budget == self.profile.read_cache_budget_bytes,
+                    "[{cname}][{}] Swarm ReadCache budget mismatch: configured={} expected={}",
+                    probe.host_id,
+                    probe.read_cache_budget,
+                    self.profile.read_cache_budget_bytes
+                );
+                ensure!(
+                    probe.read_cache_bytes <= probe.read_cache_budget,
+                    "[{cname}][{}] Swarm ReadCache byte budget exceeded: {} > {}",
+                    probe.host_id,
+                    probe.read_cache_bytes,
+                    probe.read_cache_budget
+                );
+                if probe.read_cache_bytes > 0 || probe.read_cache_entries > 0 {
+                    observed_real_read_cache_activity = true;
+                }
+            }
+        }
+        if observed_real_read_cache_activity {
+            world.hit("chaos.swarm_read_cache_budget_verified");
+        }
         world.hit("chaos.wire_and_app_state_budget_checked");
         Ok(())
     }
@@ -3769,6 +3756,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         cfg.extra_clients = vec![SECONDARY_CLIENT.into()];
     }
     cfg.framed_local_transport = profile.uses_framed_local_transport();
+    cfg.read_cache_budget_bytes = Some(profile.read_cache_budget_bytes);
     if profile.is_full_durability() {
         cfg.fs_durability = FsDurability::Full;
         cfg.sqlite_synchronous_off = false;

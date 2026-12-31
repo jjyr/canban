@@ -42,8 +42,8 @@ impl ChaosSubProfile {
     pub fn from_seed(seed: u64) -> Self {
         // 8/14 (~57.1%) ContinuousSwarm share so >= 50% of random seeds explore the full
         // per-seed Swarm distribution space while all 6 focused thematic sub-profiles remain
-        // deterministically represented across 12-seed batches and seeds 0/42 stay pinned to
-        // `DeliveryAndStorage`.
+        // deterministically represented across sequential 12-seed batches (`0..12`) and seeds
+        // `0`/`42` stay pinned to `DeliveryAndStorage`.
         match seed % 14 {
             0 => Self::DeliveryAndStorage,
             1 => Self::WorkflowAndSchedule,

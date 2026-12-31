@@ -346,6 +346,9 @@ pub struct SimWorldConfig {
     /// serving `AppServer::serve_local_stream` and routes `SimLocalHostDriver` RPCs over framed
     /// JSON-RPC instead of direct in-process `Arc<AppServer>` calls.
     pub framed_local_transport: bool,
+    /// Optional per-host `MultiHostClient` `ReadCache` byte-budget override (defaults to
+    /// `RemoteClientConfig::new`'s 20 MiB when `None`).
+    pub read_cache_budget_bytes: Option<u64>,
 }
 
 impl SimWorldConfig {
@@ -371,6 +374,7 @@ impl SimWorldConfig {
             script_execution_mode: ScriptExecutionMode::Auto,
             host_script_execution_modes: BTreeMap::new(),
             framed_local_transport: true,
+            read_cache_budget_bytes: None,
         }
     }
 
@@ -396,6 +400,7 @@ impl SimWorldConfig {
             script_execution_mode: ScriptExecutionMode::Auto,
             host_script_execution_modes: BTreeMap::new(),
             framed_local_transport: false,
+            read_cache_budget_bytes: None,
         }
     }
 }
@@ -1005,6 +1010,7 @@ impl SimWorld {
         let ui_seed = self.config.seed;
         let ui_durability = self.config.fs_durability;
         let ui_framed_local = self.config.framed_local_transport;
+        let ui_read_cache_budget_bytes = self.config.read_cache_budget_bytes;
         let ui_policy = self.faults.stream_fault_policy().clone();
         let ui_name = client_name.to_owned();
         let ui_wire_dedup = self.telemetry.wire_dedup();
@@ -1120,6 +1126,9 @@ impl SimWorld {
 
                 let mut rc_cfg = RemoteClientConfig::new(data_dir.clone());
                 rc_cfg.device_name = device_label;
+                if let Some(budget) = ui_read_cache_budget_bytes {
+                    rc_cfg.read_cache_budget_bytes = budget;
+                }
                 let host_store = Arc::new(InlineHostsFileStore::new_with_durability(
                     data_dir.join("hosts.json"),
                     ui_durability,
