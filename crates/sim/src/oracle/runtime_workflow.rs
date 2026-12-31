@@ -642,112 +642,14 @@ impl RuntimeWorkflowOracle {
                 continue;
             };
             let srv_now = server.now_ms();
-            let srv_active = canban_scheduler::active_count_at(srv_snap, srv_now);
             let max_agents = server.config().scheduler.max_agents;
-            // Per `crates/scheduler/src/lib.rs:123`: `max_agents` is an automatic admission
-            // budget, not a hard cap on retained/previously-idle or user-adopted interactive PTYs:
-            // 1. When a bound Agent PTY releases its admission slot via a verified
-            //    `"idle" | "done" | "blocked" | "error"` status, the scheduler may legitimately
-            //    admit up to `max_agents` new runs. If that previously slot-released PTY later
-            //    flips to `"unknown"` (Herdr offline / stale observation) or resumes
-            //    `"working"`/`"closing"`, `active_count_at` conservatively recounts it to pause
-            //    *further* admissions without implying the scheduler over-admitted.
-            // 2. `card.adopt` (`crates/app-server/src/adoption.rs`) intentionally binds an
-            //    already-running standalone interactive PTY (`ExecutionTrigger::Interactive`,
-            //    empty `input_path`/`instruction`, or attached to an adopted `WorkflowRun`)
-            //    without checking `max_agents`, while `active_count_at` counts it to pause
-            //    *further* automatic admissions. Automatic Workflow / StageEntry / Cron / Merge /
-            //    `agent.open` admissions remain strictly bounded by `max_agents`.
-            let mut slot_released_recounted = 0usize;
-            let mut adopted_interactive_active = 0usize;
-            for t in &srv_snap.terminals {
-                let Some(a) = t.agent.as_ref() else {
-                    continue;
-                };
-                let key = (host_name.clone(), t.id.clone(), a.number);
-                if a.finished() {
-                    self.slot_released_terminals.remove(&key);
-                    continue;
-                }
-                if a.terminal.is_none() {
-                    continue;
-                }
-                let runtime_status = a.runtime_status_at(srv_now);
-                let observed_status = a
-                    .observed
-                    .as_ref()
-                    .and_then(|v| v["status"]["state"].as_str());
-                let is_slot_releasing =
-                    matches!(runtime_status, "blocked" | "idle" | "done" | "error")
-                        || observed_status
-                            .is_some_and(|s| matches!(s, "blocked" | "idle" | "done" | "error"));
-                if is_slot_releasing {
-                    self.slot_released_terminals.insert(key.clone());
-                }
-                let counts_as_bound_active = a.close_state == "closing"
-                    || !matches!(
-                        runtime_status,
-                        "closed" | "blocked" | "idle" | "done" | "error"
-                    );
-                if !counts_as_bound_active {
-                    continue;
-                }
-                let is_adopted_interactive = a.trigger == ExecutionTrigger::Interactive
-                    && ((a.input_path.is_empty() && a.instruction.is_empty())
-                        || a.workflow_run_id.as_deref().is_some_and(|wf_id| {
-                            srv_snap.workflow_runs.iter().any(|r| {
-                                r.id == wf_id
-                                    && r.inputs.get("adopted").and_then(serde_json::Value::as_bool)
-                                        == Some(true)
-                                    && r.terminal_id.as_deref() == Some(t.id.as_str())
-                            })
-                        }));
-                if is_adopted_interactive {
-                    adopted_interactive_active += 1;
-                } else if matches!(a.state.as_str(), "completed" | "backlog")
-                    || self.slot_released_terminals.contains(&key)
-                {
-                    slot_released_recounted += 1;
-                }
-            }
-            for r in &srv_snap.scheduled_runs {
-                if r.creates_card {
-                    continue;
-                }
-                let key = (host_name.clone(), r.id.clone());
-                let finished = matches!(
-                    r.state.as_str(),
-                    "completed" | "failed" | "cancelled" | "skipped"
-                );
-                if finished || r.terminal_id.is_none() {
-                    self.slot_released_scheduled_runs.remove(&key);
-                    continue;
-                }
-                let runtime_blocked = r
-                    .terminal_id
-                    .as_deref()
-                    .and_then(|tid| srv_snap.terminals.iter().find(|t| t.id == tid))
-                    .and_then(|t| t.runtime.as_ref())
-                    .and_then(|rt| rt.agent_status.as_deref())
-                    == Some("blocked");
-                if r.state == "blocked" || runtime_blocked {
-                    self.slot_released_scheduled_runs.insert(key.clone());
-                }
-                let counts_as_active = matches!(
-                    r.state.as_str(),
-                    "starting" | "unknown" | "running" | "working"
-                );
-                if counts_as_active && self.slot_released_scheduled_runs.contains(&key) {
-                    slot_released_recounted += 1;
-                }
-            }
-            let admitted_active = srv_active
-                .saturating_sub(slot_released_recounted)
-                .saturating_sub(adopted_interactive_active);
-            ensure!(
-                admitted_active <= max_agents,
-                "[{host_name}] scheduler admitted active count ({admitted_active}, total active_count_at={srv_active}, slot_released_recounted={slot_released_recounted}, adopted_interactive_active={adopted_interactive_active}) exceeded max_agents ({max_agents})"
-            );
+            self.check_server_scheduler_bounds(
+                host_name,
+                srv_snap,
+                srv_now,
+                max_agents,
+                "step_invariants",
+            )?;
 
             // Terminal binding exclusivity: at most 1 live non-finished AgentRun per (core_id, herdr_addr).
             let mut live_bindings: BTreeMap<(String, String), String> = BTreeMap::new();
@@ -800,6 +702,226 @@ impl RuntimeWorkflowOracle {
             );
         }
         Ok(())
+    }
+
+    /// Verifies `admitted_active <= max_agents` on a single live server snapshot, accounting for
+    /// previously slot-released PTYs/scheduled runs and user-adopted interactive PTYs per
+    /// `crates/scheduler/src/lib.rs`.
+    pub fn check_server_scheduler_bounds(
+        &mut self,
+        host_name: &str,
+        srv_snap: &Snapshot,
+        srv_now: u64,
+        max_agents: usize,
+        step_label: &str,
+    ) -> Result<()> {
+        let srv_active = canban_scheduler::active_count_at(srv_snap, srv_now);
+        // Per `crates/scheduler/src/lib.rs:123`: `max_agents` is an automatic admission
+        // budget, not a hard cap on retained/previously-idle or user-adopted interactive PTYs:
+        // 1. When a bound Agent PTY releases its admission slot via a verified
+        //    `"idle" | "done" | "blocked" | "error"` status, the scheduler may legitimately
+        //    admit up to `max_agents` new runs. If that previously slot-released PTY later
+        //    flips to `"unknown"` (Herdr offline / stale observation) or resumes
+        //    `"working"`/`"closing"`, `active_count_at` conservatively recounts it to pause
+        //    *further* admissions without implying the scheduler over-admitted.
+        // 2. `card.adopt` (`crates/app-server/src/adoption.rs`) intentionally binds an
+        //    already-running standalone interactive PTY (`ExecutionTrigger::Interactive`,
+        //    empty `input_path`/`instruction`, or attached to an adopted `WorkflowRun`)
+        //    without checking `max_agents`, while `active_count_at` counts it to pause
+        //    *further* automatic admissions. Automatic Workflow / StageEntry / Cron / Merge /
+        //    `agent.open` admissions remain strictly bounded by `max_agents`.
+        let mut slot_released_recounted = 0usize;
+        let mut adopted_interactive_active = 0usize;
+        for t in &srv_snap.terminals {
+            let Some(a) = t.agent.as_ref() else {
+                continue;
+            };
+            let key = (host_name.to_owned(), t.id.clone(), a.number);
+            if a.finished() {
+                self.slot_released_terminals.remove(&key);
+                continue;
+            }
+            if a.terminal.is_none() {
+                continue;
+            }
+            let runtime_status = a.runtime_status_at(srv_now);
+            let observed_status = a
+                .observed
+                .as_ref()
+                .and_then(|v| v["status"]["state"].as_str());
+            let is_slot_releasing = matches!(runtime_status, "blocked" | "idle" | "done" | "error")
+                || observed_status
+                    .is_some_and(|s| matches!(s, "blocked" | "idle" | "done" | "error"));
+            if is_slot_releasing {
+                self.slot_released_terminals.insert(key.clone());
+            }
+            let counts_as_bound_active = a.close_state == "closing"
+                || !matches!(
+                    runtime_status,
+                    "closed" | "blocked" | "idle" | "done" | "error"
+                );
+            if !counts_as_bound_active {
+                continue;
+            }
+            let is_adopted_interactive = a.trigger == ExecutionTrigger::Interactive
+                && ((a.input_path.is_empty() && a.instruction.is_empty())
+                    || a.workflow_run_id.as_deref().is_some_and(|wf_id| {
+                        srv_snap.workflow_runs.iter().any(|r| {
+                            r.id == wf_id
+                                && r.inputs.get("adopted").and_then(serde_json::Value::as_bool)
+                                    == Some(true)
+                                && r.terminal_id.as_deref() == Some(t.id.as_str())
+                        })
+                    }));
+            if is_adopted_interactive {
+                adopted_interactive_active += 1;
+            } else if matches!(a.state.as_str(), "completed" | "backlog")
+                || self.slot_released_terminals.contains(&key)
+            {
+                slot_released_recounted += 1;
+            }
+        }
+        for r in &srv_snap.scheduled_runs {
+            if r.creates_card {
+                continue;
+            }
+            let key = (host_name.to_owned(), r.id.clone());
+            let finished = matches!(
+                r.state.as_str(),
+                "completed" | "failed" | "cancelled" | "skipped"
+            );
+            if finished || r.terminal_id.is_none() {
+                self.slot_released_scheduled_runs.remove(&key);
+                continue;
+            }
+            let runtime_blocked = r
+                .terminal_id
+                .as_deref()
+                .and_then(|tid| srv_snap.terminals.iter().find(|t| t.id == tid))
+                .and_then(|t| t.runtime.as_ref())
+                .and_then(|rt| rt.agent_status.as_deref())
+                == Some("blocked");
+            if r.state == "blocked" || runtime_blocked {
+                self.slot_released_scheduled_runs.insert(key.clone());
+            }
+            let counts_as_active = matches!(
+                r.state.as_str(),
+                "starting" | "unknown" | "running" | "working"
+            );
+            if counts_as_active && self.slot_released_scheduled_runs.contains(&key) {
+                slot_released_recounted += 1;
+            }
+        }
+        let admitted_active = srv_active
+            .saturating_sub(slot_released_recounted)
+            .saturating_sub(adopted_interactive_active);
+        ensure!(
+            admitted_active <= max_agents,
+            "[{host_name}] ONLINE SCHEDULER BOUNDS VIOLATION at {step_label}: admitted active count ({admitted_active}, total active_count_at={srv_active}, slot_released_recounted={slot_released_recounted}, adopted_interactive_active={adopted_interactive_active}) exceeded max_agents ({max_agents})"
+        );
+        Ok(())
+    }
+
+    /// Fast per-step workflow bounds check on a single live server snapshot:
+    /// - At most 1 active `WorkflowRun` per card/task (`single active run per task`).
+    /// - `waiting_approval` runs reference an existing `Card` with `human_gate.is_some()`.
+    /// - `waiting_agent` runs with `terminal_id` reference an existing `TerminalEntry`.
+    /// - Active runs point to a defined step and respect `max_steps`.
+    pub fn check_server_workflow_bounds(
+        host_name: &str,
+        snap: &Snapshot,
+        step_label: &str,
+    ) -> Result<()> {
+        let cards_by_id: BTreeMap<&str, &Card> =
+            snap.cards.iter().map(|c| (c.id.as_str(), c)).collect();
+        let terms_by_id: BTreeMap<&str, &TerminalEntry> =
+            snap.terminals.iter().map(|t| (t.id.as_str(), t)).collect();
+        let mut active_runs_per_card: BTreeMap<&str, &WorkflowRun> = BTreeMap::new();
+
+        for run in &snap.workflow_runs {
+            if run.active()
+                && let Some(step) = run.step.as_deref()
+            {
+                ensure!(
+                    run.definition.steps.contains_key(step),
+                    "[{host_name}] ONLINE WORKFLOW BOUNDS VIOLATION at {step_label}: active WorkflowRun {} points to unknown step {:?} not in definition.steps",
+                    run.id,
+                    step
+                );
+            }
+            if run.definition.max_steps > 0 && run.state != "failed" {
+                ensure!(
+                    run.visit <= run.definition.max_steps,
+                    "[{host_name}] ONLINE WORKFLOW BOUNDS VIOLATION at {step_label}: WorkflowRun {} visit={} exceeded max_steps={} without failing (state={})",
+                    run.id,
+                    run.visit,
+                    run.definition.max_steps,
+                    run.state
+                );
+            }
+            if let Some(cid) = run.card_id.as_deref() {
+                if run.active()
+                    && let Some(prev) = active_runs_per_card.insert(cid, run)
+                {
+                    bail!(
+                        "[{host_name}] ONLINE WORKFLOW BOUNDS VIOLATION at {step_label}: Card {cid} has multiple active WorkflowRuns: {} ({}) and {} ({})",
+                        prev.id,
+                        prev.state,
+                        run.id,
+                        run.state
+                    );
+                }
+                if run.state == "waiting_approval" {
+                    let card = cards_by_id.get(cid).with_context(|| {
+                        format!(
+                            "[{host_name}] ONLINE WORKFLOW GATE VIOLATION at {step_label}: waiting_approval WorkflowRun {} references missing Card {cid}",
+                            run.id
+                        )
+                    })?;
+                    ensure!(
+                        card.human_gate.is_some(),
+                        "[{host_name}] ONLINE WORKFLOW GATE VIOLATION at {step_label}: WorkflowRun {} is waiting_approval but Card {cid} has human_gate=None",
+                        run.id
+                    );
+                }
+            }
+            if run.state == "waiting_agent"
+                && let Some(tid) = run.terminal_id.as_deref()
+            {
+                ensure!(
+                    terms_by_id.contains_key(tid),
+                    "[{host_name}] ONLINE WORKFLOW BOUNDS VIOLATION at {step_label}: waiting_agent WorkflowRun {} references missing terminal_id {tid}",
+                    run.id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs fast online scheduler (`active_count <= max_agents`) and workflow bounds
+    /// (`<= 1` active run per card, `waiting_approval` human gate parity) across all live servers.
+    /// Returns `Ok(true)` if at least one live server snapshot was checked.
+    pub(crate) fn check_online_scheduler_and_workflow_bounds(
+        &mut self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+        step_label: &str,
+    ) -> Result<bool> {
+        let mut checked_any = false;
+        for (host_name, handle) in &world.servers {
+            let Some(server) = handle.server() else {
+                continue;
+            };
+            let Some(snap) = cache.server(host_name) else {
+                continue;
+            };
+            let srv_now = server.now_ms();
+            let max_agents = server.config().scheduler.max_agents;
+            self.check_server_scheduler_bounds(host_name, snap, srv_now, max_agents, step_label)?;
+            Self::check_server_workflow_bounds(host_name, snap, step_label)?;
+            checked_any = true;
+        }
+        Ok(checked_any)
     }
 
     /// Workflow state-machine invariants across all live servers.

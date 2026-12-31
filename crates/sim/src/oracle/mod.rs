@@ -19,7 +19,8 @@ pub use acp_channels::{
     check_acp_payload_invariants, check_channel_protocol_invariants, validate_telegram_html,
 };
 pub use convergence::{
-    assert_host_converged, assert_webui_snapshot_converged, canonical_state_digest,
+    OnlineClientRywTracker, assert_host_converged, assert_webui_snapshot_converged,
+    canonical_state_digest,
 };
 pub use runtime_workflow::{
     RuntimeWorkflowOracle, assert_task_timeline_events_parity, check_task_timeline_parity,
@@ -30,11 +31,12 @@ pub use sync_durability::{
 };
 pub use ui_projection::UiProjectionOracle;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use canban_types::{Card, EnvEntryMeta, Snapshot};
 use rusqlite::{Connection, OpenFlags};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -762,4 +764,314 @@ pub(super) fn entity_belongs_to_host(snap: &Snapshot, id: &str, host_id: &str) -
         .host_for(id)
         .map(|h| normalize_client_host_id(h) == target)
         .unwrap_or(target == "local")
+}
+
+/// Deterministic FNV-1a 64-bit hash used for O(delta) outbox content fingerprinting.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn collect_outbox_files_recursive(dir: &Path, out: &mut BTreeSet<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_outbox_files_recursive(&path, out);
+        } else if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.ends_with(".outbox.json"))
+        {
+            out.insert(path);
+        }
+    }
+}
+
+type ServerSecretFingerprint = (serde_json::Value, usize, usize, usize, u64, usize);
+
+/// O(delta) online secret-leak scanner for live server snapshots, Herdr terminal inputs,
+/// and live client `.outbox.json` files.
+///
+/// Keyed by deterministic revision/content fingerprints so unchanged snapshots and outboxes
+/// skip redundant scans while any transient mid-chaos secret leak is caught immediately.
+#[derive(Default)]
+pub struct OnlineSecretScanTracker {
+    /// `host_name -> (state_revision, cards_len, notes_len, terminals_len, card_rev_sum, secrets_len)`
+    server_fingerprints: BTreeMap<String, ServerSecretFingerprint>,
+    /// `host_name -> (scanned_herdr_input_count, secrets_len)`
+    herdr_scanned: BTreeMap<String, (usize, usize)>,
+    /// `outbox_path -> (byte_len, fnv1a_64, secrets_len)`
+    outbox_fingerprints: BTreeMap<PathBuf, (usize, u64, usize)>,
+}
+
+impl OnlineSecretScanTracker {
+    /// Scans newly mutated/observed live server snapshots, newly appended Herdr terminal inputs,
+    /// and newly mutated live client `.outbox.json` files for every registered sentinel secret.
+    ///
+    /// Returns `Ok(true)` only when `!secrets.is_empty()` and at least one delta was scanned.
+    pub(crate) fn check_step(
+        &mut self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+        secrets: &[String],
+        step_label: &str,
+    ) -> Result<bool> {
+        if secrets.is_empty() {
+            return Ok(false);
+        }
+        let secret_count = secrets.len();
+        let mut scanned_any = false;
+
+        for (host_name, handle) in &world.servers {
+            if let Some(server) = handle.server()
+                && let Some(snap) = cache.server(host_name)
+            {
+                let rev_sum: u64 = snap
+                    .cards
+                    .iter()
+                    .fold(0u64, |acc, c| acc.wrapping_add(c.revision));
+                let fp: ServerSecretFingerprint = (
+                    server.state_revision_for_sim(),
+                    snap.cards.len(),
+                    snap.notes.len(),
+                    snap.terminals.len(),
+                    rev_sum,
+                    secret_count,
+                );
+                if self.server_fingerprints.get(host_name) != Some(&fp) {
+                    if let Some(raw_bytes) = cache.server_snapshot_json(host_name)? {
+                        let serialized = std::str::from_utf8(&raw_bytes).with_context(|| {
+                            format!(
+                                "[{host_name}] serialized server Snapshot JSON was not valid UTF-8"
+                            )
+                        })?;
+                        for secret in secrets {
+                            ensure!(
+                                !serialized.contains(secret.as_str()),
+                                "[{host_name}] ONLINE SECRET LEAK VIOLATION at {step_label}: sentinel secret leaked in server Snapshot JSON"
+                            );
+                        }
+                        scanned_any = true;
+                    }
+                    self.server_fingerprints.insert(host_name.clone(), fp);
+                }
+            } else {
+                self.server_fingerprints.remove(host_name);
+            }
+
+            let sent_inputs = handle.herdr.sent_inputs();
+            let (prev_len, prev_secrets) =
+                self.herdr_scanned.get(host_name).copied().unwrap_or((0, 0));
+            if sent_inputs.len() > prev_len || secret_count != prev_secrets {
+                let start = if secret_count != prev_secrets || sent_inputs.len() < prev_len {
+                    0
+                } else {
+                    prev_len
+                };
+                for send in &sent_inputs[start..] {
+                    for secret in secrets {
+                        ensure!(
+                            !send.text.contains(secret.as_str()),
+                            "[{host_name}] ONLINE SECRET LEAK VIOLATION at {step_label}: sentinel secret leaked into Herdr terminal {} input",
+                            send.terminal
+                        );
+                    }
+                }
+                self.herdr_scanned
+                    .insert(host_name.clone(), (sent_inputs.len(), secret_count));
+                if !sent_inputs[start..].is_empty() {
+                    scanned_any = true;
+                }
+            }
+        }
+
+        let mut outbox_files = BTreeSet::new();
+        collect_outbox_files_recursive(&world.client_data_dir, &mut outbox_files);
+        for c in world.clients.values() {
+            collect_outbox_files_recursive(&c.data_dir, &mut outbox_files);
+        }
+        for path in outbox_files {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let fp = (bytes.len(), fnv1a_64(&bytes), secret_count);
+            if self.outbox_fingerprints.get(&path) != Some(&fp) {
+                let raw = String::from_utf8_lossy(&bytes);
+                for secret in secrets {
+                    ensure!(
+                        !raw.contains(secret.as_str()),
+                        "ONLINE SECRET LEAK VIOLATION at {step_label}: sentinel secret leaked in client outbox {}",
+                        path.display()
+                    );
+                }
+                self.outbox_fingerprints.insert(path, fp);
+                scanned_any = true;
+            }
+        }
+
+        Ok(scanned_any)
+    }
+}
+
+/// Fast O(delta) online `at_most_once` operation-receipt and side-effect uniqueness checker.
+///
+/// Verifies on every live server:
+/// 1. Zero duplicate `operations.id` (`request_key`) rows and immutable `fingerprint` per
+///    `(host_name, request_key)` across steps.
+/// 2. Zero duplicate non-empty `reports` `request_key` rows.
+/// 3. Zero duplicate materialized entities (`Card`, `Note`, `WorkflowRun`, `TerminalEntry`,
+///    `QueuedWorkflowTrigger`, and single-card `CardDelivery.request_key`) in live snapshots.
+#[derive(Default)]
+pub struct OnlineReceiptUniquenessTracker {
+    /// Memoized `host_name -> state_revision_for_sim` so unchanged servers skip redundant SQLite scans.
+    server_revisions: BTreeMap<String, serde_json::Value>,
+    /// Observed `(host_name, request_key) -> fingerprint` from SQLite `operations`.
+    seen_operation_fingerprints: BTreeMap<(String, String), String>,
+}
+
+impl OnlineReceiptUniquenessTracker {
+    /// Returns `Ok(true)` when at least one live server's receipts/entities were checked.
+    pub(crate) fn check_step(
+        &mut self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+        step_label: &str,
+    ) -> Result<bool> {
+        let mut checked_any = false;
+
+        for (host_name, handle) in &world.servers {
+            let Some(server) = handle.server() else {
+                self.server_revisions.remove(host_name);
+                continue;
+            };
+            let Some(snap) = cache.server(host_name) else {
+                continue;
+            };
+
+            // 1. Live snapshot materialized side-effect uniqueness.
+            let mut seen_cards = BTreeSet::new();
+            let mut seen_single_delivery_keys = BTreeSet::new();
+            for card in &snap.cards {
+                ensure!(
+                    seen_cards.insert(card.id.as_str()),
+                    "[{host_name}] ONLINE RECEIPT UNIQUENESS VIOLATION at {step_label}: duplicate materialized Card ID '{}'",
+                    card.id
+                );
+                if let Some(d) = card.delivery.as_ref()
+                    && d.batch_id.is_none()
+                    && !d.request_key.trim().is_empty()
+                {
+                    ensure!(
+                        seen_single_delivery_keys.insert(d.request_key.as_str()),
+                        "[{host_name}] ONLINE RECEIPT UNIQUENESS VIOLATION at {step_label}: duplicate single-card delivery request_key '{}' on Card '{}'",
+                        d.request_key,
+                        card.id
+                    );
+                }
+            }
+            let mut seen_notes = BTreeSet::new();
+            for note in &snap.notes {
+                ensure!(
+                    seen_notes.insert(note.id.as_str()),
+                    "[{host_name}] ONLINE RECEIPT UNIQUENESS VIOLATION at {step_label}: duplicate materialized Note ID '{}'",
+                    note.id
+                );
+            }
+            let mut seen_runs = BTreeSet::new();
+            for run in &snap.workflow_runs {
+                ensure!(
+                    seen_runs.insert(run.id.as_str()),
+                    "[{host_name}] ONLINE RECEIPT UNIQUENESS VIOLATION at {step_label}: duplicate materialized WorkflowRun ID '{}'",
+                    run.id
+                );
+            }
+            let mut seen_terms = BTreeSet::new();
+            for term in &snap.terminals {
+                ensure!(
+                    seen_terms.insert(term.id.as_str()),
+                    "[{host_name}] ONLINE RECEIPT UNIQUENESS VIOLATION at {step_label}: duplicate materialized Terminal ID '{}'",
+                    term.id
+                );
+            }
+            let mut seen_qw_threads = BTreeSet::new();
+            let mut seen_qw_keys = BTreeSet::new();
+            for qw in &snap.queued_workflows {
+                ensure!(
+                    seen_qw_threads.insert(qw.thread_id.as_str()),
+                    "[{host_name}] ONLINE RECEIPT UNIQUENESS VIOLATION at {step_label}: duplicate queued workflow for thread '{}'",
+                    qw.thread_id
+                );
+                if !qw.request_key.trim().is_empty() {
+                    ensure!(
+                        seen_qw_keys.insert(qw.request_key.as_str()),
+                        "[{host_name}] ONLINE RECEIPT UNIQUENESS VIOLATION at {step_label}: duplicate queued workflow request_key '{}'",
+                        qw.request_key
+                    );
+                }
+            }
+            checked_any = true;
+
+            // 2. O(delta) SQLite `operations` and `reports` receipt uniqueness + fingerprint immutability.
+            let rev = server.state_revision_for_sim();
+            if self.server_revisions.get(host_name) == Some(&rev) {
+                continue;
+            }
+            let seen_ops = &mut self.seen_operation_fingerprints;
+            cache.with_server_ro_conn(host_name, |conn| {
+                let mut op_stmt =
+                    conn.prepare_cached("SELECT id, fingerprint FROM operations ORDER BY id")?;
+                let op_rows = op_stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut seen_ids = BTreeSet::new();
+                for (req_key, fingerprint) in op_rows {
+                    ensure!(
+                        seen_ids.insert(req_key.clone()),
+                        "[{host_name}] ONLINE RECEIPT UNIQUENESS VIOLATION at {step_label}: duplicate operations row for request_key='{req_key}'"
+                    );
+                    let map_key = (host_name.clone(), req_key);
+                    if let Some(prev_fp) = seen_ops.get(&map_key) {
+                        if prev_fp != &fingerprint {
+                            bail!(
+                                "[{host_name}] ONLINE RECEIPT UNIQUENESS VIOLATION at {step_label}: operations request_key='{}' fingerprint mutated from {:?} to {:?}",
+                                map_key.1,
+                                prev_fp,
+                                fingerprint
+                            );
+                        }
+                    } else {
+                        seen_ops.insert(map_key, fingerprint);
+                    }
+                }
+
+                let mut rep_stmt = conn.prepare_cached(
+                    "SELECT json_extract(data, '$.request_key') AS rk, COUNT(*) \
+                     FROM reports \
+                     WHERE json_extract(data, '$.request_key') IS NOT NULL \
+                       AND json_extract(data, '$.request_key') != '' \
+                     GROUP BY rk \
+                     HAVING COUNT(*) > 1",
+                )?;
+                let dup_reports = rep_stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if let Some((rk, cnt)) = dup_reports.first() {
+                    bail!(
+                        "[{host_name}] ONLINE RECEIPT UNIQUENESS VIOLATION at {step_label}: duplicate reports rows ({cnt}) for request_key='{rk}'"
+                    );
+                }
+                Ok(())
+            })?;
+            self.server_revisions.insert(host_name.clone(), rev);
+        }
+
+        Ok(checked_any)
+    }
 }

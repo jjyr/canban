@@ -870,6 +870,28 @@ impl<'a> ChaosRunner<'a> {
             }
         }
 
+        // Seed one real project-scoped sentinel secret so the online secret-leak scanner
+        // actively guards every chaos seed (desktop and mobile) against transient plaintext leaks.
+        if let Some((host, pid)) = host_projects.first() {
+            let sentinel = format!("sk-chaos-sentinel-{seed}");
+            oracle.track_secret(sentinel.clone());
+            let env_res = world.client_call(
+                "env.save",
+                json!({
+                    "scope": "project",
+                    "target_id": pid,
+                    "entries": {
+                        "CHAOS_SENTINEL_SECRET": {
+                            "kind": "secret",
+                            "value": sentinel,
+                        }
+                    },
+                }),
+                Some(pid),
+            )?;
+            oracle.record_ui_write_receipt(PRIMARY_CLIENT, "env.save", host, &env_res);
+        }
+
         world.advance(Duration::from_millis(200))?;
         oracle.check_step_invariants(world)?;
 
@@ -3437,16 +3459,22 @@ impl<'a> ChaosRunner<'a> {
     }
 }
 
-/// Lightweight online invariant checker executed after every chaos step and after final quiesce.
+/// Deep online invariant checker executed after every chaos step and after final quiesce.
 ///
-/// Enforces:
-/// 1. Monotonic `Card.revision` across all acknowledged server-side writes.
-/// 2. Non-regression of acknowledged card presence within live projects.
-/// 3. Per-host `exec_cmds` rate guardrail (`exec_cmds / virtual_secs`) so polling storms fail fast.
+/// Enforces fast, bounded per-step invariants before quiescence so transient mid-chaos
+/// violations that would otherwise self-heal are caught on the exact offending step:
+/// 1. Scheduler (`active_count <= max_agents`) & workflow bounds (`<= 1` active run per card,
+///    `waiting_approval` human-gate parity).
+/// 2. O(delta) incremental secret-leak scan over mutated live server snapshots, Herdr inputs,
+///    and live client `.outbox.json` files.
+/// 3. `at_most_once` operation-receipt and materialized side-effect uniqueness on live servers.
+/// 4. Server-side card monotonicity/presence and client-to-server committed-write monotonicity.
+/// 5. Per-host `exec_cmds` rate guardrail (`exec_cmds / virtual_secs`) so polling storms fail fast.
 #[derive(Default)]
 struct OnlineChaosChecker {
-    /// `(host_name, raw_card_id) -> (project_id, max_observed_revision)`
-    acked_cards: BTreeMap<(String, String), (String, u64)>,
+    secret_scanner: crate::oracle::OnlineSecretScanTracker,
+    receipt_checker: crate::oracle::OnlineReceiptUniquenessTracker,
+    client_ryw: crate::oracle::OnlineClientRywTracker,
 }
 
 impl OnlineChaosChecker {
@@ -3457,44 +3485,31 @@ impl OnlineChaosChecker {
     /// Virtual-time warmup threshold (seconds) before enforcing the sustained rate guardrail.
     const EXEC_CMD_WARMUP_SECS: u64 = 30;
 
-    fn check_step(&mut self, world: &SimWorld, step_label: &str) -> Result<()> {
-        for (host_name, handle) in &world.servers {
-            if let Some(srv) = handle.server() {
-                let snap = srv.snapshot()?;
-                let live_projects: BTreeSet<&str> =
-                    snap.projects.iter().map(|p| p.id.as_str()).collect();
-                let cards_by_id: BTreeMap<&str, &canban_types::Card> =
-                    snap.cards.iter().map(|c| (c.id.as_str(), c)).collect();
+    fn check_step(
+        &mut self,
+        world: &SimWorld,
+        oracle: &mut InvariantOracle,
+        step_label: &str,
+    ) -> Result<()> {
+        let cache = crate::oracle::StepSnapshotCache::capture(world)?;
 
-                for ((h, cid), (pid, prev_rev)) in &mut self.acked_cards {
-                    if h != host_name || !live_projects.contains(pid.as_str()) {
-                        continue;
-                    }
-                    let Some(card) = cards_by_id.get(cid.as_str()) else {
-                        bail!(
-                            "[{host_name}] ONLINE CHECKER PRESENCE VIOLATION at {step_label}: ACKed card {cid} vanished from live project {pid}"
-                        );
-                    };
-                    ensure!(
-                        card.revision >= *prev_rev,
-                        "[{host_name}] ONLINE CHECKER MONOTONICITY VIOLATION at {step_label}: card {cid} revision regressed from {prev_rev} to {}",
-                        card.revision
-                    );
-                    *prev_rev = card.revision;
-                }
-
-                for card in &snap.cards {
-                    self.acked_cards
-                        .entry((host_name.clone(), card.id.clone()))
-                        .and_modify(|(pid, rev)| {
-                            *pid = card.project_id.clone();
-                            if card.revision > *rev {
-                                *rev = card.revision;
-                            }
-                        })
-                        .or_insert_with(|| (card.project_id.clone(), card.revision));
-                }
-            }
+        if oracle
+            .runtime
+            .check_online_scheduler_and_workflow_bounds(world, &cache, step_label)?
+        {
+            world.hit("chaos.online_scheduler_bounds_checked");
+        }
+        if self
+            .secret_scanner
+            .check_step(world, &cache, oracle.tracked_secrets(), step_label)?
+        {
+            world.hit("chaos.online_secret_scan_checked");
+        }
+        if self.receipt_checker.check_step(world, &cache, step_label)? {
+            world.hit("chaos.online_receipt_uniqueness_checked");
+        }
+        if self.client_ryw.check_step(world, &cache, step_label)? {
+            world.hit("chaos.online_client_ryw_checked");
         }
 
         self.check_exec_cmd_rate(world, step_label)?;
@@ -3637,7 +3652,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         let mut comment_frames = vec![comment_snapshot(&first, &comment_card)];
         let mut typing = vec![Some(0)];
         let mut online_checker = OnlineChaosChecker::default();
-        online_checker.check_step(world, "init")?;
+        online_checker.check_step(world, &mut runner.oracle, "init")?;
 
         for (step_idx, step) in ops.iter().enumerate() {
             let op = &step.backend;
@@ -3723,7 +3738,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                 .with_context(|| format!("Editor refresh after step {step_idx}: {op:?}"))?;
             world.hit("chaos.editor_snapshot_stable");
             runner.oracle.check_step_invariants(world)?;
-            online_checker.check_step(world, &format!("step {step_idx}"))?;
+            online_checker.check_step(world, &mut runner.oracle, &format!("step {step_idx}"))?;
         }
 
         if comment_frames.len() > 1 {
@@ -3773,7 +3788,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         runner.restore_archived_project_before_quiesce(world)?;
         runner.resolve_open_permissions_before_quiesce(world)?;
         runner.verify_quiescence_and_budgets(world, &mut web_client, ops.len())?;
-        online_checker.check_step(world, "post-quiesce")?;
+        online_checker.check_step(world, &mut runner.oracle, "post-quiesce")?;
 
         Ok(finalize_digest(world))
     })
