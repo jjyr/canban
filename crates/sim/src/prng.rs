@@ -149,6 +149,17 @@ impl Prng {
         min + self.int_inclusive(max - min)
     }
 
+    /// Returns a uniform `usize` in `min..=max`.
+    ///
+    /// Panics if `min > max`.
+    pub fn range_inclusive_usize(&mut self, min: usize, max: usize) -> usize {
+        assert!(
+            min <= max,
+            "Prng::range_inclusive_usize requires min ({min}) <= max ({max})"
+        );
+        self.range_inclusive(min as u64, max as u64) as usize
+    }
+
     /// Returns a uniform index in `0..len`.
     ///
     /// Panics if `len == 0`.

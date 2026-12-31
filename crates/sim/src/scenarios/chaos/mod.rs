@@ -780,6 +780,12 @@ struct ChaosRunner<'a> {
     core: ChaosCoreState,
     faults: FaultState,
     wf: WorkflowDeliveryState,
+    /// Per-seed Swarm `ReadCache` instance configured with `profile.read_cache_budget_bytes`
+    /// and fed live read responses (`card.list`, `timeline.list`) to verify eviction/budget bounds.
+    swarm_read_cache: canban_ui::web_sync::WebSyncEngine,
+    /// Last virtual-time (ms) partition/heal transition per remote host, enforcing
+    /// `profile.partition_stability_ms` and `profile.unpartition_stability_ms`.
+    partition_state_changed_ms: BTreeMap<String, u64>,
 }
 
 impl<'a> ChaosRunner<'a> {
@@ -915,6 +921,10 @@ impl<'a> ChaosRunner<'a> {
             },
             faults,
             wf,
+            swarm_read_cache: canban_ui::web_sync::WebSyncEngine::with_cache_budget(
+                profile.read_cache_budget_bytes,
+            ),
+            partition_state_changed_ms: BTreeMap::new(),
         })
     }
 
@@ -1029,7 +1039,93 @@ impl<'a> ChaosRunner<'a> {
             .is_some_and(|t| world.now_ms().saturating_sub(t) <= GRACE_MS)
     }
 
+    /// Counts currently active persistent concurrent fault conditions across the cluster
+    /// for `FaultAtlas`-style bounded concurrent fault budgeting (`profile.max_concurrent_faults`).
+    fn active_concurrent_faults(&self, world: &SimWorld) -> usize {
+        let baseline_stream = crate::net::StreamFaultConfig {
+            extra_read_latency_ms: if self.profile.sub_profile == ChaosSubProfile::ContinuousSwarm {
+                self.profile.wan_asym_read_ms
+            } else {
+                0
+            },
+            ..crate::net::StreamFaultConfig::default()
+        };
+        let active_stream_faults = self
+            .core
+            .remotes
+            .iter()
+            .filter(|r| {
+                let cur = world.stream_fault_policy().effective_config(Some(r));
+                cur != crate::net::StreamFaultConfig::default() && cur != baseline_stream
+            })
+            .count();
+        self.faults
+            .partitioned_remotes
+            .len()
+            .saturating_add(self.faults.offline_herdr_hosts.len())
+            .saturating_add(usize::from(self.faults.auth.is_revoked()))
+            .saturating_add(active_stream_faults)
+    }
+
     fn dispatch_op(&mut self, world: &mut SimWorld, step_idx: usize, op: &ChaosOp) -> Result<()> {
+        // Enforce TigerBeetle `vopr.zig`-style partition/unpartition stability windows so
+        // remote links hold partitioned or healthy state long enough for real sync/recovery
+        // transitions instead of degenerate back-to-back coin-flips.
+        let mut partition_transition_target: Option<String> = None;
+        if let ChaosOp::NetworkFault {
+            remote_idx,
+            kind,
+            second_client,
+        } = op
+            && !self.core.remotes.is_empty()
+            && !(*second_client && self.profile.has_feature(ChaosFeature::MultiClient))
+        {
+            let target = self.core.remotes[*remote_idx % self.core.remotes.len()].clone();
+            let now_ms = world.now_ms();
+            let is_partitioned = self.faults.partitioned_remotes.contains(&target);
+            match kind {
+                0 | 1 if !is_partitioned => {
+                    if let Some(&last_ms) = self.partition_state_changed_ms.get(&target)
+                        && now_ms.saturating_sub(last_ms) < self.profile.unpartition_stability_ms
+                    {
+                        world.hit("chaos.swarm_stability_window_enforced");
+                        return Ok(());
+                    }
+                    if self.active_concurrent_faults(world) >= self.profile.max_concurrent_faults {
+                        world.hit("chaos.swarm_fault_budget_throttled");
+                        return Ok(());
+                    }
+                    partition_transition_target = Some(target);
+                }
+                2 | 3 if is_partitioned => {
+                    if let Some(&last_ms) = self.partition_state_changed_ms.get(&target)
+                        && now_ms.saturating_sub(last_ms) < self.profile.partition_stability_ms
+                    {
+                        world.hit("chaos.swarm_stability_window_enforced");
+                        return Ok(());
+                    }
+                    partition_transition_target = Some(target);
+                }
+                _ => {}
+            }
+        }
+
+        // Enforce per-seed `FaultAtlas`-style bounded concurrent fault budget on additive
+        // host-disrupting faults so seeds stay in the hardest survivable zone without
+        // trivially knocking out every host simultaneously.
+        let is_additive_host_fault = matches!(
+            op,
+            ChaosOp::CrashAndBounceServer { .. }
+                | ChaosOp::RemoteHostReboot { .. }
+                | ChaosOp::HostFreeze { .. }
+        );
+        if is_additive_host_fault
+            && self.active_concurrent_faults(world) >= self.profile.max_concurrent_faults
+        {
+            world.hit("chaos.swarm_fault_budget_throttled");
+            return Ok(());
+        }
+
         let connectivity_op = matches!(
             op,
             ChaosOp::NetworkFault { .. }
@@ -1051,6 +1147,10 @@ impl<'a> ChaosRunner<'a> {
             self.faults.last_conn_fault_ms = Some(world.now_ms());
         }
         let res = self.dispatch_op_inner(world, step_idx, op);
+        if let Some(target) = partition_transition_target {
+            self.partition_state_changed_ms
+                .insert(target, world.now_ms());
+        }
         if connectivity_op {
             self.faults.last_conn_fault_ms = Some(world.now_ms());
         }
@@ -1496,12 +1596,9 @@ impl<'a> ChaosRunner<'a> {
             ChaosOp::ListCards { host_idx } => {
                 let (host, pid) =
                     &self.core.host_projects[*host_idx % self.core.host_projects.len()];
-                let _ = self.check_chaos_err(
-                    world.client_call(
-                        "card.list",
-                        json!({ "project_id": pid, "limit": 5 }),
-                        Some(pid),
-                    ),
+                let params = json!({ "project_id": pid, "limit": 5 });
+                if let Some(val) = self.check_chaos_err(
+                    world.client_call("card.list", params.clone(), Some(pid)),
                     world,
                     ChaosErrCheck {
                         op: "card.list",
@@ -1510,57 +1607,85 @@ impl<'a> ChaosRunner<'a> {
                         target_host: Some(host.as_str()),
                         extra: ChaosActiveFaults::default(),
                     },
-                )?;
+                )? {
+                    let _ = self.swarm_read_cache.record_online_read(
+                        "card.list",
+                        &params,
+                        &val,
+                        world.now_ms(),
+                    );
+                    ensure!(
+                        self.swarm_read_cache.reads.total_bytes()
+                            <= self.profile.read_cache_budget_bytes,
+                        "Swarm ReadCache byte budget exceeded after card.list: {} > {}",
+                        self.swarm_read_cache.reads.total_bytes(),
+                        self.profile.read_cache_budget_bytes
+                    );
+                }
                 world.hit("chaos.card_list");
             }
             ChaosOp::ReadTimeline { card_pick } => {
-                if let Some((host, pid, cid)) = pick_active_card(
+                let tl_params_opt = pick_active_card(
                     world,
                     PRIMARY_CLIENT,
                     &self.core.cards,
                     &self.core.archived_cards,
                     *card_pick,
-                ) && let Some(val) = self.check_chaos_err(
-                    world.client_call(
-                        "timeline.list",
-                        canban_ui::with_ui_projection(
+                );
+                if let Some((host, pid, cid)) = tl_params_opt {
+                    let tl_params = json!({ "card_id": cid, "tail": true, "limit": 30 });
+                    if let Some(val) = self.check_chaos_err(
+                        world.client_call(
                             "timeline.list",
-                            json!({ "card_id": cid, "tail": true, "limit": 30 }),
+                            canban_ui::with_ui_projection("timeline.list", tl_params.clone()),
+                            Some(&pid),
                         ),
-                        Some(&pid),
-                    ),
-                    world,
-                    ChaosErrCheck {
-                        op: "timeline.list",
-                        domain: ChaosOpDomain::Card,
-                        client_id: Some(PRIMARY_CLIENT),
-                        target_host: Some(&host),
-                        extra: ChaosActiveFaults::default(),
-                    },
-                )? {
-                    let parsed = canban_ui::presenter::parse_timeline_page(&val);
-                    let mut tl_state = canban_ui::presenter::CardTimelineState::default();
-                    let writes = self.oracle.shadow_ui_writes_mut(PRIMARY_CLIENT);
-                    canban_ui::presenter::apply_tail_page(
-                        &mut tl_state,
-                        parsed.events,
-                        parsed.highwater,
-                        parsed.has_more_before,
-                        parsed.oldest_sequence,
-                        writes,
-                        &cid,
-                    );
-                    ensure!(
-                        tl_state.initialized
-                            && tl_state.highwater < u64::MAX
-                            && tl_state
-                                .events
-                                .windows(2)
-                                .all(|w| w[0].sequence <= w[1].sequence),
-                        "UI CardTimelineState invariant failed on {cid}: highwater={} len={}",
-                        tl_state.highwater,
-                        tl_state.events.len()
-                    );
+                        world,
+                        ChaosErrCheck {
+                            op: "timeline.list",
+                            domain: ChaosOpDomain::Card,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&host),
+                            extra: ChaosActiveFaults::default(),
+                        },
+                    )? {
+                        let _ = self.swarm_read_cache.record_online_read(
+                            "timeline.list",
+                            &tl_params,
+                            &val,
+                            world.now_ms(),
+                        );
+                        ensure!(
+                            self.swarm_read_cache.reads.total_bytes()
+                                <= self.profile.read_cache_budget_bytes,
+                            "Swarm ReadCache byte budget exceeded after timeline.list: {} > {}",
+                            self.swarm_read_cache.reads.total_bytes(),
+                            self.profile.read_cache_budget_bytes
+                        );
+                        let parsed = canban_ui::presenter::parse_timeline_page(&val);
+                        let mut tl_state = canban_ui::presenter::CardTimelineState::default();
+                        let writes = self.oracle.shadow_ui_writes_mut(PRIMARY_CLIENT);
+                        canban_ui::presenter::apply_tail_page(
+                            &mut tl_state,
+                            parsed.events,
+                            parsed.highwater,
+                            parsed.has_more_before,
+                            parsed.oldest_sequence,
+                            writes,
+                            &cid,
+                        );
+                        ensure!(
+                            tl_state.initialized
+                                && tl_state.highwater < u64::MAX
+                                && tl_state
+                                    .events
+                                    .windows(2)
+                                    .all(|w| w[0].sequence <= w[1].sequence),
+                            "UI CardTimelineState invariant failed on {cid}: highwater={} len={}",
+                            tl_state.highwater,
+                            tl_state.events.len()
+                        );
+                    }
                 }
             }
             ChaosOp::OpenAndCheckCard { card_pick } => {
@@ -3537,6 +3662,13 @@ impl<'a> ChaosRunner<'a> {
                 );
             }
         }
+        ensure!(
+            self.swarm_read_cache.reads.total_bytes() <= self.profile.read_cache_budget_bytes,
+            "Swarm ReadCache byte budget exceeded at quiescence: {} > {}",
+            self.swarm_read_cache.reads.total_bytes(),
+            self.profile.read_cache_budget_bytes
+        );
+        world.hit("chaos.swarm_read_cache_budget_verified");
         world.hit("chaos.wire_and_app_state_budget_checked");
         Ok(())
     }
@@ -3655,6 +3787,10 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         world
             .trace
             .mix_str(&format!("sub_profile:{}", profile.sub_profile.snake_name()));
+        world.trace.mix_u64(profile.read_cache_budget_bytes);
+        world.trace.mix_u64(profile.partition_stability_ms);
+        world.trace.mix_u64(profile.unpartition_stability_ms);
+        world.trace.mix_u64(profile.max_concurrent_faults as u64);
         world.hit(if profile.is_desktop_local() {
             "chaos.profile.desktop"
         } else {
@@ -3664,6 +3800,10 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             "chaos.profile.{}",
             profile.sub_profile.snake_name()
         ));
+        world.hit("chaos.swarm_distribution_sampled");
+        if profile.sub_profile == ChaosSubProfile::ContinuousSwarm {
+            world.hit("chaos.continuous_swarm_active");
+        }
         if profile.has_feature(ChaosFeature::ColocateWorkflowAndGitHub) {
             world.hit("chaos.profile.colocated_wf_github");
         }

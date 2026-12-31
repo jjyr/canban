@@ -8,12 +8,12 @@
 
 use crate::{
     oracle::InvariantOracle,
+    prng::Prng,
     scenarios::finalize_digest,
     wire_telemetry::WireChannel,
     world::{PRIMARY_CLIENT, SimWorldConfig, run_with_world},
 };
 use anyhow::{Context, Result};
-use rand::Rng;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 
@@ -209,11 +209,13 @@ pub fn run_perf(config: PerfConfig) -> Result<PerfReport> {
 
         world.advance(Duration::from_millis(50))?;
 
+        let mut prng = Prng::from_seed(config.seed ^ 0x9E3F_B34C_2026_0001);
+
         // Execute deterministic mixed workload across all 3 hosts.
         for step in 0..config.ops {
             let host = PERF_HOSTS[step % PERF_HOSTS.len()];
             let pid = projects[host].clone();
-            let op_kind: u8 = world.rng.random_range(0..8);
+            let op_kind: u8 = prng.index(8) as u8;
 
             match op_kind {
                 // Card create (25%)
@@ -234,7 +236,7 @@ pub fn run_perf(config: PerfConfig) -> Result<PerfReport> {
                 // Card edit (25%)
                 2 | 3 => {
                     let cards = &cards_by_host[host];
-                    let card_id = cards[world.rng.random_range(0..cards.len())].clone();
+                    let card_id = prng.choose(cards).clone();
                     let snap = world.client_merged_snapshot()?;
                     let rev = snap
                         .cards
@@ -256,7 +258,7 @@ pub fn run_perf(config: PerfConfig) -> Result<PerfReport> {
                 // Card move (12.5%)
                 4 => {
                     let cards = &cards_by_host[host];
-                    let card_id = cards[world.rng.random_range(0..cards.len())].clone();
+                    let card_id = prng.choose(cards).clone();
                     let snap = world.client_merged_snapshot()?;
                     let rev = snap
                         .cards
@@ -278,7 +280,7 @@ pub fn run_perf(config: PerfConfig) -> Result<PerfReport> {
                 // Comment add (12.5%)
                 5 => {
                     let cards = &cards_by_host[host];
-                    let card_id = cards[world.rng.random_range(0..cards.len())].clone();
+                    let card_id = prng.choose(cards).clone();
                     let _ = world.client_call(
                         "comment.add",
                         json!({

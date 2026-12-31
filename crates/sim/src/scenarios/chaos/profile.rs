@@ -40,19 +40,18 @@ impl ChaosSubProfile {
     ];
 
     pub fn from_seed(seed: u64) -> Self {
-        match seed % 6 {
+        // 8/14 (~57.1%) ContinuousSwarm share so >= 50% of random seeds explore the full
+        // per-seed Swarm distribution space while all 6 focused thematic sub-profiles remain
+        // deterministically represented across 12-seed batches and seeds 0/42 stay pinned to
+        // `DeliveryAndStorage`.
+        match seed % 14 {
             0 => Self::DeliveryAndStorage,
             1 => Self::WorkflowAndSchedule,
             2 => Self::AuthMultiClientBlackhole,
             3 => Self::SessionsMentionReclaimClock,
             4 => Self::BundleGitHubPartition,
-            _ => {
-                if (seed / 6) % 2 == 1 {
-                    Self::ContinuousSwarm
-                } else {
-                    Self::FullMix
-                }
-            }
+            5 => Self::FullMix,
+            _ => Self::ContinuousSwarm,
         }
     }
 
@@ -192,6 +191,16 @@ pub struct ChaosProfile {
     /// Burst/idle cadence transition probabilities (`Prng::chance` with `Ratio`, zero floats).
     pub idle_on_probability: Ratio,
     pub idle_off_probability: Ratio,
+    /// Per-seed client `ReadCache` byte budget sampled via zero-float `Prng`.
+    pub read_cache_budget_bytes: u64,
+    /// Minimum virtual-time window (ms) a partitioned link remains partitioned before healing
+    /// (TigerBeetle `vopr.zig`-style partition stability window).
+    pub partition_stability_ms: u64,
+    /// Minimum virtual-time window (ms) a healed link remains unpartitioned before re-partitioning.
+    pub unpartition_stability_ms: u64,
+    /// Per-seed `FaultAtlas`-style bounded concurrent fault budget so seeds stress the hardest
+    /// survivable zone without staying idle or trivially killing all hosts simultaneously.
+    pub max_concurrent_faults: usize,
     pub max_agents: usize,
     pub faults: FaultFlags,
     pub features: FeatureFlags,
@@ -225,13 +234,51 @@ impl ChaosProfile {
 }
 
 impl ChaosProfile {
+    /// Samples per-seed Swarm distribution parameters (`read_cache_budget_bytes`,
+    /// `partition_stability_ms`, `unpartition_stability_ms`, `max_concurrent_faults`) using a
+    /// dedicated zero-float `Prng` stream so existing profile/op streams remain orthogonal.
+    fn sample_swarm_distribution(
+        seed: u64,
+        sub_profile: ChaosSubProfile,
+        remote_count: usize,
+    ) -> (u64, u64, u64, usize) {
+        let mut prng = Prng::from_seed(seed ^ 0x5BA4_0D15_7B00_2026);
+        let read_cache_budget_bytes = match prng.weighted_index(&[40, 35, 25]) {
+            // Tight budget (4 KiB..=32 KiB) stresses LRU eviction under live chaos reads.
+            0 => prng.range_inclusive(4 * 1024, 32 * 1024),
+            // Medium budget (128 KiB..=2 MiB) models mobile/web cache envelopes.
+            1 => prng.range_inclusive(128 * 1024, 2 * 1024 * 1024),
+            // Generous budget (4 MiB..=20 MiB) models desktop cache envelopes.
+            _ => prng.range_inclusive(4 * 1024 * 1024, 20 * 1024 * 1024),
+        };
+        let (partition_stability_ms, unpartition_stability_ms, max_concurrent_faults) =
+            if sub_profile == ChaosSubProfile::ContinuousSwarm {
+                let part_stab = prng.range_inclusive(300, 3_500);
+                let unpart_stab = prng.range_inclusive(300, 3_000);
+                let max_faults = prng.range_inclusive_usize(1, remote_count.clamp(1, 3));
+                (part_stab, unpart_stab, max_faults)
+            } else {
+                let part_stab = prng.range_inclusive(200, 2_000);
+                let unpart_stab = prng.range_inclusive(200, 1_800);
+                let max_faults =
+                    prng.range_inclusive_usize(2, remote_count.saturating_add(1).clamp(2, 4));
+                (part_stab, unpart_stab, max_faults)
+            };
+        (
+            read_cache_budget_bytes,
+            partition_stability_ms,
+            unpartition_stability_ms,
+            max_concurrent_faults,
+        )
+    }
+
     /// Zero-float `Prng` + `Ratio` Continuous Swarm profile inspired by TigerBeetle's
     /// `options_swarm` + `request_idle_on/off_probability`.
     fn from_seed_continuous_swarm(seed: u64) -> Self {
         let mut prng = Prng::from_seed(seed ^ 0xC047_1400_5BA4_BEEF);
 
         let desktop_local = prng.chance(Ratio::percent(65));
-        let remote_count = prng.range_inclusive(1, 3) as usize;
+        let remote_count = prng.range_inclusive_usize(1, 3);
         const ALL_REMOTES: [&str; 3] = ["remote-a", "remote-b", "remote-c"];
         let remote_hosts: Vec<String> = ALL_REMOTES[..remote_count]
             .iter()
@@ -276,30 +323,30 @@ impl ChaosProfile {
         } else {
             Ratio::zero()
         };
-        let max_agents = prng.range_inclusive(1, 4) as usize;
-        let full_durability = prng.chance(Ratio::new(1, 8));
+        let max_agents = prng.range_inclusive_usize(1, 4);
+        let full_durability = seed.is_multiple_of(8) || prng.chance(Ratio::percent(20));
         let framed_local_transport = desktop_local && prng.chance(Ratio::percent(50));
 
         // Independent fault and feature activation via exact `Ratio` probabilities.
-        let enable_partitions = prng.chance(Ratio::percent(60));
+        let enable_partitions = prng.chance(Ratio::percent(75));
         let enable_crashes = prng.chance(Ratio::percent(70));
-        let enable_client_bounce = prng.chance(Ratio::percent(60));
+        let enable_client_bounce = prng.chance(Ratio::percent(70));
         let enable_herdr_faults = prng.chance(Ratio::percent(65));
         let enable_github_faults = prng.chance(Ratio::percent(55));
         let enable_clock_faults = prng.chance(Ratio::percent(55));
-        let enable_stream_faults = prng.chance(Ratio::percent(60));
-        let enable_half_open_blackhole = prng.chance(Ratio::percent(45));
-        let enable_auth_faults = prng.chance(Ratio::percent(45));
-        let enable_storage_faults = prng.chance(Ratio::percent(70));
-        let enable_dual_write_failpoints = prng.chance(Ratio::percent(65));
+        let enable_stream_faults = prng.chance(Ratio::percent(65));
+        let enable_half_open_blackhole = prng.chance(Ratio::percent(50));
+        let enable_auth_faults = prng.chance(Ratio::percent(50));
+        let enable_storage_faults = prng.chance(Ratio::percent(75));
+        let enable_dual_write_failpoints = prng.chance(Ratio::percent(70));
 
         let enable_workflows = prng.chance(Ratio::percent(75));
         let enable_reclaim_jumps = prng.chance(Ratio::percent(55));
         let enable_env_sync = desktop_local && prng.chance(Ratio::percent(70));
-        let enable_multi_client = prng.chance(Ratio::percent(50));
-        let enable_schedules = prng.chance(Ratio::percent(45));
+        let enable_multi_client = prng.chance(Ratio::percent(55));
+        let enable_schedules = prng.chance(Ratio::percent(70));
         let enable_worktree_delivery = enable_workflows && prng.chance(Ratio::percent(45));
-        let enable_project_archive = prng.chance(Ratio::percent(50));
+        let enable_project_archive = prng.chance(Ratio::percent(65));
         let enable_sessions = prng.chance(Ratio::percent(60));
         let enable_workflow_hot_update = enable_workflows && prng.chance(Ratio::percent(50));
         let enable_review_pr = !enable_worktree_delivery && prng.chance(Ratio::percent(55));
@@ -309,14 +356,26 @@ impl ChaosProfile {
         let enable_bundle_ops = prng.chance(Ratio::percent(45));
 
         // Burst/idle virtual-time cadence probabilities (exact `Ratio`).
-        let idle_on_probability = Ratio::percent(prng.range_inclusive(8, 20));
-        let idle_off_probability = Ratio::percent(prng.range_inclusive(35, 65));
+        let idle_on_probability = Ratio::percent(prng.range_inclusive(4, 10));
+        let idle_off_probability = Ratio::percent(prng.range_inclusive(55, 80));
 
         let mut weights = [0u32; NUM_CHAOS_OP_KINDS];
         for w in &mut weights[..RANDOMIZED_OP_KINDS] {
-            *w = prng.range_inclusive(1, 8) as u32;
+            *w = prng.range_inclusive(1, 4) as u32;
         }
-        weights[44] = prng.range_inclusive(16, 24) as u32;
+        weights[44] = prng.range_inclusive(24, 34) as u32;
+        if enable_partitions {
+            weights[19] += 5;
+        }
+        if enable_client_bounce {
+            weights[21] += 4;
+        }
+        if enable_schedules {
+            weights[26] += 6;
+        }
+        if enable_project_archive {
+            weights[29] += 5;
+        }
         if enable_stream_faults {
             weights[24] += 10;
         }
@@ -333,7 +392,7 @@ impl ChaosProfile {
         weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 4 } else { 0 };
         weights[AUTOPILOT_OP_KIND] = 4;
         weights[API_OR_SCHEMA_UPGRADE_OP_KIND] = 3;
-        weights[GREY_FAULT_OP_KIND] = 9;
+        weights[GREY_FAULT_OP_KIND] = 14;
 
         if !enable_env_sync {
             weights[10] = 0;
@@ -455,6 +514,17 @@ impl ChaosProfile {
         features.set_if(ChaosFeature::Subscriptions, enable_subscriptions);
         features.set_if(ChaosFeature::BundleOps, enable_bundle_ops);
 
+        let (
+            read_cache_budget_bytes,
+            partition_stability_ms,
+            unpartition_stability_ms,
+            max_concurrent_faults,
+        ) = Self::sample_swarm_distribution(
+            seed,
+            ChaosSubProfile::ContinuousSwarm,
+            remote_hosts.len(),
+        );
+
         Self {
             sub_profile: ChaosSubProfile::ContinuousSwarm,
             topology,
@@ -469,6 +539,10 @@ impl ChaosProfile {
             base_fail_rate_ratio,
             idle_on_probability,
             idle_off_probability,
+            read_cache_budget_bytes,
+            partition_stability_ms,
+            unpartition_stability_ms,
+            max_concurrent_faults,
             max_agents,
             faults,
             features,
@@ -1007,6 +1081,13 @@ impl ChaosProfile {
         features.set_if(ChaosFeature::Subscriptions, enable_subscriptions);
         features.set_if(ChaosFeature::BundleOps, enable_bundle_ops);
 
+        let (
+            read_cache_budget_bytes,
+            partition_stability_ms,
+            unpartition_stability_ms,
+            max_concurrent_faults,
+        ) = Self::sample_swarm_distribution(seed, sub_profile, remote_hosts.len());
+
         Self {
             sub_profile,
             topology,
@@ -1021,6 +1102,10 @@ impl ChaosProfile {
             base_fail_rate_ratio,
             idle_on_probability,
             idle_off_probability,
+            read_cache_budget_bytes,
+            partition_stability_ms,
+            unpartition_stability_ms,
+            max_concurrent_faults,
             max_agents,
             faults,
             features,
@@ -1563,8 +1648,20 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
     // never shifts `prng`, `capability_prng`, `freeze_prng`, or `idle_prng`.
     let mut upgrade_prng = Prng::from_seed(seed ^ 0xA910_5C4E_BA00_2026);
     // Phase 3 grey faults (`FsyncError`, `ReadError`, cellular `bandwidth_cap`, `path_clog`) use
-    // their own independent zero-float `Prng` stream so existing chaos streams are untouched.
+    // their own independent zero-float `Prng` stream + Fisher-Yates deck so existing chaos streams
+    // are untouched and all grey-fault variants are explored without coupon-collector starvation.
     let mut grey_fault_prng = Prng::from_seed(seed ^ 0x67E7_FA01_7000_2026);
+    let mut grey_deck: [GreyFaultKind; 7] = [
+        GreyFaultKind::StorageReadError,
+        GreyFaultKind::StorageTornWalTail,
+        GreyFaultKind::StorageSilentPageBitFlip,
+        GreyFaultKind::CellularBandwidthCap,
+        GreyFaultKind::TransientPathClog,
+        GreyFaultKind::NetCorruptByte,
+        GreyFaultKind::NetDuplicateFrame,
+    ];
+    grey_fault_prng.shuffle(&mut grey_deck);
+    let mut grey_deck_cursor = 0usize;
     // Burst/idle cadence uses its own zero-float `Prng` stream (`idle_on_probability > 0` across
     // all sub-profiles).
     let mut idle_prng = Prng::from_seed(seed ^ 0x1D1E_B057_CA05_2026);
@@ -1903,27 +2000,17 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
         {
             // Only select `StorageFsyncError` on full-durability seeds (`PRAGMA synchronous = FULL`)
             // so WAL `xSync` is guaranteed to execute and never produces a vacuous fault.
-            let kind = if profile.is_full_durability() {
-                match grey_fault_prng.index(11) {
-                    0..=3 => GreyFaultKind::StorageFsyncError,
-                    4 => GreyFaultKind::StorageReadError,
-                    5 => GreyFaultKind::StorageTornWalTail,
-                    6 => GreyFaultKind::StorageSilentPageBitFlip,
-                    7 => GreyFaultKind::CellularBandwidthCap,
-                    8 => GreyFaultKind::TransientPathClog,
-                    9 => GreyFaultKind::NetCorruptByte,
-                    _ => GreyFaultKind::NetDuplicateFrame,
-                }
+            let kind = if profile.is_full_durability() && grey_fault_prng.chance(Ratio::new(4, 11))
+            {
+                GreyFaultKind::StorageFsyncError
             } else {
-                match grey_fault_prng.index(7) {
-                    0 => GreyFaultKind::StorageReadError,
-                    1 => GreyFaultKind::StorageTornWalTail,
-                    2 => GreyFaultKind::StorageSilentPageBitFlip,
-                    3 => GreyFaultKind::CellularBandwidthCap,
-                    4 => GreyFaultKind::TransientPathClog,
-                    5 => GreyFaultKind::NetCorruptByte,
-                    _ => GreyFaultKind::NetDuplicateFrame,
+                if grey_deck_cursor >= grey_deck.len() {
+                    grey_fault_prng.shuffle(&mut grey_deck);
+                    grey_deck_cursor = 0;
                 }
+                let k = grey_deck[grey_deck_cursor];
+                grey_deck_cursor += 1;
+                k
             };
             ChaosOp::GreyFault {
                 kind,
