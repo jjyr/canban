@@ -134,6 +134,10 @@ define_mcp_tools! {
     PostMessage => "canban_post_message",
     AskUser => "canban_ask_user",
     ListNeedsYou => "canban_list_needs_you",
+    ListUserPrompts => "canban_list_user_prompts",
+    ListSnippets => "canban_list_snippets",
+    CreateSnippet => "canban_create_snippet",
+    UpdateSnippet => "canban_update_snippet",
     // schedule
     RetrySchedule => "canban_retry_schedule",
     BotScheduleList => "canban_bot_schedule_list",
@@ -217,6 +221,10 @@ enum StandardTool {
     PostMessage,
     AskUser,
     ListNeedsYou,
+    ListUserPrompts,
+    ListSnippets,
+    CreateSnippet,
+    UpdateSnippet,
     RetrySchedule,
     AutopilotStatus,
     AutopilotCheckpoint,
@@ -320,6 +328,10 @@ impl McpToolId {
             Self::PostMessage => McpScopePolicy::Standard(StandardTool::PostMessage),
             Self::AskUser => McpScopePolicy::Standard(StandardTool::AskUser),
             Self::ListNeedsYou => McpScopePolicy::Standard(StandardTool::ListNeedsYou),
+            Self::ListUserPrompts => McpScopePolicy::Standard(StandardTool::ListUserPrompts),
+            Self::ListSnippets => McpScopePolicy::Standard(StandardTool::ListSnippets),
+            Self::CreateSnippet => McpScopePolicy::Standard(StandardTool::CreateSnippet),
+            Self::UpdateSnippet => McpScopePolicy::Standard(StandardTool::UpdateSnippet),
             Self::RetrySchedule => McpScopePolicy::Standard(StandardTool::RetrySchedule),
             Self::AutopilotStatus => McpScopePolicy::Standard(StandardTool::AutopilotStatus),
             Self::AutopilotCheckpoint => {
@@ -408,6 +420,93 @@ impl McpToolId {
                 }),
                 high_risk_write: false,
                 annotations: None,
+            },
+            Self::ListUserPrompts => McpToolSpec {
+                name: self.name().into(),
+                toolset: "core".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "List recent human-authored plain-text user prompts across chat threads (bounded, read-only).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": {
+                            "type": "string",
+                            "description": "Optional project_id to filter prompts to a single project; omit to scan across all projects."
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum number of prompts to return (default 100, max 200)."
+                        },
+                        "max_chars_per_prompt": {
+                            "type": "integer",
+                            "description": "Maximum characters kept per prompt (default 600, max 2000)."
+                        },
+                        "max_bytes": {
+                            "type": "integer",
+                            "description": "Maximum aggregate UTF-8 bytes returned (default and max 65536)."
+                        }
+                    }
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::ListSnippets => McpToolSpec {
+                name: self.name().into(),
+                toolset: "core".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "List saved prompt snippets (filterable by project_id and scope). Always call before creating snippets to avoid duplicates.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" },
+                        "scope": { "type": "string", "enum": ["global", "project"] }
+                    }
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::CreateSnippet => McpToolSpec {
+                name: self.name().into(),
+                toolset: "core".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Create a new plain-text prompt snippet (global or project scope). Defaults pinned to false.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "scope": { "type": "string", "enum": ["global", "project"] },
+                        "project_id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "body": { "type": "string" },
+                        "pinned": { "type": "boolean" },
+                        "sort_order": { "type": "integer" },
+                        "request_key": { "type": "string" }
+                    },
+                    "required": ["title", "body"]
+                }),
+                high_risk_write: false,
+                annotations: non_readonly_safe(),
+            },
+            Self::UpdateSnippet => McpToolSpec {
+                name: self.name().into(),
+                toolset: "core".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Update an existing prompt snippet by id with optional expected_revision check.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "scope": { "type": "string", "enum": ["global", "project"] },
+                        "project_id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "body": { "type": "string" },
+                        "pinned": { "type": "boolean" },
+                        "sort_order": { "type": "integer" },
+                        "expected_revision": { "type": "integer" }
+                    },
+                    "required": ["id"]
+                }),
+                high_risk_write: false,
+                annotations: non_readonly_safe(),
             },
             // --- schedule ---
             Self::RetrySchedule => McpToolSpec {
@@ -2508,7 +2607,9 @@ impl AppMcpExecutor<'_> {
             "bot.memory.get",
             "chat.threads.list",
             "chat.messages.list",
+            "chat.user_prompts.list",
             "chat.send",
+            "snippet.list",
             "action.list",
             "git.status",
             "git.diff",
@@ -2644,6 +2745,57 @@ impl AppMcpExecutor<'_> {
                     }
                     Ok(McpToolCallResult::json(json!({ "actions": actions })))
                 }
+                StandardTool::ListUserPrompts => Ok(McpToolCallResult::json(
+                    self.server.call("chat.user_prompts.list", arguments)?,
+                )),
+                StandardTool::ListSnippets => Ok(McpToolCallResult::json(
+                    self.server.call("snippet.list", arguments)?,
+                )),
+                StandardTool::CreateSnippet => {
+                    let mut params = if arguments.is_object() {
+                        arguments
+                    } else {
+                        json!({})
+                    };
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.entry("scope".to_owned())
+                            .or_insert_with(|| json!("global"));
+                        obj.entry("pinned".to_owned())
+                            .or_insert_with(|| json!(false));
+                        if obj.get("scope").and_then(Value::as_str) == Some("project")
+                            && obj
+                                .get("project_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .is_none_or(str::is_empty)
+                            && let Some(scope_id) = ctx
+                                .claims
+                                .scope_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && *s != "__global")
+                        {
+                            obj.insert("project_id".to_owned(), json!(scope_id));
+                        }
+                        if obj
+                            .get("request_key")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
+                            obj.insert(
+                                "request_key".to_owned(),
+                                json!(format!("mcp-snip-{}", self.server.next_id())),
+                            );
+                        }
+                    }
+                    Ok(McpToolCallResult::json(
+                        self.server.call("snippet.create", params)?,
+                    ))
+                }
+                StandardTool::UpdateSnippet => Ok(McpToolCallResult::json(
+                    self.server.call("snippet.update", arguments)?,
+                )),
                 // --- schedule ---
                 StandardTool::RetrySchedule => {
                     let mut params = if arguments.is_object() {

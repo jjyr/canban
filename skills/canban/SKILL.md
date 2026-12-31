@@ -40,6 +40,7 @@ When Canban MCP tools are available in an ACP session, prefer them for routine q
 - `canban_list_tasks` / `canban_get_task` — list or inspect tasks (explicitly request needed fields; default responses are compact).
 - `canban_create_task` / `canban_update_task` — create a new task on a Project Board or update an existing task's title/body/stage.
 - `canban_get_diff`, `canban_post_message`, `canban_ask_user`, `canban_report_outcome`, `canban_batch_report`, `canban_workflow_check`, `canban_workflow_apply`, `canban_bot_schedule_*`, `canban_worktree_*`, `canban_pr_create`.
+- `canban_list_user_prompts`, `canban_list_snippets`, `canban_create_snippet`, `canban_update_snippet` — inspect recent human-authored user prompts and manage Prompt Snippets.
 
 ## Core Execution Commands
 
@@ -244,3 +245,49 @@ Canban packages Projects as `*.canban.tar.zst` bundles for backup, cross-host mi
 
 - Project secrets (`vault_entries`) and Git repository checkouts/worktrees are omitted from bundles; inspect `missing_secrets`, `git_hints`, and `warnings` in the import receipt and sync the Git repo and any unpushed branches separately.
 - Once verified on the target host, pause GitHub intake/schedules or archive the source Project to prevent duplicate polling.
+
+## Prompt Snippets & History Mining
+
+Prompt Snippets are short, transparent plain-text composer shortcuts (1–3 sentences) that humans trigger with 1 click. Keep them distinct from Skills:
+- **Snippet (What)**: Short recurring user intent, steering nudge, or actionable 1-click command (1–3 sentences of plain text, no template syntax).
+- **Skill (How)**: Multi-step engineering SOP, tool choreography, or long checklist. If a recurring pattern is a heavyweight multi-step procedure, note that it belongs in a Skill rather than a Snippet.
+
+### MCP Tools
+
+- `canban_list_user_prompts` — read recent human-authored plain-text user prompts (bounded, optionally filtered by `project_id`).
+- `canban_list_snippets` — list saved snippets (optionally filtered by `project_id` / `scope`). **Always call before creating snippets** to avoid duplicates.
+- `canban_create_snippet` — create a new plain-text snippet (`scope`: `"global"` or `"project"`, `pinned` defaults to `false`).
+- `canban_update_snippet` — update an existing snippet by `id` (pass `expected_revision`).
+
+### Mining Snippets from History
+
+When the user asks to review chat history and suggest reusable snippets (for example via the starter snippet *"Review my recent chat history and suggest reusable prompt snippets to add."*):
+
+1. **Gather context first**:
+   - Call `canban_list_user_prompts` (pass `project_id` when inside a project thread; omit for a global scan).
+   - Call `canban_list_snippets` for the same scope to inspect all existing snippets.
+2. **Filter noise vs. actionable shortcuts**:
+   - Ignore existing slash commands (e.g. `/compact`, `/goal`, `/swarm`, `/canban-dst-loop`) and **do not count them** toward recurrence thresholds or reported frequencies.
+   - Ignore non-actionable micro-replies, acknowledgments, and status nudges (e.g. `ok`, `好的`, `同意`, `1`, `2`, `Continue.`, `进展如何`, `完成了吗`).
+   - Ignore one-off task descriptions, pasted logs, or single-occurrence prompts.
+   - **Keep recurring short actionable commands** (e.g. recurring git merge/rebase/push/PR or test/lint shortcuts) alongside higher-level review/analysis prompts—both are valuable 1-click composer shortcuts.
+3. **Cluster semantically, enforce `≥ 2` recurrence & rank by 1-click utility**:
+   - Group recurring intents across different phrasings. **Every `New` candidate must be backed by ≥ 2 distinct non-slash occurrences** in the scanned history—never propose a 1-time prompt, even as "(optional)".
+   - When more than 7 valid patterns exist, rank by non-slash recurrence frequency and everyday 1-click utility—preferring frequent repo-specific git/branch/verification shortcuts over rare (2×) one-off analysis prompts.
+   - Keep proposed candidates **mutually distinct**: do not fold one candidate's intent into another candidate's body, and avoid overlapping variants of the same workflow.
+   - Strip one-off task/PR numbers, branch names (except stable repo base branches like `main` or `develop`), local file paths, URLs, and any secrets or credentials.
+   - Write each candidate body as concise, ready-to-send plain text (1–3 sentences; never invent `{{placeholder}}` syntax).
+   - **Match the user's language**: Write candidate titles and bodies in the primary language and natural technical phrasing used in the user's prompt history / current conversation (e.g. Chinese with natural English technical terms if the user prompts in Chinese; do not force English).
+4. **Apply strict scope litmus test & audit every existing snippet**:
+   - **Scope litmus test**: If a snippet's body can be pasted verbatim into another repository without changing any branch name, command, tool, or domain term, it **MUST** be `global`—never tag a repo-agnostic prompt `project` just because you are mining inside a project thread. Use `project` only when the prompt genuinely depends on repo-specific commands, base branches, tools, board workflows, or domain terms, and name that repo-specific anchor clearly in the body.
+   - When mining inside a **project thread**, prioritize surfacing genuine `project`-specific workflows first before filling remaining slots with `global` habits.
+   - Audit **every** existing snippet (excluding the starter snippet `Mine snippets from history`):
+     - Suppress duplicates already covered by existing snippets.
+     - Propose an **`Update`** (referencing its `id` and stating what changes) when an existing snippet's body can be meaningfully improved **or its scope is misclassified** (e.g. a universal habit saved as `project` should be promoted to `global`).
+   - If history is sparse or has few patterns with `≥ 2` non-slash occurrences, propose only what is truly supported (even 0–1 items) and explicitly note that more history is needed—never pad with filler.
+5. **Confirm before writing (never auto-pin)**:
+   - Present a concise numbered list of up to 3–7 candidates showing: **Action** (`New` / `Update <id>`), **Scope** (`global` / `project`, noting any scope change on `Update`), **Title**, **Body**, **What changed** (for `Update`), and **Frequency / Rationale**.
+   - If you spot a recurring heavyweight multi-step workflow that is too complex for a 1–3 sentence snippet, list it briefly in a separate **Better as a Skill** section instead of proposing it as a snippet.
+   - Always end with an explicit confirmation prompt stating:
+     - Nothing has been saved yet—ask which numbered items to save/update (e.g. `all` or specific numbers).
+     - All new snippets will be created with **`pinned: false`** unless the user explicitly asks to pin specific items.

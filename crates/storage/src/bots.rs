@@ -10,6 +10,24 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Bounded page returned by [`Db::list_recent_user_prompts`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentUserPromptsPage {
+    pub prompts: Vec<canban_types::RecentUserPrompt>,
+    pub has_more: bool,
+    pub truncated_by_bytes: bool,
+}
+
+fn truncate_prompt_chars(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
 /// Outcome of an atomic CAS `resolve_pending_action` call.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResolvePendingActionOutcome {
@@ -1192,6 +1210,118 @@ impl Db<'_> {
         limit: usize,
     ) -> Result<Vec<ChatMessage>> {
         self.list_chat_messages_page(thread_id, None, None, limit)
+    }
+
+    /// Lists recent human-authored (`sender_kind = 'user'`) plain-text prompts across threads,
+    /// optionally scoped to a single `project_id`, with deterministic ordering, per-prompt
+    /// character truncation, and a total UTF-8 byte ceiling.
+    pub fn list_recent_user_prompts(
+        &self,
+        project_id: Option<&str>,
+        limit: usize,
+        max_chars_per_prompt: usize,
+        max_total_bytes: usize,
+    ) -> Result<RecentUserPromptsPage> {
+        let capped_limit = limit.clamp(1, canban_types::MAX_USER_PROMPTS_LIMIT);
+        let capped_chars = max_chars_per_prompt.clamp(32, canban_types::MAX_USER_PROMPT_MAX_CHARS);
+        let byte_budget = max_total_bytes.clamp(1024, canban_types::MAX_USER_PROMPTS_TOTAL_BYTES);
+        // Probe extra rows so empty/non-text user messages do not starve the requested limit.
+        let sql_limit = (capped_limit.saturating_mul(4)).max(capped_limit + 1) as i64;
+
+        let mut prompts = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut has_more = false;
+        let mut truncated_by_bytes = false;
+
+        let mut handle_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<bool> {
+            let thread_id: String = row.get(0)?;
+            let raw_scope_id: Option<String> = row.get(1)?;
+            let created_at: i64 = row.get(2)?;
+            let parts_json: String = row.get(3)?;
+
+            let parts: Vec<canban_bots::ChatContentPart> =
+                serde_json::from_str(&parts_json).unwrap_or_default();
+            let mut text_segments = Vec::new();
+            for part in parts {
+                if let canban_bots::ChatContentPart::Text { text } = part {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        text_segments.push(trimmed.to_owned());
+                    }
+                }
+            }
+            if text_segments.is_empty() {
+                return Ok(true);
+            }
+            let joined = text_segments.join("\n");
+            let text = truncate_prompt_chars(&joined, capped_chars);
+
+            if prompts.len() >= capped_limit {
+                has_more = true;
+                return Ok(false);
+            }
+
+            let project_id_val = raw_scope_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && s != "__global");
+            let entry_bytes = thread_id
+                .len()
+                .saturating_add(project_id_val.as_deref().map_or(0, str::len))
+                .saturating_add(text.len())
+                .saturating_add(48);
+            if !prompts.is_empty() && total_bytes.saturating_add(entry_bytes) > byte_budget {
+                truncated_by_bytes = true;
+                has_more = true;
+                return Ok(false);
+            }
+
+            total_bytes = total_bytes.saturating_add(entry_bytes);
+            prompts.push(canban_types::RecentUserPrompt {
+                thread_id,
+                project_id: project_id_val,
+                created_at: created_at.max(0) as u64,
+                text,
+            });
+            Ok(true)
+        };
+
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut q = self.conn.prepare(
+                "SELECT m.thread_id, t.scope_id, m.created_at, m.parts_json \
+                 FROM chat_messages m \
+                 JOIN chat_threads t ON t.id = m.thread_id \
+                 WHERE m.sender_kind = 'user' AND t.scope_id = ?1 \
+                 ORDER BY m.created_at DESC, m.id DESC \
+                 LIMIT ?2",
+            )?;
+            let mut rows = q.query(params![pid, sql_limit])?;
+            while let Some(row) = rows.next()? {
+                if !handle_row(row)? {
+                    break;
+                }
+            }
+        } else {
+            let mut q = self.conn.prepare(
+                "SELECT m.thread_id, t.scope_id, m.created_at, m.parts_json \
+                 FROM chat_messages m \
+                 JOIN chat_threads t ON t.id = m.thread_id \
+                 WHERE m.sender_kind = 'user' \
+                 ORDER BY m.created_at DESC, m.id DESC \
+                 LIMIT ?1",
+            )?;
+            let mut rows = q.query(params![sql_limit])?;
+            while let Some(row) = rows.next()? {
+                if !handle_row(row)? {
+                    break;
+                }
+            }
+        }
+
+        Ok(RecentUserPromptsPage {
+            prompts,
+            has_more,
+            truncated_by_bytes,
+        })
     }
 
     pub fn mark_streaming_messages_interrupted(&self, now_ms: u64) -> Result<usize> {

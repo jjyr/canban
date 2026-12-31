@@ -1831,6 +1831,36 @@ pub const MAX_QUEUED_WORKFLOWS: usize = 200;
 pub const MAX_PROMPT_SNIPPET_TITLE_CHARS: usize = 120;
 /// Maximum character length of a [`PromptSnippet`] plain-text body.
 pub const MAX_PROMPT_SNIPPET_BODY_CHARS: usize = 8192;
+/// Stable ID of the one-time seeded starter snippet that asks the agent to mine snippets from history.
+pub const STARTER_MINE_HISTORY_SNIPPET_ID: &str = "snip-starter-mine-history";
+/// Default title of the one-time seeded starter snippet.
+pub const STARTER_MINE_HISTORY_SNIPPET_TITLE: &str = "Mine snippets from history";
+/// Default single-sentence plain-text body of the one-time seeded starter snippet.
+pub const STARTER_MINE_HISTORY_SNIPPET_BODY: &str =
+    "Review my recent chat history and suggest reusable prompt snippets to add.";
+/// Default sort order for the starter snippet so user-created snippets (`0`) always sort above it.
+pub const STARTER_MINE_HISTORY_SNIPPET_SORT_ORDER: i64 = 1000;
+
+/// Default maximum number of user prompts returned by `chat.user_prompts.list`.
+pub const DEFAULT_USER_PROMPTS_LIMIT: usize = 100;
+/// Hard ceiling on the number of user prompts returned by `chat.user_prompts.list`.
+pub const MAX_USER_PROMPTS_LIMIT: usize = 200;
+/// Default per-prompt character truncation limit for `chat.user_prompts.list`.
+pub const DEFAULT_USER_PROMPT_MAX_CHARS: usize = 600;
+/// Hard ceiling on per-prompt character truncation for `chat.user_prompts.list`.
+pub const MAX_USER_PROMPT_MAX_CHARS: usize = 2000;
+/// Hard total UTF-8 byte ceiling across all prompts returned by `chat.user_prompts.list`.
+pub const MAX_USER_PROMPTS_TOTAL_BYTES: usize = 64 * 1024;
+
+/// Compact human-authored prompt entry returned by `chat.user_prompts.list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentUserPrompt {
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub created_at: u64,
+    pub text: String,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

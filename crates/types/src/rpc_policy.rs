@@ -167,6 +167,7 @@ impl RpcPolicy {
             "insights.activity_buckets" => policy(true, false, false, false, BLOCK),
             "insights.token_usage" => policy(true, false, false, false, BLOCK),
             "chat.messages.list" => policy(true, false, false, true, ALLOW),
+            "chat.user_prompts.list" => policy(true, false, false, true, ALLOW),
             "chat.session_usage" => policy(true, false, false, true, ALLOW),
             "chat.threads.list" => policy(true, false, false, false, ALLOW),
             "acp.runtimes.list" => policy(true, true, false, true, ALLOW),

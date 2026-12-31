@@ -283,10 +283,16 @@ fn assert_prompt_snippets_parity(
     host_id: &str,
     server_snap: &Snapshot,
     client_snap: &Snapshot,
+    is_multihost_merged: bool,
 ) -> Result<()> {
     let srv_snippets: BTreeMap<String, &canban_types::PromptSnippet> = server_snap
         .prompt_snippets
         .iter()
+        .filter(|s| {
+            !(is_multihost_merged
+                && host_id != "local"
+                && s.id == canban_types::STARTER_MINE_HISTORY_SNIPPET_ID)
+        })
         .map(|s| (strip_host_prefix(&s.id), s))
         .collect();
     let mut cli_snippets: BTreeMap<String, &canban_types::PromptSnippet> = BTreeMap::new();
@@ -590,7 +596,7 @@ pub fn assert_webui_snapshot_converged(
     crate::oracle_bots::assert_bots_snapshot_parity(server_snap, webui_snap, host_id, "webui")?;
 
     // 5. PromptSnippets, QueuedWorkflows & ManualWorkflows (all preserved by `strip_for_mobile()`).
-    assert_prompt_snippets_parity(&ctx, host_id, server_snap, webui_snap)?;
+    assert_prompt_snippets_parity(&ctx, host_id, server_snap, webui_snap, false)?;
     assert_queued_workflows_parity(&ctx, host_id, server_snap, webui_snap)?;
     assert_manual_workflows_parity(&ctx, host_id, server_snap, webui_snap)?;
 
@@ -961,7 +967,7 @@ pub fn assert_host_converged(
 
     // 11. ProjectAutopilots, PromptSnippets, QueuedWorkflows & ManualWorkflows bidirectional parity.
     crate::oracle_bots::assert_project_autopilots_parity(server_snap, merged, host_id, host_id)?;
-    assert_prompt_snippets_parity(host_id, host_id, server_snap, merged)?;
+    assert_prompt_snippets_parity(host_id, host_id, server_snap, merged, true)?;
     assert_queued_workflows_parity(host_id, host_id, server_snap, merged)?;
     assert_manual_workflows_parity(host_id, host_id, server_snap, merged)?;
 

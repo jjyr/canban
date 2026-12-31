@@ -1400,9 +1400,14 @@ impl Snapshot {
             |cp| &mut cp.id,
             |cp| channel_account_map.remap(&mut cp.account_id),
         );
+        let remote_snippets: Vec<_> = remote
+            .prompt_snippets
+            .into_iter()
+            .filter(|ps| ps.id != crate::STARTER_MINE_HISTORY_SNIPPET_ID)
+            .collect();
         ctx.merge_entities(
             &mut self.prompt_snippets,
-            remote.prompt_snippets,
+            remote_snippets,
             |ps| &mut ps.id,
             |ps| {
                 if ps.scope == PromptSnippetScope::Project {
