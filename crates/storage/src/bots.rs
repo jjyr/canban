@@ -951,6 +951,14 @@ impl Db<'_> {
         if let Some(req_key) = msg.client_request_key.as_deref()
             && let Some(existing) = self.get_chat_message_by_request_key(&msg.thread_id, req_key)?
         {
+            canban_types::dst_assert!(
+                existing.thread_id == msg.thread_id
+                    && existing.client_request_key.as_deref() == Some(req_key),
+                "storage chat idempotency invariant violated: key {req_key} matched mismatched message {} (thread {} vs {})",
+                existing.id,
+                existing.thread_id,
+                msg.thread_id
+            );
             return Ok((existing, false));
         }
 
@@ -1008,6 +1016,15 @@ impl Db<'_> {
                 inserted.created_at as i64,
             ],
         )?;
+        canban_types::dst_assert!(
+            !inserted.id.is_empty()
+                && inserted.sequence >= 1
+                && (msg.sequence > 0 || inserted.sequence > current_seq.max(0) as u64),
+            "storage chat sequence monotonicity invariant violated: thread {} inserted seq={} <= prev={}",
+            inserted.thread_id,
+            inserted.sequence,
+            current_seq
+        );
         Ok((inserted, true))
     }
 

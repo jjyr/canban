@@ -898,9 +898,15 @@ impl AppServer {
         }
         let config = self.config();
         let snap = self.snapshot()?;
-        if canban_scheduler::active_count_at(&snap, self.now_ms()) >= config.scheduler.max_agents {
+        let active_now = canban_scheduler::active_count_at(&snap, self.now_ms());
+        if active_now >= config.scheduler.max_agents {
             return Ok(());
         }
+        canban_types::dst_assert!(
+            active_now < config.scheduler.max_agents,
+            "merge batch scheduler invariant violated: active_now={active_now} >= max_agents={}",
+            config.scheduler.max_agents
+        );
         let next = {
             let store = self.store.lock().unwrap();
             let db = store.db();

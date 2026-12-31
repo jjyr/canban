@@ -2,20 +2,10 @@
 //! conflict merging, replay engine, and bounded read cache shared across
 //! remote-host clients.
 
-/// `true` only when `canban-sync` is built with the `dst-assert` feature (enabled by `canban-sim`).
-pub const DST_ASSERT: bool = cfg!(feature = "dst-assert");
+/// `true` when `canban-types` is built with `dst-assert` or `debug_assertions`.
+pub const DST_ASSERT: bool = canban_types::DST_ASSERT_ENABLED;
 
-/// Always-on invariant assertion for deterministic simulation: compiles to a dead branch (and is
-/// eliminated) in production builds, panics with the formatted message under `dst-assert`.
-/// The feature gate is evaluated inside `canban-sync`, so dependents need no feature of their own.
-#[macro_export]
-macro_rules! dst_assert {
-    ($cond:expr, $($arg:tt)+) => {
-        if $crate::DST_ASSERT && !($cond) {
-            panic!("DST invariant violated: {}", format_args!($($arg)+));
-        }
-    };
-}
+pub use canban_types::{dst_assert, dst_assert_eq};
 
 pub mod merge;
 pub mod outbox;

@@ -1784,6 +1784,11 @@ impl AppServer {
             old == fingerprint,
             "request_key_conflict: same key, different payload"
         );
+        canban_types::dst_assert_eq!(
+            old,
+            fingerprint,
+            "op-receipt read pair invariant violated for key {key:?}"
+        );
         Ok(Some(serde_json::from_str(&result)?))
     }
 
@@ -1824,10 +1829,14 @@ impl AppServer {
                 Some(&self.last_cardless_prune_at),
             )?;
             if let Some(key) = key {
-                db.conn.execute(
+                let inserted = db.conn.execute(
                     "INSERT INTO operations(id,fingerprint,result) VALUES(?1,?2,?3)",
                     params![key, fingerprint, serde_json::to_string(&result)?],
                 )?;
+                canban_types::dst_assert!(
+                    inserted == 1 && !key.is_empty() && !fingerprint.is_empty(),
+                    "op-receipt write pair invariant violated: key={key:?} inserted={inserted}"
+                );
             }
             Ok(result)
         })?;

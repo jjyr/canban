@@ -13,7 +13,7 @@ categories.workspace = true
 [features]
 default = []
 # Enables always-on `dst_assert!` invariant panics (deterministic simulation only).
-dst-assert = []
+dst-assert = ["canban-types/dst-assert"]
 
 [dependencies]
 anyhow.workspace = true

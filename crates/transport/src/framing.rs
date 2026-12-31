@@ -214,6 +214,13 @@ pub async fn write_json_frame_async<W: AsyncWrite + Unpin>(
             frame.push(ZSTD_FRAME_MAGIC);
             frame.extend_from_slice(&len_u32.to_be_bytes());
             frame.extend_from_slice(&compressed);
+            canban_types::dst_assert!(
+                frame[0] == ZSTD_FRAME_MAGIC && frame.len() == wire_bytes && wire_bytes < raw_bytes,
+                "transport frame encode invariant violated: zstd frame len={} wire_bytes={} raw_bytes={}",
+                frame.len(),
+                wire_bytes,
+                raw_bytes
+            );
             writer.write_all(&frame).await?;
             writer.flush().await?;
             return Ok(FrameWriteStats {
@@ -223,6 +230,10 @@ pub async fn write_json_frame_async<W: AsyncWrite + Unpin>(
             });
         }
     }
+    canban_types::dst_assert!(
+        raw_bytes > 0 && raw.last() == Some(&b'\n'),
+        "transport frame encode invariant violated: raw json line len={raw_bytes}"
+    );
     writer.write_all(&raw).await?;
     writer.flush().await?;
     Ok(FrameWriteStats {
@@ -295,6 +306,10 @@ pub async fn read_bounded_line_with_stats<R: AsyncBufRead + Unpin>(
         let raw_bytes = decompressed.len();
         let s = String::from_utf8(decompressed)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        canban_types::dst_assert!(
+            raw_bytes <= max_bytes && len > 0 && len <= max_bytes,
+            "transport zstd decode invariant violated: raw_bytes={raw_bytes}, wire_payload={len}, max_bytes={max_bytes}"
+        );
         return Ok(Some((
             s,
             FrameReadStats {
@@ -324,6 +339,10 @@ pub async fn read_bounded_line_with_stats<R: AsyncBufRead + Unpin>(
             let raw_bytes = buf.len();
             let s = String::from_utf8(buf)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            canban_types::dst_assert!(
+                raw_bytes > 0 && raw_bytes <= max_bytes && s.ends_with('\n'),
+                "transport line decode invariant violated: raw_bytes={raw_bytes}, max_bytes={max_bytes}"
+            );
             return Ok(Some((
                 s,
                 FrameReadStats {

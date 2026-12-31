@@ -485,6 +485,11 @@ impl AppServer {
                     db.save(&run)?;
                 }
             }
+            canban_types::dst_assert!(
+                out.is_empty() || active_now + out.len() <= max_agents,
+                "parallel branch dispatch exceeded max_agents: active_now={active_now}, dispatched={}, max_agents={max_agents}",
+                out.len()
+            );
             Ok(out)
         })?;
 

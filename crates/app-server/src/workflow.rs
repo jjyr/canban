@@ -602,6 +602,27 @@ impl AppServer {
             let mut snapshot = db.admission_snapshot()?;
             snapshot.acp_sessions = db.list_acp_sessions(200)?;
             let ids = canban_scheduler::admissions_at(&snapshot, config.scheduler.max_agents, now_ms);
+            if canban_types::DST_ASSERT_ENABLED {
+                let active_now = canban_scheduler::active_count_at(&snapshot, now_ms);
+                let agent_slot_admitted = ids
+                    .iter()
+                    .filter(|id| {
+                        snapshot.workflow_runs.iter().any(|r| {
+                            r.id == **id
+                                && matches!(
+                                    r.step.as_ref().and_then(|k| r.definition.steps.get(k)),
+                                    Some(WorkflowStep::Admit { agent_slot: true, .. })
+                                )
+                        })
+                    })
+                    .count();
+                canban_types::dst_assert!(
+                    agent_slot_admitted == 0
+                        || active_now + agent_slot_admitted <= config.scheduler.max_agents,
+                    "scheduler admission invariant violated: active_now={active_now} + agent_slot_admitted={agent_slot_admitted} > max_agents={}",
+                    config.scheduler.max_agents
+                );
+            }
             let mut cards = Vec::new();
             for id in ids {
                 let mut run: WorkflowRun = db.get(&id)?;

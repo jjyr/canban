@@ -1011,6 +1011,12 @@ impl AppServer {
                     .flatten()
                     .collect();
                     log(db, &c, crate::CardEvent { kind: "card.updated", actor: &actor, message: "Card updated", terminal_id: active_entry.as_ref().map(|t| t.id.as_str()), data: json!({"title":c.title,"body":c.body,"changed_fields":changed_fields,"before_revision":before.revision,"after_revision":c.revision}) }, now_ms)?;
+                    canban_types::dst_assert_eq!(
+                        c.revision,
+                        before.revision + 1,
+                        "card.update revision monotonicity invariant violated for card {}",
+                        c.id
+                    );
                     db.save(&c)?;
                     if is_agent {
                         for mut wf_run in db.list::<WorkflowRun>()?.into_iter().filter(|r| {
@@ -1097,12 +1103,23 @@ impl AppServer {
                         }
                     }
                 }
+                let before_rev = c.revision;
                 c.stage = target.into();
                 c.board_order = None;
                 canban_kanban::order::place(db, &mut c, p["before_card_id"].as_str())?;
                 c.revision += 1;
                 c.attention = None;
                 c.human_gate = None;
+                canban_types::dst_assert!(
+                    c.revision == before_rev + 1 && c.stage == target && c.human_gate.is_none(),
+                    "card.move invariant violated for card {}: rev {} -> {}, stage {:?} != {:?}, human_gate={:?}",
+                    c.id,
+                    before_rev,
+                    c.revision,
+                    c.stage,
+                    target,
+                    c.human_gate
+                );
                 db.save(&c)?;
                 let now_ms = self.now_ms();
                 log(db, &c, crate::CardEvent { kind: "card.stage_changed", actor: "user", message: &format!("{from} → {target}"), terminal_id: None, data: json!({"from":from,"to":target,"before_card_id":p["before_card_id"]}) }, now_ms)?;

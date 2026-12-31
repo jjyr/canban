@@ -63,7 +63,8 @@ fn successors(doc: &Document, idx: usize) -> Vec<String> {
 /// Stage views in Board column order.
 pub fn stages(doc: &Document) -> Vec<StageView> {
     let stage_of = step_stages(doc);
-    doc.columns
+    let views: Vec<StageView> = doc
+        .columns
         .iter()
         .map(|col| {
             let entry = doc.column_entry(&col.id);
@@ -114,7 +115,13 @@ pub fn stages(doc: &Document) -> Vec<StageView> {
                 entry_rule: entry.map(|(k, _)| k),
             }
         })
-        .collect()
+        .collect();
+    canban_types::dst_assert_eq!(
+        views.len(),
+        doc.columns.len(),
+        "workflow stages cardinality invariant violated"
+    );
+    views
 }
 
 /// Makes structure explicit before editing: pins `next`, writes `stage` on every

@@ -679,6 +679,26 @@ impl<'a> WorkflowTx<'a> {
             updated_at: self.now_ms,
         };
         self.db.save(&run)?;
+        canban_types::dst_assert!(
+            run.step
+                .as_ref()
+                .is_some_and(|s| run.definition.steps.contains_key(s))
+                && self
+                    .db
+                    .list::<WorkflowRun>()
+                    .map(|runs| {
+                        runs.iter()
+                            .filter(|r| {
+                                r.card_id.as_deref() == Some(card.id.as_str()) && r.active()
+                            })
+                            .count()
+                            == 1
+                    })
+                    .unwrap_or(true),
+            "workflow init_card_run invariant violated: card {} must have exactly 1 active run with valid step {:?}",
+            card.id,
+            run.step
+        );
         self.record(&run, "workflow.started", spec.entry)?;
         canban_types::dst_mark!("workflow.run_started");
         Ok(run)
@@ -1202,6 +1222,23 @@ impl<'a> WorkflowTx<'a> {
             }
         }
         run.updated_at = self.now_ms;
+        canban_types::dst_assert!(
+            run.state != "waiting_approval" || card.human_gate.is_some(),
+            "workflow drive invariant violated: run {} for card {} is waiting_approval without human_gate",
+            run.id,
+            card.id
+        );
+        canban_types::dst_assert!(
+            !run.active()
+                || run
+                    .step
+                    .as_ref()
+                    .is_some_and(|s| run.definition.steps.contains_key(s)),
+            "workflow drive invariant violated: active run {} (state={}) has invalid step {:?}",
+            run.id,
+            run.state,
+            run.step
+        );
         self.db.save(run)?;
         self.db.save(card)?;
         if run.state == "completed" {

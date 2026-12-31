@@ -931,6 +931,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for NoiseStream<S> {
                     )));
                 }
             };
+            canban_types::dst_assert!(
+                plain_len <= max_plain
+                    && this.read_cipher_target >= NOISE_AEAD_TAG_LEN
+                    && this.read_cipher_target <= MAX_NOISE_MESSAGE_LEN,
+                "noise decrypt invariant violated: plain_len={plain_len}, max_plain={max_plain}, cipher_len={}",
+                this.read_cipher_target
+            );
             this.read_plain_buf.truncate(plain_len);
             this.read_plain_pos = 0;
             this.read_cipher_target = 0;
@@ -981,6 +988,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NoiseStream<S> {
                 )));
             }
         };
+        canban_types::dst_assert!(
+            chunk_len > 0
+                && chunk_len <= MAX_NOISE_CHUNK_PLAINTEXT
+                && cipher_len == chunk_len + NOISE_AEAD_TAG_LEN
+                && cipher_len <= MAX_NOISE_MESSAGE_LEN,
+            "noise encrypt invariant violated: chunk_len={chunk_len}, cipher_len={cipher_len}"
+        );
         this.write_cipher_buf[..2].copy_from_slice(&(cipher_len as u16).to_be_bytes());
         this.write_cipher_buf.truncate(2 + cipher_len);
         this.write_cipher_pos = 0;

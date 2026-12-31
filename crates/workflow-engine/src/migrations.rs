@@ -110,6 +110,11 @@ pub fn upgrade(doc: &mut Document) -> Result<bool> {
         doc.schema = step.version;
         canban_types::dst_mark!("workflow.migration_step_applied");
     }
+    canban_types::dst_assert_eq!(
+        doc.schema,
+        CURRENT,
+        "workflow migration invariant violated: upgraded schema does not match CURRENT"
+    );
     Ok(true)
 }
 

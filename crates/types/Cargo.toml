@@ -12,6 +12,8 @@ categories.workspace = true
 
 [features]
 default = []
+# Enables TigerStyle `dst_assert!` / `dst_assert_eq!` invariant panics (also active under debug_assertions).
+dst-assert = []
 # Enables TigerBeetle `marks.zig`-style production-to-DST traceability marks (zero-overhead no-op in prod).
 dst-marks = []
 

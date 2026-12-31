@@ -51,6 +51,9 @@ pub trait Record: Serialize + DeserializeOwned {
     fn number(&self) -> u64 {
         0
     }
+    fn revision(&self) -> Option<u64> {
+        None
+    }
 }
 macro_rules! record {
     ($ty:ty,$table:literal) => {
@@ -235,6 +238,9 @@ impl Record for Card {
     }
     fn number(&self) -> u64 {
         self.number
+    }
+    fn revision(&self) -> Option<u64> {
+        Some(self.revision)
     }
 }
 impl Record for Event {
@@ -1109,6 +1115,24 @@ impl Db<'_> {
             "storage save invariant violated: empty record id for table {}",
             T::TABLE
         );
+        if canban_types::DST_ASSERT_ENABLED
+            && let Some(new_rev) = record.revision()
+            && let Ok(prev_rev) = self.conn.query_row(
+                &format!(
+                    "SELECT CAST(json_extract(data, '$.revision') AS INTEGER) FROM {} WHERE id=?1",
+                    T::TABLE
+                ),
+                [id],
+                |r| r.get::<_, Option<u64>>(0),
+            )
+            && let Some(prev_rev) = prev_rev
+        {
+            canban_types::dst_assert!(
+                new_rev >= prev_rev,
+                "storage save pair invariant violated: {} id {id} revision regressed from {prev_rev} to {new_rev}",
+                T::TABLE
+            );
+        }
         let affected = self.conn.execute(&format!("INSERT INTO {}(id,project_id,card_id,state,number,data) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,card_id=excluded.card_id,state=excluded.state,number=excluded.number,data=excluded.data",T::TABLE),params![id,record.project(),record.card(),record.state(),record.number(),record.data()?])?;
         assert!(
             affected == 1,
@@ -1139,6 +1163,12 @@ impl Db<'_> {
                         .context(format!("failed to read {} row {id}", T::TABLE)),
                 })?;
         let record: T = serde_json::from_str(&json)?;
+        canban_types::dst_assert!(
+            !record.id().is_empty() && record.id() == id,
+            "storage read/write pair invariant violated: table {} row id {id} decoded invalid id {}",
+            T::TABLE,
+            record.id()
+        );
         assert_eq!(
             record.id(),
             id,
@@ -1296,12 +1326,26 @@ impl Db<'_> {
             !key.is_empty(),
             "storage counter invariant violated: empty counter key"
         );
+        let prev = if canban_types::DST_ASSERT_ENABLED {
+            self.conn
+                .query_row("SELECT value FROM counters WHERE id=?1", [key], |r| {
+                    r.get::<_, u64>(0)
+                })
+                .ok()
+        } else {
+            None
+        };
         self.conn.execute("INSERT INTO counters(id,value) VALUES(?1,1) ON CONFLICT(id) DO UPDATE SET value=value+1",[key])?;
         let value: u64 =
             self.conn
                 .query_row("SELECT value FROM counters WHERE id=?1", [key], |r| {
                     r.get(0)
                 })?;
+        canban_types::dst_assert_eq!(
+            value,
+            prev.unwrap_or(0) + 1,
+            "storage counter monotonicity invariant violated for key {key}"
+        );
         assert!(
             value >= 1,
             "storage counter invariant violated: counter {key} must be >= 1 after increment, got {value}"
@@ -1315,6 +1359,14 @@ impl Db<'_> {
         );
         if !event.card_id.is_empty() {
             event.sequence = self.counter(&format!("timeline:{}", event.card_id))?;
+            canban_types::dst_assert!(
+                event.sequence >= 1 && !event.kind.is_empty(),
+                "storage append invariant violated: card event {} for card {} has sequence={} kind={:?}",
+                event.id,
+                event.card_id,
+                event.sequence,
+                event.kind
+            );
             assert!(
                 event.sequence >= 1,
                 "storage append invariant violated: card event {} for card {} must have sequence >= 1, got {}",
@@ -1559,6 +1611,15 @@ impl Db<'_> {
         let (global_env, scoped_env) = env::list_all_snapshot_env(self.conn)?;
         let manual_workflows = queued_workflows::compute_manual_workflow_options(&sources, &active);
         let queued_workflows = self.list_queued_workflows(MAX_QUEUED_WORKFLOWS)?;
+        canban_types::dst_assert!(
+            cards
+                .iter()
+                .all(|c| c.removed_at.is_none() && !c.id.is_empty())
+                && review_drafts
+                    .iter()
+                    .all(|d| active_card_ids.contains(d.card_id.as_str())),
+            "storage snapshot consistency invariant violated: removed card or orphaned review draft present"
+        );
         Ok(Snapshot {
             github_sync: Default::default(),
             workflow_runs: self.list()?,
