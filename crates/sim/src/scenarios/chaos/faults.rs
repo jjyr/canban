@@ -252,6 +252,27 @@ impl FaultState {
     }
 }
 
+/// Returns true when a `client_call` error during a grey-fault storage probe is a transient
+/// transport/connection failure (e.g. concurrent TCP disconnect while a 1-shot VFS fault fired)
+/// rather than a server-side response; the caller retries and falls back to zero-transit
+/// `server_call` on the final attempt where storage error surfacing is strictly enforced.
+fn is_grey_fault_transport_err(msg: &str) -> bool {
+    [
+        "connection is closed",
+        "connection closed",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "stream closed",
+        "disconnected",
+        "not connected",
+        "timed out",
+        "timeout",
+    ]
+    .iter()
+    .any(|needle| msg.contains(needle))
+}
+
 impl ChaosRunner<'_> {
     pub(super) fn exec_fault_op(&mut self, world: &mut SimWorld, op: &ChaosOp) -> Result<()> {
         let seed = self.seed;
@@ -4045,6 +4066,9 @@ impl ChaosRunner<'_> {
                             }
                             Err(err) => {
                                 let msg = format!("{err:#}").to_ascii_lowercase();
+                                if attempt < 2 && is_grey_fault_transport_err(&msg) {
+                                    continue;
+                                }
                                 ensure!(
                                     msg.contains("sqlite_ioerr_read")
                                         || msg.contains("sqlite_ioerr")
@@ -4371,6 +4395,9 @@ impl ChaosRunner<'_> {
                             }
                             Err(err) => {
                                 let msg = format!("{err:#}").to_ascii_lowercase();
+                                if attempt < 2 && is_grey_fault_transport_err(&msg) {
+                                    continue;
+                                }
                                 ensure!(
                                     msg.contains("malformed")
                                         || msg.contains("corrupt")
