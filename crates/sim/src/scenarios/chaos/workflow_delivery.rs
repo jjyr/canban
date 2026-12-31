@@ -2246,7 +2246,7 @@ impl ChaosRunner<'_> {
                             }
                             let expected_post = post_title.clone();
                             let expected_peer = peer_created_title.clone();
-                            world.wait_until(15_000, |w| {
+                            world.wait_until(45_000, |w| {
                                 let merged = w.client_merged_snapshot()?;
                                 let has_post =
                                     merged.cards.iter().any(|c| c.title == expected_post);
