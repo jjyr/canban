@@ -282,6 +282,10 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
     }
 }
 
+fn clear_scripted_turns(acp: &crate::acp_fake::SimAcpTransport) {
+    acp.state().lock().unwrap().scripted_turns.clear();
+}
+
 fn wait_chaos_open_permission(world: &mut SimWorld, host: &str, thread_id: &str) -> Option<String> {
     let h = host.to_owned();
     let tid = canban_types::unqualified_entity_id(thread_id).to_owned();
@@ -2868,6 +2872,7 @@ pub fn execute_bot_chaos_op(
                 let replay_first = turn.updates[1].clone();
                 turn.updates.push(replay_first);
             }
+            clear_scripted_turns(&acp);
             acp.enqueue_turn(turn);
 
             let send_res = match client_rpc_for_host(
@@ -2985,6 +2990,7 @@ pub fn execute_bot_chaos_op(
                 0 => {
                     // Cancel returns JSON-RPC -32800 error under active chaos network delay
                     // (uses non-native-steer ACP v1 `"pi"` so `session/cancel` fires honestly).
+                    clear_scripted_turns(&acp);
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![
                             json!({
@@ -3027,6 +3033,7 @@ pub fn execute_bot_chaos_op(
                             })
                             .is_ok();
                         if in_prompt {
+                            clear_scripted_turns(&acp);
                             acp.enqueue_turn(SimAcpScriptedTurn {
                                 updates: vec![json!({
                                     "sessionUpdate": "agent_message_chunk",
@@ -3080,6 +3087,7 @@ pub fn execute_bot_chaos_op(
                 1 => {
                     // Slow upstream cancellation latency (8s < 30s settle budget) under chaos
                     // (uses non-native-steer ACP v1 `"pi"` so cancel settle delay is exercised).
+                    clear_scripted_turns(&acp);
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![
                             json!({
@@ -3121,6 +3129,7 @@ pub fn execute_bot_chaos_op(
                             })
                             .is_ok();
                         if in_prompt {
+                            clear_scripted_turns(&acp);
                             acp.enqueue_turn(SimAcpScriptedTurn {
                                 updates: vec![json!({
                                     "sessionUpdate": "agent_message_chunk",
@@ -3154,6 +3163,7 @@ pub fn execute_bot_chaos_op(
                     // and occasional `FP_ACP_INFLIGHT_PRE_STEER_CHUNK` injection (Bug #1 seam).
                     let mut did_prior_eof = false;
                     if fault_pick % 12 == 7 {
+                        clear_scripted_turns(&acp);
                         acp.enqueue_turn(SimAcpScriptedTurn {
                             updates: vec![json!({
                                 "sessionUpdate": "agent_message_chunk",
@@ -3204,6 +3214,7 @@ pub fn execute_bot_chaos_op(
                     let pre_marker = format!("Chaos agy steer pre {tag}");
                     let steer_marker = format!("Chaos agy native steered {tag}");
                     let inject_inflight = fault_pick % 12 == 6 && tag.is_multiple_of(2);
+                    clear_scripted_turns(&acp);
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![
                             json!({
@@ -3257,6 +3268,7 @@ pub fn execute_bot_chaos_op(
                             let cancels_before = provider_sid
                                 .as_deref()
                                 .map_or(0, |sid| acp.cancel_count_for_session(sid));
+                            clear_scripted_turns(&acp);
                             acp.enqueue_turn(SimAcpScriptedTurn {
                                 updates: vec![json!({
                                     "sessionUpdate": "agent_message_chunk",
@@ -3436,6 +3448,7 @@ pub fn execute_bot_chaos_op(
                     let pre_marker = format!("Chaos codex pre-steer {tag}");
                     let steer_prompt = format!("Chaos codex native steer {tag}");
                     let fallback_marker = format!("Chaos codex reject fallback {tag}");
+                    clear_scripted_turns(&acp);
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![
                             json!({
@@ -3475,6 +3488,7 @@ pub fn execute_bot_chaos_op(
                             .is_ok();
                         if in_prompt {
                             let reject_fp = inject_reject.then(|| {
+                                clear_scripted_turns(&acp);
                                 acp.enqueue_turn(SimAcpScriptedTurn {
                                     updates: vec![json!({
                                         "sessionUpdate": "agent_message_chunk",
@@ -3677,6 +3691,7 @@ pub fn execute_bot_chaos_op(
                     let expected_reply = format!("Pi rich ACP v1 reply ({pi_tag}).");
                     let expected_thought = format!("Pi thinking through {pi_tag}.");
                     let expected_tool_id = format!("pi_acp_v1_tool_{pi_tag}");
+                    clear_scripted_turns(&acp);
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![
                             json!({
@@ -3726,6 +3741,7 @@ pub fn execute_bot_chaos_op(
                                     .find(|(t, _, _, _)| t == &raw_tid)
                                     .map(|(_, pid, _, _)| pid)
                             });
+                            clear_scripted_turns(&acp);
                             acp.enqueue_turn(pi_rich_acp_v1_turn(&pi_tag));
                             if let Ok(r) = world.client_call(
                                 "chat.steer",
@@ -3908,6 +3924,7 @@ pub fn execute_bot_chaos_op(
                         && thread_idle_now
                         && !world.link_has_active_net_fault(PRIMARY_CLIENT, &host)
                     {
+                        clear_scripted_turns(&acp);
                         acp.enqueue_turn(SimAcpScriptedTurn {
                             updates: vec![
                                 json!({
@@ -3988,6 +4005,7 @@ pub fn execute_bot_chaos_op(
                     {
                         return Ok(());
                     }
+                    clear_scripted_turns(&acp);
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![json!({
                             "sessionUpdate": "agent_message_chunk",
@@ -4078,6 +4096,7 @@ pub fn execute_bot_chaos_op(
                     }
                     // Arm BEFORE `chat.send` so fast local/remote turns never race past the check;
                     // disarm immediately if `chat.send` fails or queues offline.
+                    clear_scripted_turns(&acp);
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![json!({
                             "sessionUpdate": "agent_message_chunk",
@@ -4222,6 +4241,7 @@ pub fn execute_bot_chaos_op(
             let worker_name = format!("worker-{tag}");
             let worker_conv = format!("worker-conv-chaos-{tag}");
 
+            clear_scripted_turns(&acp);
             acp.enqueue_turn(SimAcpScriptedTurn {
                 updates: vec![
                     json!({
@@ -4392,6 +4412,7 @@ pub fn execute_bot_chaos_op(
                     let _ = world.advance(std::time::Duration::from_millis(60));
                     let pre_marker = format!("Chaos {kind_label} swarm followup pre ({tag}) ");
                     let steer_marker = format!("Chaos {kind_label} swarm steered reply ({tag}).");
+                    clear_scripted_turns(&acp);
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![
                             json!({
@@ -4428,6 +4449,7 @@ pub fn execute_bot_chaos_op(
                             })
                             .is_ok();
                         if in_prompt {
+                            clear_scripted_turns(&acp);
                             acp.enqueue_turn(SimAcpScriptedTurn {
                                 updates: vec![json!({
                                     "sessionUpdate": "agent_message_chunk",
@@ -4559,6 +4581,7 @@ pub fn execute_bot_chaos_op(
                         }))
                     });
                     let followup_marker = format!("Chaos {kind_label} followup ({tag}).");
+                    clear_scripted_turns(&acp);
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![json!({
                             "sessionUpdate": "agent_message_chunk",

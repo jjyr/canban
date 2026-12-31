@@ -3715,6 +3715,36 @@ impl ChaosRunner<'_> {
         }
     }
 
+    /// Selects the first reachable host/project (starting from `host_idx`) whose live
+    /// `card.list` health probe succeeds, avoiding vacuous skips when an earlier host has
+    /// transient WAN/link contention while another reachable host (e.g. `"local"`) is healthy.
+    fn pick_healthy_storage_fault_host(
+        &self,
+        world: &mut SimWorld,
+        host_idx: usize,
+    ) -> Option<(String, String)> {
+        let len = self.core.host_projects.len();
+        for offset in 0..len {
+            let (h, p) = &self.core.host_projects[(host_idx + offset) % len];
+            let sn = server_key(h);
+            let reachable = world.server(sn).is_some()
+                && (h == "local"
+                    || (!self.faults.partitioned_remotes.contains(h)
+                        && !self.faults.auth.is_host_revoked(h)
+                        && host_is_connected(world, PRIMARY_CLIENT, h)));
+            if !reachable {
+                continue;
+            }
+            if world
+                .client_call("card.list", json!({ "project_id": p, "limit": 1 }), Some(p))
+                .is_ok()
+            {
+                return Some((h.clone(), p.clone()));
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn exec_grey_fault_op(
         &mut self,
@@ -3736,32 +3766,10 @@ impl ChaosRunner<'_> {
                 if world.config.sqlite_synchronous_off {
                     return Ok(());
                 }
-                let picked = (0..self.core.host_projects.len()).find_map(|offset| {
-                    let (h, p) = &self.core.host_projects
-                        [(host_idx + offset) % self.core.host_projects.len()];
-                    let sn = server_key(h);
-                    let reachable = world.server(sn).is_some()
-                        && (h == "local"
-                            || (!self.faults.partitioned_remotes.contains(h)
-                                && !self.faults.auth.is_host_revoked(h)
-                                && host_is_connected(world, PRIMARY_CLIENT, h)));
-                    reachable.then(|| (h.clone(), p.clone()))
-                });
-                let Some((host, pid)) = picked else {
+                let Some((host, pid)) = self.pick_healthy_storage_fault_host(world, host_idx)
+                else {
                     return Ok(());
                 };
-                // Verify the transport path is live right now so `FsyncError` is never armed
-                // on a stale/half-open link and left vacuous.
-                if world
-                    .client_call(
-                        "card.list",
-                        json!({ "project_id": pid, "limit": 1 }),
-                        Some(&pid),
-                    )
-                    .is_err()
-                {
-                    return Ok(());
-                }
                 let srv_name = server_key(&host).to_owned();
                 let Some(faults) = world.storage_faults(&srv_name).map(Arc::clone) else {
                     return Ok(());
@@ -3972,30 +3980,10 @@ impl ChaosRunner<'_> {
             }
 
             GreyFaultKind::StorageReadError => {
-                let picked = (0..self.core.host_projects.len()).find_map(|offset| {
-                    let (h, p) = &self.core.host_projects
-                        [(host_idx + offset) % self.core.host_projects.len()];
-                    let sn = server_key(h);
-                    let reachable = world.server(sn).is_some()
-                        && (h == "local"
-                            || (!self.faults.partitioned_remotes.contains(h)
-                                && !self.faults.auth.is_host_revoked(h)
-                                && host_is_connected(world, PRIMARY_CLIENT, h)));
-                    reachable.then(|| (h.clone(), p.clone()))
-                });
-                let Some((host, pid)) = picked else {
+                let Some((host, pid)) = self.pick_healthy_storage_fault_host(world, host_idx)
+                else {
                     return Ok(());
                 };
-                if world
-                    .client_call(
-                        "card.list",
-                        json!({ "project_id": pid, "limit": 1 }),
-                        Some(&pid),
-                    )
-                    .is_err()
-                {
-                    return Ok(());
-                }
                 let srv_name = server_key(&host).to_owned();
                 let Some(faults) = world.storage_faults(&srv_name).map(Arc::clone) else {
                     return Ok(());
@@ -4104,30 +4092,10 @@ impl ChaosRunner<'_> {
             }
 
             GreyFaultKind::StorageTornWalTail => {
-                let picked = (0..self.core.host_projects.len()).find_map(|offset| {
-                    let (h, p) = &self.core.host_projects
-                        [(host_idx + offset) % self.core.host_projects.len()];
-                    let sn = server_key(h);
-                    let reachable = world.server(sn).is_some()
-                        && (h == "local"
-                            || (!self.faults.partitioned_remotes.contains(h)
-                                && !self.faults.auth.is_host_revoked(h)
-                                && host_is_connected(world, PRIMARY_CLIENT, h)));
-                    reachable.then(|| (h.clone(), p.clone()))
-                });
-                let Some((host, pid)) = picked else {
+                let Some((host, pid)) = self.pick_healthy_storage_fault_host(world, host_idx)
+                else {
                     return Ok(());
                 };
-                if world
-                    .client_call(
-                        "card.list",
-                        json!({ "project_id": pid, "limit": 1 }),
-                        Some(&pid),
-                    )
-                    .is_err()
-                {
-                    return Ok(());
-                }
                 let srv_name = server_key(&host).to_owned();
                 let Some(faults) = world.storage_faults(&srv_name).map(Arc::clone) else {
                     return Ok(());
@@ -4337,30 +4305,10 @@ impl ChaosRunner<'_> {
             }
 
             GreyFaultKind::StorageSilentPageBitFlip => {
-                let picked = (0..self.core.host_projects.len()).find_map(|offset| {
-                    let (h, p) = &self.core.host_projects
-                        [(host_idx + offset) % self.core.host_projects.len()];
-                    let sn = server_key(h);
-                    let reachable = world.server(sn).is_some()
-                        && (h == "local"
-                            || (!self.faults.partitioned_remotes.contains(h)
-                                && !self.faults.auth.is_host_revoked(h)
-                                && host_is_connected(world, PRIMARY_CLIENT, h)));
-                    reachable.then(|| (h.clone(), p.clone()))
-                });
-                let Some((host, pid)) = picked else {
+                let Some((host, pid)) = self.pick_healthy_storage_fault_host(world, host_idx)
+                else {
                     return Ok(());
                 };
-                if world
-                    .client_call(
-                        "card.list",
-                        json!({ "project_id": pid, "limit": 1 }),
-                        Some(&pid),
-                    )
-                    .is_err()
-                {
-                    return Ok(());
-                }
                 let srv_name = server_key(&host).to_owned();
                 let Some(faults) = world.storage_faults(&srv_name).map(Arc::clone) else {
                     return Ok(());
