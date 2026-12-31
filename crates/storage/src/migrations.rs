@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 44;
+pub const CURRENT: u32 = 45;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -193,6 +193,11 @@ const STEPS: &[Migration] = &[
         version: 44,
         up: starter_prompt_snippet_up,
         down: starter_prompt_snippet_down,
+    },
+    Migration {
+        version: 45,
+        up: global_prompt_snippets_sync_up,
+        down: global_prompt_snippets_sync_down,
     },
 ];
 
@@ -1728,6 +1733,35 @@ fn starter_prompt_snippet_down(tx: &Transaction<'_>) -> Result<()> {
     }
     if has_column(tx, "prompt_snippets", "use_count")? {
         tx.execute("ALTER TABLE prompt_snippets DROP COLUMN use_count", [])?;
+    }
+    Ok(())
+}
+
+fn global_prompt_snippets_sync_up(tx: &Transaction<'_>) -> Result<()> {
+    if !has_column(tx, "prompt_snippets", "deleted_at")? {
+        tx.execute(
+            "ALTER TABLE prompt_snippets ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !has_column(tx, "prompt_snippets", "origin_host_id")? {
+        tx.execute(
+            "ALTER TABLE prompt_snippets ADD COLUMN origin_host_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn global_prompt_snippets_sync_down(tx: &Transaction<'_>) -> Result<()> {
+    if has_column(tx, "prompt_snippets", "deleted_at")? {
+        tx.execute("DELETE FROM prompt_snippets WHERE deleted_at > 0", [])?;
+    }
+    if has_column(tx, "prompt_snippets", "origin_host_id")? {
+        tx.execute("ALTER TABLE prompt_snippets DROP COLUMN origin_host_id", [])?;
+    }
+    if has_column(tx, "prompt_snippets", "deleted_at")? {
+        tx.execute("ALTER TABLE prompt_snippets DROP COLUMN deleted_at", [])?;
     }
     Ok(())
 }

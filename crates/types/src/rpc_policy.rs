@@ -121,6 +121,7 @@ impl RpcPolicy {
             "profile.presets" => policy(false, false, true, false, ALLOW),
             "agent.catalog" => policy(true, false, true, false, BLOCK),
             "snippet.list" => policy(true, false, true, true, ALLOW),
+            "snippet.global.sync" => policy(false, false, false, false, BLOCK),
             "autopilot.status" => policy(true, false, true, true, ALLOW),
             "device.list" => policy(false, false, true, false, BLOCK),
             "directory.list" => policy(true, false, false, false, BLOCK),

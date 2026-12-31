@@ -15,6 +15,7 @@ mod push_supervisor;
 mod remote_updater;
 pub mod session;
 mod slot;
+mod snippet_replication;
 pub mod store;
 
 pub use canban_context::FsDurability;

@@ -50,6 +50,11 @@ pub const PROMPT_SNIPPETS_REQUIRED_COVERAGE: &[&str] = &[
     "prompt_snippets.user_prompts_rpc_and_mcp_verified",
     "prompt_snippets.mcp_snippet_tools_verified",
     "prompt_snippets.aggregate_byte_cap_enforced",
+    "prompt_snippets.offline_bidirectional_lww_verified",
+    "prompt_snippets.tombstone_delete_and_starter_non_resurrection_verified",
+    "prompt_snippets.three_host_transitive_sync_verified",
+    "prompt_snippets.noop_fingerprint_zero_records_verified",
+    "prompt_snippets.webui_remote_edit_live_sync_verified",
 ];
 
 fn mcp_tool_req(id: i64, name: &str, arguments: Value) -> JsonRpcRequest {
@@ -125,6 +130,25 @@ fn verify_sqlite_v41_migration() -> Result<()> {
             "v43 downgrade must remove unmodified starter snippet"
         );
         canban_storage::migrations::apply(&mut conn, 44)?;
+        canban_storage::migrations::apply(&mut conn, 45)?;
+        conn.execute(
+            "INSERT INTO prompt_snippets(\
+                id, scope, project_id, title, body, pinned, sort_order, revision, \
+                use_count, last_used_at, created_at, updated_at, deleted_at, origin_host_id\
+             ) VALUES ('snip-tombstone-mig', 'global', NULL, '', '', 0, 0, 2, 0, 0, 10, 10, 20, 'host-a')",
+            [],
+        )?;
+        canban_storage::migrations::apply(&mut conn, 44)?;
+        let tomb_after_down: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM prompt_snippets WHERE id = 'snip-tombstone-mig'",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            tomb_after_down == 0,
+            "v44 downgrade must clean up tombstone rows before dropping deleted_at"
+        );
+        canban_storage::migrations::apply(&mut conn, 45)?;
     }
     Ok(())
 }
@@ -133,7 +157,7 @@ pub fn run(seed: u64) -> Result<u64> {
     verify_sqlite_v41_migration()?;
 
     let mut cfg = SimWorldConfig::desktop_default(seed, "prompt_snippets");
-    cfg.remote_hosts = vec!["remote-a".to_owned()];
+    cfg.remote_hosts = vec!["remote-a".to_owned(), "remote-b".to_owned()];
 
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();
@@ -362,8 +386,10 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         let routed_global_snip: PromptSnippet =
             serde_json::from_value(routed_global["snippet"].clone())?;
+        world.advance(std::time::Duration::from_millis(800))?;
         let local_after_global = world.server("local").context("local")?.snapshot()?;
         let remote_after_global = world.server("remote-a").context("remote-a")?.snapshot()?;
+        let merged_after_global = world.client_merged_snapshot_exec()?;
         ensure!(
             local_after_global
                 .prompt_snippets
@@ -372,11 +398,20 @@ pub fn run(seed: u64) -> Result<u64> {
             "global snippet created while viewing remote project must route to local host"
         );
         ensure!(
-            !remote_after_global
+            remote_after_global
                 .prompt_snippets
                 .iter()
-                .any(|s| s.title == "Global From Remote View"),
-            "global snippet must not leak onto remote host"
+                .any(|s| s.id == routed_global_snip.id && s.title == "Global From Remote View"),
+            "global snippet must replicate bidirectionally to connected remote host"
+        );
+        let merged_global_count = merged_after_global
+            .prompt_snippets
+            .iter()
+            .filter(|s| s.id == routed_global_snip.id)
+            .count();
+        ensure!(
+            merged_global_count == 1,
+            "Desktop merged snapshot must show exactly 1 copy of replicated global snippet (got {merged_global_count})"
         );
 
         let routed_remote_proj = world.client_call(
@@ -1033,6 +1068,374 @@ pub fn run(seed: u64) -> Result<u64> {
             "Snapshot JSON size ({snap_json_bytes}B) must remain well under 512 KiB"
         );
         world.hit("prompt_snippets.aggregate_byte_cap_enforced");
+
+        // 10. Clean up filler snippets so subsequent bidirectional sync scenarios operate within
+        //     comfortable quota headroom, then verify all Task #228 cross-host sync invariants.
+        let local_fillers: Vec<String> = world
+            .server("local")
+            .context("local")?
+            .snapshot()?
+            .prompt_snippets
+            .into_iter()
+            .filter(|s| s.title.starts_with("Bulk Cap ") || s.body.len() >= 1_000)
+            .map(|s| s.id)
+            .collect();
+        for fid in local_fillers {
+            world.client_call("snippet.delete", json!({ "id": fid }), None)?;
+        }
+        world.advance(std::time::Duration::from_millis(1200))?;
+
+        // 10a. Fingerprint match no-op check (0 records transferred when fingerprints match).
+        let converged_local = world.server("local").context("local")?.snapshot()?;
+        let converged_remote_a = world.server("remote-a").context("remote-a")?.snapshot()?;
+        let converged_fp = converged_local
+            .global_snippets_fingerprint
+            .clone()
+            .context("local global_snippets_fingerprint")?;
+        ensure!(
+            converged_remote_a.global_snippets_fingerprint.as_deref()
+                == Some(converged_fp.as_str()),
+            "remote-a must match local global_snippets_fingerprint before no-op check"
+        );
+        let noop_resp = world.server("remote-a").context("remote-a")?.call(
+            "snippet.global.sync",
+            json!({ "fingerprint": converged_fp }),
+        )?;
+        ensure!(
+            noop_resp["matched"].as_bool() == Some(true) && noop_resp.get("records").is_none(),
+            "matching fingerprint must short-circuit with matched=true and 0 records: {noop_resp}"
+        );
+        world.hit("prompt_snippets.noop_fingerprint_zero_records_verified");
+
+        // 10b. Offline bidirectional LWW + monotone use_count + offline local visibility:
+        //      Partition `ui-client` <-> `remote-a`, concurrently create distinct global snippets
+        //      and edit the SAME shared global snippet on both hosts, then heal and verify LWW
+        //      convergence.
+        let shared_snip: PromptSnippet = serde_json::from_value(
+            world.client_call(
+                "snippet.create",
+                json!({
+                    "scope": "global",
+                    "title": "Shared LWW Base",
+                    "body": "Initial shared body.",
+                    "pinned": false,
+                }),
+                None,
+            )?["snippet"]
+                .clone(),
+        )?;
+        world.advance(std::time::Duration::from_millis(1000))?;
+        ensure!(
+            world
+                .server("remote-a")
+                .context("remote-a")?
+                .snapshot()?
+                .prompt_snippets
+                .iter()
+                .any(|s| s.id == shared_snip.id),
+            "shared_snip must replicate to remote-a before partition"
+        );
+
+        world.partition("ui-client", "remote-a");
+        world.advance(std::time::Duration::from_millis(600))?;
+
+        // Local offline writes (earlier timestamp t1).
+        let local_offline_only: PromptSnippet = serde_json::from_value(
+            world.client_call(
+                "snippet.create",
+                json!({
+                    "scope": "global",
+                    "title": "Local Offline Global",
+                    "body": "Created on local while remote-a partitioned.",
+                    "pinned": false,
+                }),
+                None,
+            )?["snippet"]
+                .clone(),
+        )?;
+        world.client_call(
+            "snippet.update",
+            json!({
+                "id": shared_snip.id,
+                "title": "Shared LWW Local Older",
+                "body": "Local offline edit (older).",
+            }),
+            None,
+        )?;
+        world.client_call("snippet.record_use", json!({ "id": shared_snip.id }), None)?;
+        world.client_call("snippet.record_use", json!({ "id": shared_snip.id }), None)?;
+        world.client_call("snippet.record_use", json!({ "id": shared_snip.id }), None)?;
+
+        // Offline visibility check: local Global snippets remain 100% visible in Desktop merged
+        // snapshot while remote-a is partitioned.
+        let offline_merged = world.client_merged_snapshot_exec()?;
+        ensure!(
+            offline_merged
+                .prompt_snippets
+                .iter()
+                .any(|s| s.id == local_offline_only.id)
+                && offline_merged
+                    .prompt_snippets
+                    .iter()
+                    .any(|s| s.id == shared_snip.id),
+            "local global snippets must remain visible while remote-a is offline"
+        );
+
+        // Advance clock so remote-a's concurrent edit has a strictly newer timestamp t2 > t1.
+        world.advance(std::time::Duration::from_millis(2000))?;
+
+        let remote_offline_only: PromptSnippet = serde_json::from_value(
+            world.server("remote-a").context("remote-a")?.call(
+                "snippet.create",
+                json!({
+                    "scope": "global",
+                    "title": "Remote Offline Global",
+                    "body": "Created on remote-a while partitioned.",
+                    "pinned": true,
+                }),
+            )?["snippet"]
+                .clone(),
+        )?;
+        world.server("remote-a").context("remote-a")?.call(
+            "snippet.update",
+            json!({
+                "id": shared_snip.id,
+                "title": "Shared LWW Remote Newer",
+                "body": "Remote offline edit wins LWW.",
+            }),
+        )?;
+        world
+            .server("remote-a")
+            .context("remote-a")?
+            .call("snippet.record_use", json!({ "id": shared_snip.id }))?;
+
+        // Heal partition and quiesce: both hosts must converge bidirectionally.
+        world.repair("ui-client", "remote-a");
+        world.heal_and_quiesce(8_000)?;
+        world.advance(std::time::Duration::from_millis(1200))?;
+
+        let post_lww_local = world.server("local").context("local")?.snapshot()?;
+        let post_lww_remote_a = world.server("remote-a").context("remote-a")?.snapshot()?;
+        ensure!(
+            post_lww_local.global_snippets_fingerprint
+                == post_lww_remote_a.global_snippets_fingerprint,
+            "local and remote-a fingerprints must match after offline LWW heal"
+        );
+        for (label, snap) in [("local", &post_lww_local), ("remote-a", &post_lww_remote_a)] {
+            ensure!(
+                snap.prompt_snippets
+                    .iter()
+                    .any(|s| s.id == local_offline_only.id),
+                "{label} missing local_offline_only after bidirectional sync"
+            );
+            ensure!(
+                snap.prompt_snippets
+                    .iter()
+                    .any(|s| s.id == remote_offline_only.id && s.pinned),
+                "{label} missing remote_offline_only after bidirectional sync"
+            );
+            let merged_shared = snap
+                .prompt_snippets
+                .iter()
+                .find(|s| s.id == shared_snip.id)
+                .with_context(|| format!("{label} missing shared_snip"))?;
+            ensure!(
+                merged_shared.title == "Shared LWW Remote Newer"
+                    && merged_shared.body == "Remote offline edit wins LWW."
+                    && merged_shared.use_count == 3,
+                "{label} shared_snip LWW + monotone max(use_count) mismatch: {merged_shared:?}"
+            );
+        }
+        world.hit("prompt_snippets.offline_bidirectional_lww_verified");
+
+        // 10c. 3-host transitive sync (`remote-a <-> local (Hub) <-> remote-b`):
+        //      Verify `remote_offline_only` (originated on remote-a) already propagated through
+        //      local Hub to remote-b, AND a new global snippet created directly on remote-b
+        //      propagates transitively to local and remote-a.
+        let remote_b_pre = world.server("remote-b").context("remote-b")?.snapshot()?;
+        ensure!(
+            remote_b_pre
+                .prompt_snippets
+                .iter()
+                .any(|s| s.id == remote_offline_only.id),
+            "remote-a snippet must transitively replicate through local Hub to remote-b"
+        );
+        let remote_b_origin: PromptSnippet = serde_json::from_value(
+            world.server("remote-b").context("remote-b")?.call(
+                "snippet.create",
+                json!({
+                    "scope": "global",
+                    "title": "Transitive From Remote B",
+                    "body": "Propagates B -> Hub -> A.",
+                    "pinned": false,
+                }),
+            )?["snippet"]
+                .clone(),
+        )?;
+        world.advance(std::time::Duration::from_millis(1600))?;
+        for host_label in ["local", "remote-a", "remote-b"] {
+            let snap = world.server(host_label).context(host_label)?.snapshot()?;
+            ensure!(
+                snap.prompt_snippets
+                    .iter()
+                    .any(|s| s.id == remote_b_origin.id && s.title == "Transitive From Remote B"),
+                "{host_label} missing 3-host transitive global snippet"
+            );
+        }
+        let fp_local = world
+            .server("local")
+            .context("local")?
+            .snapshot()?
+            .global_snippets_fingerprint;
+        let fp_a = world
+            .server("remote-a")
+            .context("remote-a")?
+            .snapshot()?
+            .global_snippets_fingerprint;
+        let fp_b = world
+            .server("remote-b")
+            .context("remote-b")?
+            .snapshot()?
+            .global_snippets_fingerprint;
+        ensure!(
+            fp_local.is_some() && fp_local == fp_a && fp_a == fp_b,
+            "all 3 hosts must converge to identical fingerprint: local={fp_local:?} a={fp_a:?} b={fp_b:?}"
+        );
+        world.hit("prompt_snippets.three_host_transitive_sync_verified");
+
+        // 10d. Mobile/WebUI direct edit on remote-a -> Desktop detects fingerprint push live.
+        let mut remote_webui = WebUiSimSession::new(world, "remote-a", seed ^ 0x5120, 50, 50)?;
+        remote_webui.pump_until(world, 5_000, true, |sess, _| {
+            Ok(!sess.has_in_flight_or_pending())
+        })?;
+        let created_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<PromptSnippet>));
+        {
+            let slot = std::sync::Arc::clone(&created_slot);
+            remote_webui.act(move |ui, _| {
+                canban_ui::snippets::create_snippet(
+                    ui,
+                    PromptSnippetScope::Global,
+                    None,
+                    "Mobile WebUI Global".into(),
+                    "Created via Mobile WebUI connected directly to remote-a.".into(),
+                    false,
+                    move |res| {
+                        if let Ok(s) = res {
+                            *slot.lock().unwrap() = Some(s);
+                        }
+                    },
+                );
+            })?;
+        }
+        remote_webui.pump_until(world, 5_000, true, |sess, _| {
+            Ok(!sess.has_in_flight_or_pending() && created_slot.lock().unwrap().is_some())
+        })?;
+        let webui_created = created_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .context("Mobile WebUI snippet.create on remote-a did not complete")?;
+        {
+            let upd_id = webui_created.id.clone();
+            let upd_rev = webui_created.revision;
+            remote_webui.act(move |ui, _| {
+                canban_ui::snippets::update_snippet(
+                    ui,
+                    canban_ui::snippets::SnippetUpdateRequest {
+                        id: upd_id,
+                        scope: PromptSnippetScope::Global,
+                        project_id: None,
+                        title: "Mobile WebUI Global Live".into(),
+                        body: "Updated via Mobile WebUI connected directly to remote-a.".into(),
+                        pinned: false,
+                        expected_revision: upd_rev,
+                    },
+                    |_| {},
+                );
+            })?;
+        }
+        remote_webui.pump_until(world, 5_000, true, |sess, _| {
+            Ok(!sess.has_in_flight_or_pending())
+        })?;
+        world.advance(std::time::Duration::from_millis(1600))?;
+        let local_after_webui = world.server("local").context("local")?.snapshot()?;
+        let remote_b_after_webui = world.server("remote-b").context("remote-b")?.snapshot()?;
+        let merged_after_webui = world.client_merged_snapshot_exec()?;
+        ensure!(
+            local_after_webui
+                .prompt_snippets
+                .iter()
+                .any(|s| s.id == webui_created.id && s.title == "Mobile WebUI Global Live")
+                && remote_b_after_webui
+                    .prompt_snippets
+                    .iter()
+                    .any(|s| s.id == webui_created.id && s.title == "Mobile WebUI Global Live")
+                && merged_after_webui
+                    .prompt_snippets
+                    .iter()
+                    .filter(|s| s.id == webui_created.id)
+                    .count()
+                    == 1,
+            "Mobile/WebUI direct remote edit must propagate live to Desktop and remote-b with zero duplicates"
+        );
+        world.hit("prompt_snippets.webui_remote_edit_live_sync_verified");
+
+        // 10e. Cross-host delete + Starter snippet (`Recommend snippets`) tombstone propagation
+        //      and non-resurrection across reboots & reconnects.
+        world.client_call(
+            "snippet.delete",
+            json!({ "id": STARTER_MINE_HISTORY_SNIPPET_ID }),
+            None,
+        )?;
+        world
+            .server("remote-a")
+            .context("remote-a")?
+            .call("snippet.delete", json!({ "id": local_offline_only.id }))?;
+        world.advance(std::time::Duration::from_millis(1600))?;
+
+        for host_label in ["local", "remote-a", "remote-b"] {
+            let snap = world.server(host_label).context(host_label)?.snapshot()?;
+            ensure!(
+                !snap
+                    .prompt_snippets
+                    .iter()
+                    .any(|s| s.id == STARTER_MINE_HISTORY_SNIPPET_ID
+                        || s.id == local_offline_only.id),
+                "{host_label} must not show tombstoned starter or deleted global snippet"
+            );
+            let list_resp = world
+                .server(host_label)
+                .context(host_label)?
+                .call("snippet.list", json!({}))?;
+            let list_snips: Vec<PromptSnippet> =
+                serde_json::from_value(list_resp["snippets"].clone())?;
+            ensure!(
+                !list_snips
+                    .iter()
+                    .any(|s| s.id == STARTER_MINE_HISTORY_SNIPPET_ID
+                        || s.id == local_offline_only.id),
+                "{host_label} snippet.list must never leak tombstones"
+            );
+        }
+
+        // Reboot remote-a and remote-b, reconnect, and verify deleted starter & global snippet
+        // NEVER resurrect.
+        world.reboot_host("remote-a", Default::default())?;
+        world.reboot_host("remote-b", Default::default())?;
+        world.heal_and_quiesce(8_000)?;
+        world.advance(std::time::Duration::from_millis(1200))?;
+        for host_label in ["local", "remote-a", "remote-b"] {
+            let snap = world.server(host_label).context(host_label)?.snapshot()?;
+            ensure!(
+                !snap
+                    .prompt_snippets
+                    .iter()
+                    .any(|s| s.id == STARTER_MINE_HISTORY_SNIPPET_ID
+                        || s.id == local_offline_only.id),
+                "{host_label} resurrected deleted starter/global snippet after reboot + reconnect"
+            );
+        }
+        world.hit("prompt_snippets.tombstone_delete_and_starter_non_resurrection_verified");
 
         world.advance(std::time::Duration::from_millis(800))?;
         let _ = world.sample_remote_transport_wire_stats();

@@ -16,6 +16,7 @@ use crate::{
         OutboxStepCommit, RefreshedErrorState, RemoteHostSlot, StateUpdate, WakeFlags, WakeTicket,
         count_active_agents, extract_state_hash, parse_refreshed_snapshot,
     },
+    snippet_replication::GlobalSnippetReplicator,
     store::{
         CredentialHostStore, CredentialStore, HostStore, load_or_create_client_keypair_with_store,
         outbox_path,
@@ -157,21 +158,22 @@ pub struct MultiHostClient {
     host_store: Arc<dyn HostStore>,
     connector: Arc<dyn HostConnector>,
     capabilities: ClientCapabilities,
-    local_host: Option<Arc<dyn LocalHostDriver>>,
+    pub(crate) local_host: Option<Arc<dyn LocalHostDriver>>,
     local_preferences: Option<ClientPreferencesStore>,
     local_summary_counts: Mutex<Option<(usize, usize, u64)>>,
     env_replicator: GlobalEnvReplicator,
+    pub(crate) snippet_replicator: GlobalSnippetReplicator,
     min_api_version: Option<u32>,
     clock: Arc<dyn Clock>,
     id_gen: Arc<dyn IdGen>,
     fs_durability: FsDurability,
     failpoints: RwLock<Option<Arc<Failpoints>>>,
-    hosts: RwLock<BTreeMap<String, RemoteHostSlot>>,
+    pub(crate) hosts: RwLock<BTreeMap<String, RemoteHostSlot>>,
     entity_ownership: EntityOwnershipIndex,
     events: broadcast::Sender<ClientEvent>,
     local_wake_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
-    runtime_handle: tokio::runtime::Handle,
+    pub(crate) runtime_handle: tokio::runtime::Handle,
     owned_runtime: Option<tokio::runtime::Runtime>,
     self_weak: OnceLock<Weak<Self>>,
 }
@@ -767,6 +769,7 @@ impl MultiHostClient {
             local_preferences,
             local_summary_counts: Mutex::new(None),
             env_replicator: GlobalEnvReplicator::new(global_env_provider),
+            snippet_replicator: GlobalSnippetReplicator::new(),
             min_api_version,
             clock,
             id_gen,
@@ -1035,6 +1038,35 @@ impl MultiHostClient {
             !host_id.is_empty() && host_id != "local",
             "client entity_hosts invariant violated: replace_host_entity_owners called with invalid remote host_id '{host_id}'"
         );
+        if self.local_host.is_some() {
+            // On Desktop, `"local"` owns all Global prompt snippets (replicated bidirectionally
+            // via `GlobalSnippetReplicator`); never let remote snapshots claim Global snippet IDs.
+            let remote_global_snippet_ids: std::collections::BTreeSet<String> = {
+                let guard = self.hosts.read().unwrap();
+                guard
+                    .get(host_id)
+                    .map(|slot| {
+                        slot.cache
+                            .snapshot()
+                            .prompt_snippets
+                            .iter()
+                            .filter(|ps| ps.scope == canban_types::PromptSnippetScope::Global)
+                            .map(|ps| ps.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            if !remote_global_snippet_ids.is_empty() {
+                let filtered: BTreeMap<String, String> = snap_entities
+                    .iter()
+                    .filter(|(k, _)| !remote_global_snippet_ids.contains(*k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                self.entity_ownership
+                    .replace_host_owners(host_id, &filtered);
+                return;
+            }
+        }
         self.entity_ownership
             .replace_host_owners(host_id, snap_entities);
     }
@@ -1983,6 +2015,7 @@ impl MultiHostClient {
             slot
         };
         drop(removed);
+        self.snippet_replicator.remove_host(host_id);
         self.host_store.delete_credentials(host_id);
         let _ = std::fs::remove_file(crate::store::cache_path(&self.config.data_dir, host_id));
         let _ = std::fs::remove_file(outbox_path(&self.config.data_dir, host_id));
@@ -2510,6 +2543,20 @@ impl MultiHostClient {
             {
                 self.entity_ownership
                     .record_acknowledged(id.to_owned(), "local");
+            }
+            if method == "snippet.create"
+                && let Some(id) = res["snippet"]["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+            {
+                self.entity_ownership
+                    .record_acknowledged(id.to_owned(), "local");
+            }
+            if matches!(
+                method,
+                "snippet.create" | "snippet.update" | "snippet.delete" | "snippet.record_use"
+            ) {
+                self.trigger_global_snippet_sync(None, false);
             }
             return Ok(res);
         }
@@ -3841,6 +3888,19 @@ impl MultiHostClient {
         self.env_replicator.summary(&self.hosts)
     }
 
+    /// Triggers fingerprint-gated bidirectional Global Prompt Snippet sync for `target_host_id`
+    /// (or all connected enabled remote hosts when `None`).
+    pub(crate) fn trigger_global_snippet_sync(
+        &self,
+        target_host_id: Option<&str>,
+        reset_host_state: bool,
+    ) {
+        if let Some(this) = self.upgrade_self() {
+            self.snippet_replicator
+                .trigger(&this, target_host_id, None, reset_host_state);
+        }
+    }
+
     /// Triggers `update.daemon` on a remote host (even when held in `ApiMismatch`), transitions
     /// the host through `Updating`, and waits within a bounded window for the restarted daemon to
     /// recover to `Connected`.
@@ -3917,6 +3977,7 @@ impl MultiHostClient {
                 let _ = this.drain_outbox_async(&hid).await;
             });
         }
+        self.trigger_global_snippet_sync(Some(host_id), true);
         true
     }
 
@@ -4175,6 +4236,7 @@ impl MultiHostClient {
                 card_id: None,
             },
         );
+        self.trigger_global_snippet_sync(Some(host_id), true);
         Ok((transport, conn_gen))
     }
 
@@ -4268,6 +4330,9 @@ impl MultiHostClient {
         } else {
             false
         };
+        if emitted {
+            self.trigger_global_snippet_sync(Some(host_id), false);
+        }
         Ok((emitted, outcome.needs_resync))
     }
 

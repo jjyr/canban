@@ -1864,6 +1864,7 @@ impl Db<'_> {
                 MAX_PROMPT_SNIPPETS,
                 MAX_PROMPT_SNIPPETS_TOTAL_BYTES,
             )?,
+            global_snippets_fingerprint: Some(self.global_snippets_fingerprint()?),
             queued_workflows,
             manual_workflows,
             project_autopilots: self.list_project_autopilots()?,

@@ -413,6 +413,7 @@ pub(crate) async fn local_push_supervisor(
                         card_id: None,
                     },
                 );
+                rc.trigger_global_snippet_sync(None, false);
             } else {
                 return;
             }
@@ -442,6 +443,9 @@ pub(crate) async fn local_push_supervisor(
                         last = marker;
                     }
                     rc.emit_host("local", AppEvent::Changed { topic, card_id });
+                    if matches!(topic, "application" | "resync") {
+                        rc.trigger_global_snippet_sync(None, false);
+                    }
                 }
                 Ok(Some(PushFrame::UpdateChanged(state))) => {
                     rc.emit(ClientEvent::UpdateChanged {

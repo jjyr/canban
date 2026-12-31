@@ -108,7 +108,68 @@ pub(super) fn check_client_server_convergence_cached(
                     local_env
                 );
             }
+
+            if has_local
+                && client_host_id != "local"
+                && let Some(local_snap) = cache.server("local-server")
+            {
+                assert_cross_host_global_snippets_converged(
+                    &client_name,
+                    client_host_id,
+                    local_snap,
+                    srv_snap,
+                )?;
+            }
         }
+    }
+    Ok(())
+}
+
+fn assert_cross_host_global_snippets_converged(
+    client_name: &str,
+    remote_host_id: &str,
+    local_snap: &Snapshot,
+    remote_snap: &Snapshot,
+) -> Result<()> {
+    ensure!(
+        local_snap.global_snippets_fingerprint.is_some()
+            && local_snap.global_snippets_fingerprint == remote_snap.global_snippets_fingerprint,
+        "[{client_name}][{remote_host_id}] global_snippets_fingerprint diverged at quiescence: local={:?} remote={:?}",
+        local_snap.global_snippets_fingerprint,
+        remote_snap.global_snippets_fingerprint,
+    );
+    let local_globals: BTreeMap<&str, &canban_types::PromptSnippet> = local_snap
+        .prompt_snippets
+        .iter()
+        .filter(|s| s.scope == canban_types::PromptSnippetScope::Global)
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    let remote_globals: BTreeMap<&str, &canban_types::PromptSnippet> = remote_snap
+        .prompt_snippets
+        .iter()
+        .filter(|s| s.scope == canban_types::PromptSnippetScope::Global)
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    let local_ids: BTreeSet<&str> = local_globals.keys().copied().collect();
+    let remote_ids: BTreeSet<&str> = remote_globals.keys().copied().collect();
+    ensure!(
+        local_ids == remote_ids,
+        "[{client_name}][{remote_host_id}] live Global prompt_snippets set diverged at quiescence (missing_on_remote={:?}, extra_on_remote={:?})",
+        local_ids.difference(&remote_ids).collect::<Vec<_>>(),
+        remote_ids.difference(&local_ids).collect::<Vec<_>>(),
+    );
+    for (id, ls) in &local_globals {
+        let rs = remote_globals[id];
+        ensure!(
+            ls.title == rs.title
+                && ls.body == rs.body
+                && ls.pinned == rs.pinned
+                && ls.sort_order == rs.sort_order
+                && ls.revision == rs.revision
+                && ls.use_count == rs.use_count
+                && ls.last_used_at == rs.last_used_at,
+            "[{client_name}][{remote_host_id}] Global prompt_snippet '{id}' diverged at quiescence: local={ls:?} remote={rs:?}"
+        );
     }
     Ok(())
 }
@@ -285,13 +346,46 @@ fn assert_prompt_snippets_parity(
     client_snap: &Snapshot,
     is_multihost_merged: bool,
 ) -> Result<()> {
+    let has_local_merged =
+        is_multihost_merged && client_snap.client.host_summaries.contains_key("local");
+    let merged_global_ids_on_other_hosts: BTreeSet<String> =
+        if is_multihost_merged && !has_local_merged {
+            client_snap
+                .prompt_snippets
+                .iter()
+                .filter(|s| {
+                    s.scope == canban_types::PromptSnippetScope::Global
+                        && !entity_belongs_to_host(client_snap, &s.id, host_id)
+                })
+                .map(|s| strip_host_prefix(&s.id))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
     let srv_snippets: BTreeMap<String, &canban_types::PromptSnippet> = server_snap
         .prompt_snippets
         .iter()
         .filter(|s| {
-            !(is_multihost_merged
+            // Desktop merged snapshots own all Global snippets under `"local"` (replicated
+            // bidirectionally via `GlobalSnippetReplicator`); remote hosts contribute only
+            // Project-scoped snippets to the merged view.
+            if has_local_merged
                 && host_id != "local"
-                && s.id == canban_types::STARTER_MINE_HISTORY_SNIPPET_ID)
+                && s.scope == canban_types::PromptSnippetScope::Global
+            {
+                return false;
+            }
+            // Pure-remote multi-host merged snapshots deduplicate Global snippets across remote
+            // hosts (first host wins); skip here only when another remote host already owns that
+            // Global snippet ID in `client_snap`.
+            if is_multihost_merged
+                && !has_local_merged
+                && s.scope == canban_types::PromptSnippetScope::Global
+                && merged_global_ids_on_other_hosts.contains(&strip_host_prefix(&s.id))
+            {
+                return false;
+            }
+            true
         })
         .map(|s| (strip_host_prefix(&s.id), s))
         .collect();
@@ -300,11 +394,30 @@ fn assert_prompt_snippets_parity(
         if !entity_belongs_to_host(client_snap, &s.id, host_id) {
             continue;
         }
+        if has_local_merged && host_id != "local" {
+            ensure!(
+                s.scope == canban_types::PromptSnippetScope::Project,
+                "[{ctx}] REMOTE HOST '{host_id}' MUST NOT CONTRIBUTE GLOBAL SNIPPET '{}' TO DESKTOP MERGED SNAPSHOT",
+                s.id
+            );
+        }
         let raw_id = strip_host_prefix(&s.id);
         ensure!(
             cli_snippets.insert(raw_id.clone(), s).is_none(),
             "[{ctx}] DUPLICATE PROMPT_SNIPPET ID: '{raw_id}'"
         );
+    }
+    if has_local_merged && host_id == "local" {
+        let mut seen_globals = BTreeSet::new();
+        for s in &client_snap.prompt_snippets {
+            if s.scope == canban_types::PromptSnippetScope::Global {
+                let raw_id = strip_host_prefix(&s.id);
+                ensure!(
+                    seen_globals.insert(raw_id.clone()),
+                    "[{ctx}] DUPLICATE GLOBAL PROMPT_SNIPPET '{raw_id}' IN DESKTOP MERGED SNAPSHOT"
+                );
+            }
+        }
     }
     let srv_ids: BTreeSet<&str> = srv_snippets.keys().map(String::as_str).collect();
     let cli_ids: BTreeSet<&str> = cli_snippets.keys().map(String::as_str).collect();

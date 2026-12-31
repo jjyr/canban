@@ -3037,6 +3037,25 @@ impl<'a> ChaosRunner<'a> {
                         world.hit("chaos.snippet.delete");
                     }
                 }
+                if *kind % 5 == 1
+                    && use_global
+                    && host != "local"
+                    && let Some(remote_srv) = world.server(&host)
+                    && remote_srv
+                        .call(
+                            "snippet.create",
+                            json!({
+                                "scope": "global",
+                                "title": format!("Chaos Remote Global {tag}"),
+                                "body": format!("remote-global-body-{seed}-{tag}"),
+                                "pinned": false,
+                                "request_key": format!("chaos-remote-global-{seed}-{tag}"),
+                            }),
+                        )
+                        .is_ok()
+                {
+                    world.hit("chaos.snippet.remote_global_edit");
+                }
                 if *kind % 5 == 0
                     && let Some(prompts_val) = self.check_chaos_err(
                         world.client_call(

@@ -1400,10 +1400,30 @@ impl Snapshot {
             |cp| &mut cp.id,
             |cp| channel_account_map.remap(&mut cp.account_id),
         );
+        let has_local_host = self.client.host_summaries.contains_key("local");
+        let existing_global_ids: std::collections::BTreeSet<String> = if has_local_host {
+            std::collections::BTreeSet::new()
+        } else {
+            self.prompt_snippets
+                .iter()
+                .filter(|ps| ps.scope == PromptSnippetScope::Global)
+                .map(|ps| ps.id.clone())
+                .collect()
+        };
         let remote_snippets: Vec<_> = remote
             .prompt_snippets
             .into_iter()
-            .filter(|ps| ps.id != crate::STARTER_MINE_HISTORY_SNIPPET_ID)
+            .filter(|ps| {
+                if has_local_host {
+                    // Desktop replicates Global snippets bidirectionally into `"local"`, so remote
+                    // hosts contribute only their Project-scoped snippets to the merged view.
+                    ps.scope == PromptSnippetScope::Project
+                } else {
+                    // Pure-remote clients (Mobile) keep Project snippets and deduplicate Global
+                    // snippets across connected remote hosts.
+                    ps.scope == PromptSnippetScope::Project || !existing_global_ids.contains(&ps.id)
+                }
+            })
             .collect();
         ctx.merge_entities(
             &mut self.prompt_snippets,

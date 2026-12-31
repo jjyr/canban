@@ -187,8 +187,17 @@ impl EntityOwnershipIndex {
                     _ => "local".into(),
                 };
             }
-            if matches!(method, "snippet.create" | "snippet.list")
-                && params["scope"].as_str().map(str::trim) == Some("global")
+            if method == "snippet.create"
+                && params["scope"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("global")
+                    == "global"
+            {
+                return "local".into();
+            }
+            if method == "snippet.list" && params["scope"].as_str().map(str::trim) == Some("global")
             {
                 return "local".into();
             }
@@ -287,7 +296,9 @@ impl EntityOwnershipIndex {
             }
             for slot in guard.values() {
                 let in_outbox = slot.sync.has_entity_in_outbox(candidate);
-                if in_outbox || snapshot_contains_entity(slot.cache.snapshot(), candidate) {
+                if in_outbox
+                    || snapshot_contains_entity(slot.cache.snapshot(), candidate, has_local_host)
+                {
                     return slot.saved.id.clone();
                 }
             }
@@ -301,7 +312,8 @@ impl EntityOwnershipIndex {
             }
             for slot in guard.values() {
                 let snap = slot.cache.snapshot();
-                if snap.projects.iter().any(|p| p.id == pid) || snapshot_contains_entity(snap, pid)
+                if snap.projects.iter().any(|p| p.id == pid)
+                    || snapshot_contains_entity(snap, pid, has_local_host)
                 {
                     return slot.saved.id.clone();
                 }
@@ -438,7 +450,15 @@ fn entity_id_candidates<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
     out
 }
 
-fn snapshot_contains_entity(snap: &Snapshot, id: &str) -> bool {
+fn snapshot_contains_entity(snap: &Snapshot, id: &str, exclude_global_snippets: bool) -> bool {
+    let is_excluded_global_snippet = exclude_global_snippets
+        && snap
+            .prompt_snippets
+            .iter()
+            .any(|s| s.id == id && s.scope == canban_types::PromptSnippetScope::Global);
+    if is_excluded_global_snippet {
+        return false;
+    }
     snap.client.entity_hosts.contains_key(id)
         || snap.projects.iter().any(|p| p.id == id)
         || snap.cards.iter().any(|c| c.id == id)

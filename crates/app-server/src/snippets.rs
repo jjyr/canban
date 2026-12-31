@@ -1,6 +1,9 @@
 use crate::AppServer;
-use anyhow::{Result, bail, ensure};
-use canban_storage::snippets::{MAX_PROMPT_SNIPPETS_TOTAL_BYTES, prompt_snippet_bytes};
+use anyhow::{Context, Result, bail, ensure};
+use canban_storage::snippets::{
+    GlobalSnippetSyncRecord, MAX_GLOBAL_SNIPPET_SYNC_RECORDS, MAX_PROMPT_SNIPPETS_TOTAL_BYTES,
+    prompt_snippet_bytes,
+};
 use canban_types::{
     MAX_PROMPT_SNIPPET_BODY_CHARS, MAX_PROMPT_SNIPPET_TITLE_CHARS, MAX_PROMPT_SNIPPETS, Project,
     PromptSnippet, PromptSnippetScope,
@@ -35,6 +38,7 @@ impl AppServer {
             "snippet.update" => self.snippet_update_rpc(p),
             "snippet.record_use" => self.snippet_record_use_rpc(p),
             "snippet.delete" => self.snippet_delete_rpc(p),
+            "snippet.global.sync" => self.snippet_global_sync_rpc(p),
             other => bail!("unknown snippet method '{other}'"),
         }
     }
@@ -127,7 +131,7 @@ impl AppServer {
                 created_at: now,
                 updated_at: now,
             };
-            db.insert_prompt_snippet(&snippet)?;
+            db.insert_prompt_snippet(&snippet, self.server_id())?;
             Ok(json!({
                 "snippet": snippet,
                 "revision": snippet.revision,
@@ -172,6 +176,11 @@ impl AppServer {
             if let Some(scope_raw) = p["scope"].as_str() {
                 let new_scope = PromptSnippetScope::parse(scope_raw)
                     .ok_or_else(|| anyhow::anyhow!("invalid snippet scope '{scope_raw}'"))?;
+                ensure!(
+                    !(snippet.scope == PromptSnippetScope::Global
+                        && new_scope == PromptSnippetScope::Project),
+                    "cannot demote a synced global snippet to project scope in place; delete and recreate as project-scoped"
+                );
                 snippet.scope = new_scope;
             }
             if p.get("project_id").is_some() {
@@ -201,8 +210,8 @@ impl AppServer {
                 "prompt snippets total size ({next_bytes} bytes) exceeds limit ({MAX_PROMPT_SNIPPETS_TOTAL_BYTES} bytes)"
             );
             snippet.revision = snippet.revision.saturating_add(1);
-            snippet.updated_at = now;
-            db.update_prompt_snippet(&snippet)?;
+            snippet.updated_at = now.max(snippet.updated_at.saturating_add(1));
+            db.update_prompt_snippet(&snippet, self.server_id())?;
             Ok(json!({
                 "snippet": snippet,
                 "revision": snippet.revision,
@@ -240,18 +249,100 @@ impl AppServer {
             .ok_or_else(|| anyhow::anyhow!("snippet id is required"))?
             .to_owned();
 
+        let now = self.now_ms();
+        let origin_host_id = self.server_id().to_owned();
+
         self.mutate("snippet.delete", &p, |db| {
             let existing = db.get_prompt_snippet(&id)?;
             let next_rev = existing
                 .as_ref()
                 .map(|s| s.revision.saturating_add(1))
                 .unwrap_or(1);
-            let deleted = db.delete_prompt_snippet(&id)?;
+            let deleted = db.delete_prompt_snippet(&id, now, &origin_host_id)?;
             Ok(json!({
                 "id": id,
                 "deleted": deleted,
                 "revision": next_rev,
             }))
         })
+    }
+
+    fn snippet_global_sync_rpc(&self, p: Value) -> Result<Value> {
+        let caller_fp = p["fingerprint"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        // Fast path: when the caller's fingerprint matches our current global snippet state,
+        // return `{ matched: true }` with 0 record bytes and no write transaction.
+        let local_fp = {
+            let store = self.store.lock().unwrap();
+            store.db().global_snippets_fingerprint()?
+        };
+        if caller_fp.as_deref() == Some(local_fp.as_str()) {
+            return Ok(json!({
+                "matched": true,
+                "fingerprint": local_fp,
+            }));
+        }
+
+        // Probe-only request (no `records` field): return current server records so caller can merge.
+        let Some(raw_records) = p.get("records").filter(|v| !v.is_null()) else {
+            let (fingerprint, records) = {
+                let store = self.store.lock().unwrap();
+                let db = store.db();
+                let records = db.list_global_snippet_sync_records()?;
+                let fingerprint =
+                    canban_storage::snippets::global_snippets_fingerprint_from_records(&records);
+                (fingerprint, records)
+            };
+            return Ok(json!({
+                "matched": false,
+                "applied": 0,
+                "fingerprint": fingerprint,
+                "records": records,
+            }));
+        };
+
+        let incoming_raw: Vec<GlobalSnippetSyncRecord> =
+            serde_json::from_value(raw_records.clone())
+                .context("Invalid global snippet sync records payload")?;
+        ensure!(
+            incoming_raw.len() <= MAX_GLOBAL_SNIPPET_SYNC_RECORDS,
+            "global snippet sync payload exceeds maximum {MAX_GLOBAL_SNIPPET_SYNC_RECORDS} records"
+        );
+        let mut incoming = Vec::with_capacity(incoming_raw.len());
+        for rec in incoming_raw {
+            incoming.push(rec.validate_and_normalize()?);
+        }
+
+        let outcome = self.store.lock().unwrap().write(|db| {
+            // Re-check fingerprint inside the write transaction in case a concurrent write
+            // just converged to the caller's fingerprint.
+            let current_fp = db.global_snippets_fingerprint()?;
+            if caller_fp.as_deref() == Some(current_fp.as_str()) {
+                return Ok(None);
+            }
+            db.merge_global_prompt_snippets(&incoming).map(Some)
+        })?;
+
+        let Some(outcome) = outcome else {
+            return Ok(json!({
+                "matched": true,
+                "fingerprint": caller_fp.unwrap_or(local_fp),
+            }));
+        };
+
+        if outcome.applied > 0 {
+            self.emit("application", None);
+        }
+
+        Ok(json!({
+            "matched": false,
+            "applied": outcome.applied,
+            "fingerprint": outcome.fingerprint,
+            "records": outcome.records,
+        }))
     }
 }

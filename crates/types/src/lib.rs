@@ -2048,6 +2048,10 @@ pub struct Snapshot {
     /// Bounded user-defined transparent plain-text Prompt Snippets (Global and Project scoped).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_snippets: Vec<PromptSnippet>,
+    /// Deterministic SHA-256 hex digest of this host's Global prompt snippets (live + tombstones)
+    /// used by `GlobalSnippetReplicator` to short-circuit no-op syncs and detect remote edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_snippets_fingerprint: Option<String>,
     /// Bounded persisted manual workflows queued to run after an active turn completes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_workflows: Vec<QueuedWorkflowTrigger>,
@@ -2108,6 +2112,7 @@ impl Snapshot {
         self.github_sync.clear();
         self.global_env.clear();
         self.scoped_env.clear();
+        self.global_snippets_fingerprint = None;
     }
 
     pub fn reclaim_status_for(&self, terminal_id: &str) -> Option<&TerminalReclaimStatus> {
