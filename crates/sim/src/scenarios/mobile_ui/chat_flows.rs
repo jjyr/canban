@@ -2750,6 +2750,830 @@ pub(super) fn verify_mobile_chat_ux_regressions(
         );
     }
 
+    verify_mobile_reopen_truncated_incremental_catchup(now_ms, base_snapshot)?;
+    verify_mobile_reopen_wake_transport_fault_no_stale_poison(now_ms, base_snapshot)?;
+    verify_mobile_foreground_cooldown_resync_and_gap_backfill(now_ms, base_snapshot)?;
+
+    Ok(())
+}
+
+/// Regression A (`mobile_ui.reopen_truncated_incremental_catchup`):
+/// Previous turn `seq = 2` is `> 200 KiB` (terminal), server has `seq = 3, 4`; mount Mobile
+/// thread with cached `[1, 2]` and `256 KiB` byte-bounded `chat.messages.list` -> assert Mobile
+/// catches up to `seq = 4` without `chat.send`.
+fn verify_mobile_reopen_truncated_incremental_catchup(
+    now_ms: u64,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    type TruncRpcReq = (&'static str, Value, oneshot::Sender<Result<Value>>);
+    type TruncAct = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+    #[derive(Default)]
+    struct TruncDriverState {
+        next: Option<TruncAct>,
+        requests: VecDeque<TruncRpcReq>,
+        sent_methods: Vec<&'static str>,
+    }
+    type TruncDriver = SimPropHandle<TruncDriverState>;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct TruncProbeProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        cached: Prop<Value>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        thread_id: Prop<String>,
+        #[prop(default)]
+        driver: Prop<TruncDriver>,
+    }
+
+    #[component]
+    fn TruncProbe(props: TruncProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let tid = props.thread_id.get_untracked();
+        let ui = Ui::with_clock(move || now_ms);
+        let state = MobileState::new();
+        let req_driver = driver.clone();
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(2026),
+            move |method, params, _project| {
+                let (tx, rx) = oneshot::channel();
+                let mut st = req_driver.lock();
+                st.sent_methods.push(method);
+                st.requests.push_back((method, params, tx));
+                async move { rx.await? }
+            },
+        );
+        let snapshot: Snapshot =
+            serde_json::from_value(props.snapshot.get_untracked()).expect("trunc snap");
+        let cached_msgs: Vec<ChatMessage> =
+            serde_json::from_value(props.cached.get_untracked()).expect("trunc cached");
+        let hw = cached_msgs.iter().map(|m| m.sequence).max().unwrap_or(0);
+        let hosts = snapshot.client.host_summaries.values().cloned().collect();
+        batch(move || {
+            ui.narrow.set(true);
+            ui.runtime_clock.set(now_ms);
+            ui.apply_hosts(hosts);
+            ui.snapshot.set(snapshot);
+            ui.snapshot_ready.set(true);
+            let mut runtimes = AcpRuntimesState::fallback_preview();
+            runtimes.loaded = true;
+            ui.chats.acp_runtimes.set(runtimes);
+            ui.chats.threads.update(|map| {
+                map.insert(
+                    tid,
+                    ThreadMessagesState {
+                        messages: cached_msgs,
+                        loading: false,
+                        initialized: true,
+                        highwater_sequence: hw,
+                        has_more_before: false,
+                        loading_older: false,
+                        history_expanded: false,
+                        error: String::new(),
+                    },
+                );
+            });
+        });
+        view()
+            .size_full()
+            .child(
+                view()
+                    .absolute()
+                    .label("__trunc_act")
+                    .on_press(move |_: &()| {
+                        let action = driver.lock().next.take().expect("queued trunc action");
+                        action(ui, state);
+                    }),
+            )
+            .child(mobile::screen(ui, state))
+    }
+
+    let thread_id = base_snapshot
+        .chat_threads
+        .iter()
+        .find(|t| canban_types::unqualified_entity_id(&t.id) == MAIN_THREAD_ID)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned());
+
+    let mut snap = base_snapshot.clone();
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.last_sequence = 4;
+        t.active_acp_state = None;
+    }
+
+    let make_msg = |seq: u64, sender_kind: ChatSenderKind, text: String| ChatMessage {
+        id: format!("mob-trunc-msg-{seq}"),
+        thread_id: thread_id.clone(),
+        sequence: seq,
+        client_request_key: None,
+        sender_kind,
+        sender_id: if sender_kind == ChatSenderKind::User {
+            "user".to_owned()
+        } else {
+            MAIN_BOT_ID.to_owned()
+        },
+        profile_id: None,
+        external_sender: None,
+        parts: vec![ChatContentPart::Text { text }],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms + seq * 100,
+        updated_at: now_ms + seq * 100,
+    };
+
+    // seq=2 is > 200 KiB (terminal); seq=3 + seq=4 also exceed 256 KiB together so both
+    // terminal `after_sequence` and `truncated_by_bytes` continuation are exercised!
+    let msg1 = make_msg(1, ChatSenderKind::User, "Turn 1 prompt".to_owned());
+    let msg2 = make_msg(2, ChatSenderKind::Bot, "A".repeat(220_000));
+    let msg3 = make_msg(
+        3,
+        ChatSenderKind::User,
+        format!("{} Turn 2 prompt after background", "B".repeat(160_000)),
+    );
+    let msg4 = make_msg(
+        4,
+        ChatSenderKind::Bot,
+        format!("{} Turn 2 reply after background", "C".repeat(160_000)),
+    );
+    let server_msgs = [msg1.clone(), msg2.clone(), msg3, msg4];
+    let cached_msgs = vec![msg1, msg2];
+
+    let driver = TruncDriver::default();
+    let snap_val = serde_json::to_value(&snap)?;
+    let cached_val = serde_json::to_value(&cached_msgs)?;
+    let driver_prop = driver.clone();
+    let tid_prop = thread_id.clone();
+    let (mut core, mut mounted, clock) = MountedProbeSession::mount_standard(
+        390.,
+        844.,
+        now_ms,
+        &Root::new::<TruncProbe>(move || TruncProbeProps {
+            snapshot: snap_val.clone().into(),
+            cached: cached_val.clone().into(),
+            now_ms: now_ms.into(),
+            thread_id: tid_prop.clone().into(),
+            driver: driver_prop.clone().into(),
+        }),
+    )
+    .into_parts();
+    let _clock = clock.enter();
+
+    let tid_push = thread_id.clone();
+    driver.lock().next.replace(Box::new(move |_, st| {
+        st.push_chat(tid_push);
+    }));
+    mounted.press(&mut core, &clock, "__trunc_act")?;
+
+    // Byte-bounded `chat.messages.list` server mirroring `storage::list_chat_messages_page_bounded`.
+    for _ in 0..8 {
+        let mut progressed = false;
+        loop {
+            let req = driver.lock().requests.pop_front();
+            let Some((method, params, tx)) = req else {
+                break;
+            };
+            progressed = true;
+            ensure!(
+                method != "chat.send",
+                "reopen_truncated_incremental_catchup must not call chat.send"
+            );
+            let resp = match method {
+                "chat.messages.list" => {
+                    let after_seq = params.get("after_sequence").and_then(Value::as_u64);
+                    let limit = params
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(canban_ui::web_sync::WEB_CHAT_INITIAL_PAGE_LIMIT)
+                        as usize;
+                    let max_bytes = params
+                        .get("max_bytes")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize);
+                    let candidates: Vec<&ChatMessage> = if let Some(after) = after_seq {
+                        server_msgs
+                            .iter()
+                            .filter(|m| m.sequence > after)
+                            .take(limit)
+                            .collect()
+                    } else {
+                        let start = server_msgs.len().saturating_sub(limit);
+                        server_msgs[start..].iter().collect()
+                    };
+                    let mut page = Vec::new();
+                    let mut acc_bytes = 0usize;
+                    let mut truncated = false;
+                    for m in candidates {
+                        let sz = serde_json::to_vec(m).map(|b| b.len()).unwrap_or(0);
+                        if let Some(cap) = max_bytes
+                            && !page.is_empty()
+                            && acc_bytes.saturating_add(sz) > cap
+                        {
+                            truncated = true;
+                            break;
+                        }
+                        acc_bytes = acc_bytes.saturating_add(sz);
+                        page.push(m.clone());
+                    }
+                    json!({
+                        "thread": { "id": thread_id, "last_sequence": 4 },
+                        "messages": page,
+                        "has_more_before": false,
+                        "truncated_by_bytes": truncated,
+                    })
+                }
+                "acp.runtimes.list" => json!({ "default_acp_agent": "codex", "runtimes": [] }),
+                _ => json!({ "ok": true }),
+            };
+            let _ = tx.send(Ok(resp));
+        }
+        mounted.pump(&mut core, &clock);
+        if !progressed {
+            break;
+        }
+    }
+
+    let hw_cell = Arc::new(Mutex::new((0u64, Vec::<u64>::new())));
+    let hw_cell_cb = Arc::clone(&hw_cell);
+    let tid_chk = thread_id.clone();
+    driver.lock().next.replace(Box::new(move |ui, _| {
+        ui.chats.threads.with_untracked(|map| {
+            if let Some(st) = map.get(&tid_chk) {
+                let seqs: Vec<u64> = st.messages.iter().map(|m| m.sequence).collect();
+                *hw_cell_cb.lock().unwrap() = (st.highwater_sequence, seqs);
+            }
+        });
+    }));
+    mounted.press(&mut core, &clock, "__trunc_act")?;
+    let (final_hw, final_seqs) = hw_cell.lock().unwrap().clone();
+    ensure!(
+        final_hw == 4 && final_seqs == vec![1, 2, 3, 4],
+        "mobile_ui.reopen_truncated_incremental_catchup failed: expected highwater=4 and seqs=[1,2,3,4], got highwater={final_hw} seqs={final_seqs:?}"
+    );
+    ensure!(
+        mounted.contains_text("Turn 2 reply after background"),
+        "mobile_ui.reopen_truncated_incremental_catchup must render seq=4 reply without chat.send"
+    );
+    record_coverage_hit("mobile_ui.reopen_truncated_incremental_catchup");
+    Ok(())
+}
+
+/// Regression B (`mobile_ui.reopen_wake_transport_fault_no_stale_poison`):
+/// First `chat.messages.list` hits a transient transport fault (or empty cached page) while
+/// `ReadCache` has Turn 1 -> assert `highwater_sequence` is NOT poisoned to `summary.last_sequence`
+/// and recovery fetches Turn 2 without `chat.send`.
+fn verify_mobile_reopen_wake_transport_fault_no_stale_poison(
+    now_ms: u64,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    type WakeRpcReq = (&'static str, Value, oneshot::Sender<Result<Value>>);
+    type WakeAct = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+    #[derive(Default)]
+    struct WakeDriverState {
+        next: Option<WakeAct>,
+        requests: VecDeque<WakeRpcReq>,
+    }
+    type WakeDriver = SimPropHandle<WakeDriverState>;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct WakeProbeProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        driver: Prop<WakeDriver>,
+    }
+
+    #[component]
+    fn WakeProbe(props: WakeProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let ui = Ui::with_clock(move || now_ms);
+        let state = MobileState::new();
+        let req_driver = driver.clone();
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(2026),
+            move |method, params, _project| {
+                let (tx, rx) = oneshot::channel();
+                req_driver.lock().requests.push_back((method, params, tx));
+                async move { rx.await? }
+            },
+        );
+        let snapshot: Snapshot =
+            serde_json::from_value(props.snapshot.get_untracked()).expect("wake snap");
+        let hosts = snapshot.client.host_summaries.values().cloned().collect();
+        batch(move || {
+            ui.narrow.set(true);
+            ui.runtime_clock.set(now_ms);
+            ui.apply_hosts(hosts);
+            ui.snapshot.set(snapshot);
+            ui.snapshot_ready.set(true);
+            let mut runtimes = AcpRuntimesState::fallback_preview();
+            runtimes.loaded = true;
+            ui.chats.acp_runtimes.set(runtimes);
+        });
+        view()
+            .size_full()
+            .child(
+                view()
+                    .absolute()
+                    .label("__wake_act")
+                    .on_press(move |_: &()| {
+                        let action = driver.lock().next.take().expect("queued wake action");
+                        action(ui, state);
+                    }),
+            )
+            .child(mobile::screen(ui, state))
+    }
+
+    let thread_id = base_snapshot
+        .chat_threads
+        .iter()
+        .find(|t| canban_types::unqualified_entity_id(&t.id) == MAIN_THREAD_ID)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned());
+
+    let mut snap = base_snapshot.clone();
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.last_sequence = 4;
+        t.active_acp_state = None;
+    }
+
+    let make_msg = |seq: u64, sender_kind: ChatSenderKind, text: &str| ChatMessage {
+        id: format!("mob-wake-msg-{seq}"),
+        thread_id: thread_id.clone(),
+        sequence: seq,
+        client_request_key: None,
+        sender_kind,
+        sender_id: if sender_kind == ChatSenderKind::User {
+            "user".to_owned()
+        } else {
+            MAIN_BOT_ID.to_owned()
+        },
+        profile_id: None,
+        external_sender: None,
+        parts: vec![ChatContentPart::Text {
+            text: text.to_owned(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms + seq * 100,
+        updated_at: now_ms + seq * 100,
+    };
+
+    let t1_msgs = vec![
+        make_msg(1, ChatSenderKind::User, "Wake test Turn 1 prompt"),
+        make_msg(2, ChatSenderKind::Bot, "Wake test Turn 1 reply"),
+    ];
+    let all_msgs = vec![
+        t1_msgs[0].clone(),
+        t1_msgs[1].clone(),
+        make_msg(3, ChatSenderKind::User, "Wake test Turn 2 prompt"),
+        make_msg(4, ChatSenderKind::Bot, "Wake test Turn 2 reply recovered"),
+    ];
+
+    let driver = WakeDriver::default();
+    let snap_val = serde_json::to_value(&snap)?;
+    let driver_prop = driver.clone();
+    let (mut core, mut mounted, clock) = MountedProbeSession::mount_standard(
+        390.,
+        844.,
+        now_ms,
+        &Root::new::<WakeProbe>(move || WakeProbeProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+            driver: driver_prop.clone().into(),
+        }),
+    )
+    .into_parts();
+    let _clock = clock.enter();
+
+    let inspect_hw =
+        |core: &mut Core<ApproxTextEngine>, mounted: &mut Mounted| -> Result<(u64, Vec<u64>)> {
+            let cell = Arc::new(Mutex::new((0u64, Vec::<u64>::new())));
+            let cell_cb = Arc::clone(&cell);
+            let tid_q = thread_id.clone();
+            driver.lock().next.replace(Box::new(move |ui, _| {
+                ui.chats.threads.with_untracked(|map| {
+                    if let Some(st) = map.get(&tid_q) {
+                        *cell_cb.lock().unwrap() = (
+                            st.highwater_sequence,
+                            st.messages.iter().map(|m| m.sequence).collect(),
+                        );
+                    }
+                });
+            }));
+            mounted.press(core, &clock, "__wake_act")?;
+            let out = cell.lock().unwrap().clone();
+            Ok(out)
+        };
+
+    // Sub-case 1: Empty cached page response on first open must NOT poison `highwater_sequence` to 4.
+    let tid_push1 = thread_id.clone();
+    driver.lock().next.replace(Box::new(move |_, st| {
+        st.push_chat(tid_push1);
+    }));
+    mounted.press(&mut core, &clock, "__wake_act")?;
+    while let Some((method, _params, tx)) = driver.lock().requests.pop_front() {
+        let resp = match method {
+            "chat.messages.list" => Ok(json!({
+                "messages": [],
+                "has_more_before": false,
+                "truncated_by_bytes": false,
+            })),
+            "acp.runtimes.list" => Ok(json!({ "default_acp_agent": "codex", "runtimes": [] })),
+            _ => Ok(json!({ "ok": true })),
+        };
+        let _ = tx.send(resp);
+    }
+    mounted.pump(&mut core, &clock);
+    let (hw_after_empty, seqs_after_empty) = inspect_hw(&mut core, &mut mounted)?;
+    ensure!(
+        hw_after_empty == 0 && seqs_after_empty.is_empty(),
+        "empty chat.messages.list response poisoned highwater_sequence to {hw_after_empty} (expected 0)"
+    );
+
+    // Pop and reopen WITHOUT `chat.send` -> must fetch Turn 1 + Turn 2 cleanly.
+    let tid_reopen1 = thread_id.clone();
+    driver.lock().next.replace(Box::new(move |_, st| {
+        st.pop();
+        st.push_chat(tid_reopen1);
+    }));
+    mounted.press(&mut core, &clock, "__wake_act")?;
+    let mut fetched_after_empty = false;
+    while let Some((method, _params, tx)) = driver.lock().requests.pop_front() {
+        ensure!(
+            method != "chat.send",
+            "wake recovery must not require chat.send"
+        );
+        let resp = match method {
+            "chat.messages.list" => {
+                fetched_after_empty = true;
+                Ok(json!({
+                    "thread": { "id": thread_id, "last_sequence": 4 },
+                    "messages": all_msgs,
+                    "has_more_before": false,
+                    "truncated_by_bytes": false,
+                }))
+            }
+            "acp.runtimes.list" => Ok(json!({ "default_acp_agent": "codex", "runtimes": [] })),
+            _ => Ok(json!({ "ok": true })),
+        };
+        let _ = tx.send(resp);
+    }
+    mounted.pump(&mut core, &clock);
+    let (hw_recovered1, seqs_recovered1) = inspect_hw(&mut core, &mut mounted)?;
+    ensure!(
+        fetched_after_empty && hw_recovered1 == 4 && seqs_recovered1 == vec![1, 2, 3, 4],
+        "reopening after empty page failed to recover Turn 2: fetched={fetched_after_empty} hw={hw_recovered1} seqs={seqs_recovered1:?}"
+    );
+
+    // Sub-case 2: Transient transport fault while `ReadCache` has Turn 1 (`[1, 2]`, `highwater = 2`)
+    // -> must preserve Turn 1 without poisoning `highwater_sequence`, then recover Turn 2 on reconnect
+    // WITHOUT calling `chat.send`.
+    let tid_seed = thread_id.clone();
+    let t1_seed = t1_msgs.clone();
+    driver.lock().next.replace(Box::new(move |ui, st| {
+        st.pop();
+        ui.chats.threads.update(|map| {
+            map.insert(
+                tid_seed.clone(),
+                ThreadMessagesState {
+                    messages: t1_seed,
+                    loading: false,
+                    initialized: true,
+                    highwater_sequence: 2,
+                    has_more_before: false,
+                    loading_older: false,
+                    history_expanded: false,
+                    error: String::new(),
+                },
+            );
+        });
+        st.push_chat(tid_seed);
+    }));
+    mounted.press(&mut core, &clock, "__wake_act")?;
+    while let Some((method, _params, tx)) = driver.lock().requests.pop_front() {
+        let resp = match method {
+            "chat.messages.list" => Err(anyhow::anyhow!("TypeError: Load failed")),
+            "acp.runtimes.list" => Ok(json!({ "default_acp_agent": "codex", "runtimes": [] })),
+            _ => Ok(json!({ "ok": true })),
+        };
+        let _ = tx.send(resp);
+    }
+    mounted.pump(&mut core, &clock);
+    let (hw_after_fault, seqs_after_fault) = inspect_hw(&mut core, &mut mounted)?;
+    ensure!(
+        hw_after_fault == 2 && seqs_after_fault == vec![1, 2],
+        "wake transport fault corrupted cached Turn 1 state: hw={hw_after_fault} seqs={seqs_after_fault:?}"
+    );
+    ensure!(
+        mounted.contains_text("Wake test Turn 1 reply"),
+        "cached Turn 1 must remain visible during wake transport fault"
+    );
+
+    // Trigger reconnect recovery WITHOUT `chat.send`.
+    driver.lock().next.replace(Box::new(|ui, _| {
+        ui.reconnect_epoch.update(|e| *e = e.wrapping_add(1));
+    }));
+    mounted.press(&mut core, &clock, "__wake_act")?;
+    let mut fetched_on_recovery = false;
+    while let Some((method, _params, tx)) = driver.lock().requests.pop_front() {
+        ensure!(
+            method != "chat.send",
+            "wake transport fault recovery must not require chat.send"
+        );
+        let resp = match method {
+            "chat.messages.list" => {
+                fetched_on_recovery = true;
+                Ok(json!({
+                    "thread": { "id": thread_id, "last_sequence": 4 },
+                    "messages": all_msgs,
+                    "has_more_before": false,
+                    "truncated_by_bytes": false,
+                }))
+            }
+            "acp.runtimes.list" => Ok(json!({ "default_acp_agent": "codex", "runtimes": [] })),
+            _ => Ok(json!({ "ok": true })),
+        };
+        let _ = tx.send(resp);
+    }
+    mounted.pump(&mut core, &clock);
+    let (hw_final, seqs_final) = inspect_hw(&mut core, &mut mounted)?;
+    ensure!(
+        fetched_on_recovery
+            && hw_final == 4
+            && seqs_final == vec![1, 2, 3, 4]
+            && mounted.contains_text("Wake test Turn 2 reply recovered"),
+        "wake transport fault recovery failed to hydrate Turn 2: fetched={fetched_on_recovery} hw={hw_final} seqs={seqs_final:?}"
+    );
+    record_coverage_hit("mobile_ui.reopen_wake_transport_fault_no_stale_poison");
+    record_coverage_hit("mobile_ui.wake_transport_fault_recovers_without_send");
+    Ok(())
+}
+
+/// Regression C (`mobile_ui.foreground_cooldown_resync_and_gap_backfill`):
+/// 1. `WsConnectionMachine::on_foreground()` within 2s cooldown still triggers `WsAction::Resync`
+///    upon `on_ws_frame_activity`.
+/// 2. A gapped `FullMessage` `ChatDelta` (`seq = 5` after `highwater = 2`) on an open mobile
+///    thread triggers `force_reload_tick` and backfills `seq = 3, 4` without `chat.send`.
+fn verify_mobile_foreground_cooldown_resync_and_gap_backfill(
+    now_ms: u64,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    use canban_types::ChatDeltaPatch;
+    use canban_ui::{
+        backend::BackendEvent,
+        web_engine::{WsAction, WsConnectionMachine},
+    };
+
+    // Part 1: `on_foreground()` within 2s cooldown still triggers `WsAction::Resync`.
+    let mut ws = WsConnectionMachine::new();
+    ws.set_authenticated(true);
+    let _ = ws.connect();
+    let sock_gen = ws.active_socket_gen();
+    let _ = ws.on_ws_open(sock_gen, now_ms);
+    ws.mark_resynced(now_ms);
+    let fg_acts = ws.on_foreground(now_ms + 500);
+    ensure!(
+        fg_acts
+            .iter()
+            .any(|a| matches!(a, WsAction::SendPing { socket_gen } if *socket_gen == sock_gen)),
+        "on_foreground while connected must arm ping probe: {fg_acts:?}"
+    );
+    let pong_acts = ws.on_ws_frame_activity(sock_gen, now_ms + 550);
+    ensure!(
+        pong_acts.contains(&WsAction::Resync),
+        "on_foreground() within 2s cooldown must still emit WsAction::Resync on pong/frame activity, got {pong_acts:?}"
+    );
+
+    // Part 2: Gapped `FullMessage` `ChatDelta` (`seq = 5` after `highwater = 2`) on an open
+    // mobile thread triggers `force_reload_tick` and backfills `seq = 3, 4` without `chat.send`.
+    type GapRpcReq = (&'static str, Value, oneshot::Sender<Result<Value>>);
+    type GapAct = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+    #[derive(Default)]
+    struct GapDriverState {
+        next: Option<GapAct>,
+        requests: VecDeque<GapRpcReq>,
+    }
+    type GapDriver = SimPropHandle<GapDriverState>;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct GapProbeProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        initial_msgs: Prop<Value>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        thread_id: Prop<String>,
+        #[prop(default)]
+        driver: Prop<GapDriver>,
+    }
+
+    #[component]
+    fn GapProbe(props: GapProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let tid = props.thread_id.get_untracked();
+        let ui = Ui::with_clock(move || now_ms);
+        let state = MobileState::new();
+        let req_driver = driver.clone();
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(2026),
+            move |method, params, _project| {
+                let (tx, rx) = oneshot::channel();
+                req_driver.lock().requests.push_back((method, params, tx));
+                async move { rx.await? }
+            },
+        );
+        let snapshot: Snapshot =
+            serde_json::from_value(props.snapshot.get_untracked()).expect("gap snap");
+        let initial_msgs: Vec<ChatMessage> =
+            serde_json::from_value(props.initial_msgs.get_untracked()).expect("gap initial");
+        let hw = initial_msgs.iter().map(|m| m.sequence).max().unwrap_or(0);
+        let hosts = snapshot.client.host_summaries.values().cloned().collect();
+        batch(move || {
+            ui.narrow.set(true);
+            ui.runtime_clock.set(now_ms);
+            ui.apply_hosts(hosts);
+            ui.snapshot.set(snapshot);
+            ui.snapshot_ready.set(true);
+            let mut runtimes = AcpRuntimesState::fallback_preview();
+            runtimes.loaded = true;
+            ui.chats.acp_runtimes.set(runtimes);
+            ui.chats.threads.update(|map| {
+                map.insert(
+                    tid.clone(),
+                    ThreadMessagesState {
+                        messages: initial_msgs,
+                        loading: false,
+                        initialized: true,
+                        highwater_sequence: hw,
+                        has_more_before: false,
+                        loading_older: false,
+                        history_expanded: false,
+                        error: String::new(),
+                    },
+                );
+            });
+            state.push_chat(tid);
+        });
+        view()
+            .size_full()
+            .child(
+                view()
+                    .absolute()
+                    .label("__gap_act")
+                    .on_press(move |_: &()| {
+                        let action = driver.lock().next.take().expect("queued gap action");
+                        action(ui, state);
+                    }),
+            )
+            .child(mobile::screen(ui, state))
+    }
+
+    let thread_id = base_snapshot
+        .chat_threads
+        .iter()
+        .find(|t| canban_types::unqualified_entity_id(&t.id) == MAIN_THREAD_ID)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned());
+    let host_id = base_snapshot
+        .client
+        .host_summaries
+        .keys()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| "local".to_owned());
+
+    let mut snap = base_snapshot.clone();
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.last_sequence = 2;
+        t.active_acp_state = None;
+    }
+
+    let make_msg = |seq: u64, sender_kind: ChatSenderKind, text: &str| ChatMessage {
+        id: format!("mob-gap-msg-{seq}"),
+        thread_id: thread_id.clone(),
+        sequence: seq,
+        client_request_key: None,
+        sender_kind,
+        sender_id: if sender_kind == ChatSenderKind::User {
+            "user".to_owned()
+        } else {
+            MAIN_BOT_ID.to_owned()
+        },
+        profile_id: None,
+        external_sender: None,
+        parts: vec![ChatContentPart::Text {
+            text: text.to_owned(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms + seq * 100,
+        updated_at: now_ms + seq * 100,
+    };
+
+    let m1 = make_msg(1, ChatSenderKind::User, "Gap baseline user seq 1");
+    let m2 = make_msg(2, ChatSenderKind::Bot, "Gap baseline bot seq 2");
+    let m3 = make_msg(3, ChatSenderKind::User, "Backfilled gap user seq 3");
+    let m4 = make_msg(4, ChatSenderKind::Bot, "Backfilled gap bot seq 4");
+    let m5 = make_msg(5, ChatSenderKind::Bot, "Gapped delta msg seq 5");
+    let server_all = vec![m1.clone(), m2.clone(), m3, m4, m5.clone()];
+
+    let driver = GapDriver::default();
+    let snap_val = serde_json::to_value(&snap)?;
+    let init_val = serde_json::to_value(vec![m1, m2])?;
+    let driver_prop = driver.clone();
+    let tid_prop = thread_id.clone();
+    let (mut core, mut mounted, clock) = MountedProbeSession::mount_standard(
+        390.,
+        844.,
+        now_ms,
+        &Root::new::<GapProbe>(move || GapProbeProps {
+            snapshot: snap_val.clone().into(),
+            initial_msgs: init_val.clone().into(),
+            now_ms: now_ms.into(),
+            thread_id: tid_prop.clone().into(),
+            driver: driver_prop.clone().into(),
+        }),
+    )
+    .into_parts();
+    let _clock = clock.enter();
+
+    // Drain any initial mount RPCs (`acp.runtimes.list` / `chat.mark_read`).
+    while let Some((method, _params, tx)) = driver.lock().requests.pop_front() {
+        let resp = match method {
+            "acp.runtimes.list" => json!({ "default_acp_agent": "codex", "runtimes": [] }),
+            _ => json!({ "ok": true }),
+        };
+        let _ = tx.send(Ok(resp));
+    }
+    mounted.pump(&mut core, &clock);
+
+    // Deliver gapped `FullMessage` `ChatDelta` (`seq = 5` after `highwater = 2`) WITHOUT
+    // calling `chat.send` and WITHOUT bumping `summary.last_sequence`.
+    let gap_ev = BackendEvent::ChatDelta {
+        host_id,
+        thread_id: thread_id.clone(),
+        patch: Some(serde_json::to_value(ChatDeltaPatch::FullMessage {
+            message: m5,
+        })?),
+        message: None,
+    };
+    driver.lock().next.replace(Box::new(move |ui, _| {
+        canban_ui::handle_backend_events(ui, vec![gap_ev]);
+    }));
+    mounted.press(&mut core, &clock, "__gap_act")?;
+
+    let mut backfilled_via_list = false;
+    for _ in 0..4 {
+        let mut progressed = false;
+        while let Some((method, _params, tx)) = driver.lock().requests.pop_front() {
+            progressed = true;
+            ensure!(
+                method != "chat.send",
+                "gapped ChatDelta backfill must not require chat.send"
+            );
+            let resp = match method {
+                "chat.messages.list" => {
+                    backfilled_via_list = true;
+                    json!({
+                        "thread": { "id": thread_id, "last_sequence": 5 },
+                        "messages": server_all,
+                        "has_more_before": false,
+                        "truncated_by_bytes": false,
+                    })
+                }
+                "acp.runtimes.list" => json!({ "default_acp_agent": "codex", "runtimes": [] }),
+                _ => json!({ "ok": true }),
+            };
+            let _ = tx.send(Ok(resp));
+        }
+        mounted.pump(&mut core, &clock);
+        if !progressed {
+            break;
+        }
+    }
+
+    ensure!(
+        backfilled_via_list
+            && mounted.contains_text("Backfilled gap user seq 3")
+            && mounted.contains_text("Backfilled gap bot seq 4")
+            && mounted.contains_text("Gapped delta msg seq 5"),
+        "gapped FullMessage ChatDelta (seq=5 after highwater=2) failed to trigger force_reload_tick and backfill seq=3,4 (backfilled_via_list={backfilled_via_list})"
+    );
+    record_coverage_hit("mobile_ui.foreground_cooldown_resync_and_gap_backfill");
+    record_coverage_hit("mobile_ui.full_message_gap_backfill");
     Ok(())
 }
 

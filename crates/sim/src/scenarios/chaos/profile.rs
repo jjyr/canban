@@ -1453,13 +1453,35 @@ pub enum ChaosOp {
 /// Deterministic materialized operation for the full-stack WebUI participant in Chaos DST.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WebChaosOp {
-    SwitchProject { project_pick: usize },
-    ThemeConfigure { theme_idx: usize },
-    SendChat { fault_kind: u8, tag: u32 },
-    WsFlapAndStaleClose { zombie_ping: bool },
-    StorageQuotaAndReload { tag: u32 },
-    SessionRevokeAndRepair { use_ws_4401: bool, tag: u32 },
-    SessionSwitchPair { tag: u32 },
+    SwitchProject {
+        project_pick: usize,
+    },
+    ThemeConfigure {
+        theme_idx: usize,
+    },
+    SendChat {
+        fault_kind: u8,
+        tag: u32,
+    },
+    WsFlapAndStaleClose {
+        zombie_ping: bool,
+    },
+    StorageQuotaAndReload {
+        tag: u32,
+    },
+    SessionRevokeAndRepair {
+        use_ws_4401: bool,
+        tag: u32,
+    },
+    SessionSwitchPair {
+        tag: u32,
+    },
+    MobileBackgroundAndReopenThread {
+        large_prev_turn: bool,
+        wake_transport_fault: bool,
+        foreground_in_cooldown: bool,
+        tag: u32,
+    },
 }
 
 /// Result of deterministic shrinking for a failing Chaos seed.
@@ -2084,8 +2106,8 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
         });
         let reply = ui_prng.chance(Ratio::percent(25)).then_some(tag);
         let web = web_prng
-            .chance(Ratio::percent(22))
-            .then(|| match web_prng.index(7) {
+            .chance(Ratio::percent(24))
+            .then(|| match web_prng.index(8) {
                 0 => WebChaosOp::SwitchProject {
                     project_pick: web_prng.index(16),
                 },
@@ -2104,7 +2126,13 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
                     use_ws_4401: web_prng.chance(Ratio::percent(50)),
                     tag,
                 },
-                _ => WebChaosOp::SessionSwitchPair { tag },
+                6 => WebChaosOp::SessionSwitchPair { tag },
+                _ => WebChaosOp::MobileBackgroundAndReopenThread {
+                    large_prev_turn: web_prng.chance(Ratio::percent(55)),
+                    wake_transport_fault: web_prng.chance(Ratio::percent(55)),
+                    foreground_in_cooldown: web_prng.chance(Ratio::percent(55)),
+                    tag,
+                },
             });
         ops.push(ChaosStep {
             backend: op,

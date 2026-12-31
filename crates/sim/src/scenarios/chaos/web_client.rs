@@ -5,21 +5,122 @@
 
 use super::{WEB_CHAOS_THEMES, WebChaosOp, check_expected_chaos_err, host_is_connected};
 use crate::{
+    scenarios::ui_harness::MountedProbeSession,
+    ui_probe::SimPropHandle,
     web_sim::{SimHttpFault, SimWebEngineHandle, SimWebHost, SimWebStorage},
     world::{PRIMARY_CLIENT, SimWorld},
 };
 use anyhow::{Context, Result, ensure};
 use canban_types::{
     ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, GLOBAL_PROJECT_ID,
-    MAIN_THREAD_ID, MAX_MESSAGES_PER_THREAD,
+    MAIN_THREAD_ID, MAX_MESSAGES_PER_THREAD, Snapshot,
 };
-use canban_ui::web_engine::{
-    WEB_CHAT_CACHE_STORAGE_KEY, WEB_CHAT_OUTBOX_STORAGE_KEY, WEB_DEVICE_PREFS_STORAGE_KEY,
-    WEB_SESSION_PREFS_STORAGE_KEY, WS_CLOSE_SESSION_REVOKED, WS_PING_PROBE_TIMEOUT_MS,
-    WebHost as _, WsAction, restore_project_from_prefs,
+use canban_ui::{
+    chats::state::{AcpRuntimesState, ThreadMessagesState},
+    mobile::{self, MobileState},
+    presenter::Ui,
+    web_engine::{
+        WEB_CHAT_CACHE_STORAGE_KEY, WEB_CHAT_OUTBOX_STORAGE_KEY, WEB_DEVICE_PREFS_STORAGE_KEY,
+        WEB_SESSION_PREFS_STORAGE_KEY, WS_CLOSE_SESSION_REVOKED, WS_PING_PROBE_TIMEOUT_MS,
+        WebHost as _, WsAction, restore_project_from_prefs,
+    },
 };
-use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use nsh_core::{element::Root, prelude::*};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
+
+type MobileReopenRpcReq = (&'static str, Value, oneshot::Sender<Result<Value>>);
+type MobileReopenAct = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+#[derive(Default)]
+struct MobileReopenDriverState {
+    next: Option<MobileReopenAct>,
+    requests: VecDeque<MobileReopenRpcReq>,
+}
+type MobileReopenDriver = SimPropHandle<MobileReopenDriverState>;
+
+#[derive(Clone, PartialEq, Props)]
+struct MobileReopenProbeProps {
+    #[prop(default)]
+    snapshot: Prop<Value>,
+    #[prop(default)]
+    cached_messages: Prop<Value>,
+    #[prop(default)]
+    cached_highwater: Prop<u64>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    driver: Prop<MobileReopenDriver>,
+}
+
+#[component]
+fn MobileReopenProbe(props: MobileReopenProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let driver = props.driver.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    let state = MobileState::new();
+    let req_driver = driver.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(2026),
+        move |method, params, _project| {
+            let (tx, rx) = oneshot::channel();
+            req_driver.lock().requests.push_back((method, params, tx));
+            async move { rx.await? }
+        },
+    );
+    let snapshot: Snapshot =
+        serde_json::from_value(props.snapshot.get_untracked()).expect("mobile reopen snapshot");
+    let cached_msgs: Vec<ChatMessage> =
+        serde_json::from_value(props.cached_messages.get_untracked())
+            .expect("mobile reopen cached messages");
+    let cached_hw = props.cached_highwater.get_untracked();
+    let hosts = snapshot.client.host_summaries.values().cloned().collect();
+    batch(move || {
+        ui.narrow.set(true);
+        ui.runtime_clock.set(now_ms);
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(snapshot);
+        ui.snapshot_ready.set(true);
+        let mut runtimes = AcpRuntimesState::fallback_preview();
+        runtimes.loaded = true;
+        ui.chats.acp_runtimes.set(runtimes);
+        ui.chats.threads.update(|map| {
+            map.insert(
+                MAIN_THREAD_ID.to_owned(),
+                ThreadMessagesState {
+                    messages: cached_msgs,
+                    loading: false,
+                    initialized: true,
+                    highwater_sequence: cached_hw,
+                    has_more_before: false,
+                    loading_older: false,
+                    history_expanded: false,
+                    error: String::new(),
+                },
+            );
+        });
+    });
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .label("__mob_reopen_act")
+                .on_press(move |_: &()| {
+                    let action = driver
+                        .lock()
+                        .next
+                        .take()
+                        .expect("queued mobile reopen action");
+                    action(ui, state);
+                }),
+        )
+        .child(mobile::screen(ui, state))
+}
 
 pub(super) struct ChaosWebClient {
     server_key: &'static str,
@@ -876,6 +977,275 @@ impl ChaosWebClient {
                 self.expected_last_project = None;
                 self.session_isolation_tested = true;
                 world.hit("chaos.web.session_switch_request_auth_pair");
+            }
+            WebChaosOp::MobileBackgroundAndReopenThread {
+                large_prev_turn,
+                wake_transport_fault,
+                foreground_in_cooldown,
+                tag,
+            } => {
+                let Some(cookie) = self.host.cookie_token() else {
+                    return Ok(());
+                };
+                // 1. Ensure WS is connected and seed Turn 1 on the server (`MAIN_THREAD_ID`).
+                //    When `large_prev_turn == true`, Turn 1's terminal message is > 200 KiB so
+                //    re-fetching `after_sequence = highwater - 1` under the 256 KiB byte budget
+                //    triggers `truncated_by_bytes: true` on real AppServer SQLite!
+                let prev_text = if *large_prev_turn {
+                    format!(
+                        "{} prev-turn seed={} tag={tag}",
+                        "P".repeat(220_000),
+                        self.seed
+                    )
+                } else {
+                    format!("Mobile prev-turn seed={} tag={tag}", self.seed)
+                };
+                let t1_res = world.web_rpc(
+                    self.server_key,
+                    &cookie,
+                    "chat.send",
+                    json!({
+                        "thread_id": MAIN_THREAD_ID,
+                        "text": prev_text,
+                        "trigger_turn": false,
+                    }),
+                )?;
+                let seq_t1 = t1_res["message"]["sequence"]
+                    .as_u64()
+                    .context("MobileBackgroundAndReopenThread Turn 1 missing sequence")?;
+
+                // Hydrate the mobile client's Turn 1 snapshot + cached messages via real
+                // `WebClientEngine` RPCs (NO `clear_snapshot_hash()` shortcut!).
+                let (snap_t1, cached_t1_msgs, active_gen) =
+                    self.actor.run(world, 20_000, |engine| async move {
+                        let _ = engine.disconnect_ws();
+                        let _ = engine.connect_ws();
+                        let sock_gen = engine.active_socket_gen();
+                        let _ = engine.on_ws_open(sock_gen);
+                        let snap = match engine
+                            .merged_snapshot_if_changed()
+                            .await
+                            .map_err(|e| anyhow::anyhow!("mobile reopen t1 app.state: {e}"))?
+                        {
+                            Some(s) => s,
+                            None => engine
+                                .cached_snapshot()
+                                .context("mobile reopen t1 cached_snapshot missing")?,
+                        };
+                        let raw = engine
+                            .call_routed(
+                                "chat.messages.list",
+                                json!({
+                                    "thread_id": MAIN_THREAD_ID,
+                                    "limit": canban_ui::web_sync::WEB_CHAT_INITIAL_PAGE_LIMIT,
+                                    "max_bytes": canban_ui::web_sync::WEB_CHAT_INITIAL_MAX_BYTES,
+                                }),
+                            )
+                            .await
+                            .map_err(|e| {
+                                anyhow::anyhow!("mobile reopen t1 chat.messages.list: {e}")
+                            })?;
+                        let msgs: Vec<ChatMessage> =
+                            serde_json::from_value(raw["messages"].clone())
+                                .context("deserialize mobile reopen t1 messages")?;
+                        Ok((snap, msgs, sock_gen))
+                    })?;
+                let cached_hw = cached_t1_msgs
+                    .iter()
+                    .map(|m| m.sequence)
+                    .max()
+                    .unwrap_or(seq_t1);
+
+                // 2. Phone goes to background (ZERO WS frames delivered to mobile).
+                //    Server advances Turn 2 (`seq_t2_a`, `seq_t2_b`) directly.
+                let t2_a_text = if *large_prev_turn {
+                    format!(
+                        "{} post-bg-a seed={} tag={tag}",
+                        "Q".repeat(50_000),
+                        self.seed
+                    )
+                } else {
+                    format!("Mobile post-bg turn2a seed={} tag={tag}", self.seed)
+                };
+                let _ = world.web_rpc(
+                    self.server_key,
+                    &cookie,
+                    "chat.send",
+                    json!({
+                        "thread_id": MAIN_THREAD_ID,
+                        "text": t2_a_text,
+                        "trigger_turn": false,
+                    }),
+                )?;
+                let turn2_marker = format!("Mobile post-bg turn2b seed={} tag={tag}", self.seed);
+                let t2_b_res = world.web_rpc(
+                    self.server_key,
+                    &cookie,
+                    "chat.send",
+                    json!({
+                        "thread_id": MAIN_THREAD_ID,
+                        "text": turn2_marker,
+                        "trigger_turn": false,
+                    }),
+                )?;
+                let seq_t2_b = t2_b_res["message"]["sequence"]
+                    .as_u64()
+                    .context("MobileBackgroundAndReopenThread Turn 2b missing sequence")?;
+                ensure!(
+                    seq_t2_b > seq_t1,
+                    "Turn 2b sequence ({seq_t2_b}) must exceed Turn 1 ({seq_t1})"
+                );
+
+                // 3. Phone resumes foreground (`on_foreground` + `on_ws_frame_activity`).
+                //    When `foreground_in_cooldown == true`, advance only 500ms (< 2000ms cooldown).
+                //    Only resync `app.state` if `on_ws_frame_activity` genuinely emits `WsAction::Resync`!
+                let fg_advance_ms = if *foreground_in_cooldown { 500 } else { 2_500 };
+                self.host.advance_ms(fg_advance_ms);
+                let host_fg = self.host.clone();
+                let snap_after_fg = self.actor.run(world, 20_000, move |engine| async move {
+                    let fg_acts = engine.on_foreground();
+                    ensure!(
+                        fg_acts
+                            .iter()
+                            .any(|a| matches!(a, WsAction::SendPing { .. })),
+                        "on_foreground while connected must send ping probe: {fg_acts:?}"
+                    );
+                    host_fg.advance_ms(50);
+                    let pong_acts = engine.on_ws_frame_activity(active_gen);
+                    if pong_acts.contains(&WsAction::Resync) {
+                        let refreshed = engine
+                            .merged_snapshot_if_changed()
+                            .await
+                            .map_err(|e| anyhow::anyhow!("mobile reopen fg resync: {e}"))?;
+                        Ok(refreshed.unwrap_or(snap_t1))
+                    } else {
+                        // Cooldown suppressed `WsAction::Resync` -> UI keeps stale `snap_t1`!
+                        Ok(snap_t1)
+                    }
+                })?;
+
+                // 4. Open Mobile conversation WITHOUT calling `chat.send`, driving the real
+                //    `mobile::screen` -> `mobile::chats::thread_view_inner` (`evaluate_thread_fetch_skip`,
+                //    `compute_incremental_after_seq`, `chat.messages.list` with `max_bytes = 256 KiB`,
+                //    `reconcile_fetched_messages`) backed by real `AppServer` SQLite over `turmoil` TCP.
+                let now_ms = self.host.now_ms();
+                let driver = MobileReopenDriver::default();
+                let snap_val = serde_json::to_value(&snap_after_fg)?;
+                let cached_val = serde_json::to_value(&cached_t1_msgs)?;
+                let driver_prop = driver.clone();
+                let (mut core, mut mounted, clock) = MountedProbeSession::mount_standard(
+                    390.,
+                    844.,
+                    now_ms,
+                    &Root::new::<MobileReopenProbe>(move || MobileReopenProbeProps {
+                        snapshot: snap_val.clone().into(),
+                        cached_messages: cached_val.clone().into(),
+                        cached_highwater: cached_hw.into(),
+                        now_ms: now_ms.into(),
+                        driver: driver_prop.clone().into(),
+                    }),
+                )
+                .into_parts();
+                let _clock = clock.enter();
+
+                driver.lock().next.replace(Box::new(|_, st| {
+                    st.push_chat(MAIN_THREAD_ID.to_owned());
+                }));
+                mounted.press(&mut core, &clock, "__mob_reopen_act")?;
+
+                let mut inject_wake_fault = *wake_transport_fault;
+                let mut wake_fault_injected = false;
+                for _ in 0..8 {
+                    let mut progressed = false;
+                    loop {
+                        let req = driver.lock().requests.pop_front();
+                        let Some((method, params, tx)) = req else {
+                            break;
+                        };
+                        progressed = true;
+                        ensure!(
+                            method != "chat.send",
+                            "MobileBackgroundAndReopenThread must converge WITHOUT calling chat.send"
+                        );
+                        let resp = match method {
+                            "chat.messages.list" => {
+                                if inject_wake_fault {
+                                    inject_wake_fault = false;
+                                    wake_fault_injected = true;
+                                    Err(anyhow::anyhow!(
+                                        "TypeError: Load failed (simulated mobile wake transport fault)"
+                                    ))
+                                } else {
+                                    self.actor.run(world, 20_000, move |engine| async move {
+                                        engine
+                                            .call_routed("chat.messages.list", params)
+                                            .await
+                                            .map_err(|e| anyhow::anyhow!("{e}"))
+                                    })
+                                }
+                            }
+                            "acp.runtimes.list" => Ok(json!({
+                                "default_acp_agent": "codex",
+                                "runtimes": []
+                            })),
+                            _ => Ok(json!({ "ok": true })),
+                        };
+                        let _ = tx.send(resp);
+                    }
+                    mounted.pump(&mut core, &clock);
+                    if wake_fault_injected {
+                        wake_fault_injected = false;
+                        // Simulate network wake recovery (`reconnect_epoch` bump) WITHOUT `chat.send`.
+                        driver.lock().next.replace(Box::new(|ui, _| {
+                            ui.reconnect_epoch.update(|e| *e = e.wrapping_add(1));
+                        }));
+                        mounted.press(&mut core, &clock, "__mob_reopen_act")?;
+                        progressed = true;
+                    }
+                    if !progressed {
+                        break;
+                    }
+                }
+
+                // 5. Strict convergence check against authoritative AppServer SQLite tail.
+                let view_state = Arc::new(Mutex::new((0u64, Vec::<ChatMessage>::new())));
+                let view_state_cb = Arc::clone(&view_state);
+                driver.lock().next.replace(Box::new(move |ui, _| {
+                    ui.chats.threads.with_untracked(|map| {
+                        if let Some(st) = map.get(MAIN_THREAD_ID) {
+                            *view_state_cb.lock().unwrap() =
+                                (st.highwater_sequence, st.messages.clone());
+                        }
+                    });
+                }));
+                mounted.press(&mut core, &clock, "__mob_reopen_act")?;
+                let (view_hw, view_msgs) = view_state.lock().unwrap().clone();
+
+                let db_raw = self.actor.run(world, 20_000, |engine| async move {
+                    engine
+                        .call_routed(
+                            "chat.messages.list",
+                            json!({
+                                "thread_id": MAIN_THREAD_ID,
+                                "limit": canban_ui::web_sync::WEB_CHAT_INITIAL_PAGE_LIMIT,
+                            }),
+                        )
+                        .await
+                        .map_err(|e| anyhow::anyhow!("mobile reopen db tail: {e}"))
+                })?;
+                let db_tail: Vec<ChatMessage> = serde_json::from_value(db_raw["messages"].clone())
+                    .context("deserialize mobile reopen db tail")?;
+                let db_tail_seq = db_tail.iter().map(|m| m.sequence).max().unwrap_or(0);
+                ensure!(
+                    view_hw >= seq_t2_b && view_hw == db_tail_seq,
+                    "MobileBackgroundAndReopenThread stale view! highwater={view_hw}, expected={db_tail_seq} (turn2b={seq_t2_b}, large_prev_turn={large_prev_turn}, wake_transport_fault={wake_transport_fault}, foreground_in_cooldown={foreground_in_cooldown})"
+                );
+                ensure!(
+                    view_msgs.iter().any(|m| m.sequence == seq_t2_b)
+                        && mounted.contains_text(&turn2_marker),
+                    "MobileBackgroundAndReopenThread failed to render Turn 2b (seq={seq_t2_b}) without chat.send (large_prev_turn={large_prev_turn}, wake_transport_fault={wake_transport_fault}, foreground_in_cooldown={foreground_in_cooldown})"
+                );
+                world.hit("chaos.web.mobile_background_reopen_converged");
             }
         }
         Ok(())
