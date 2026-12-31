@@ -336,7 +336,7 @@ impl ChaosProfile {
         let enable_clock_faults = prng.chance(Ratio::percent(55));
         let enable_stream_faults = prng.chance(Ratio::percent(65));
         let enable_half_open_blackhole = prng.chance(Ratio::percent(50));
-        let enable_auth_faults = prng.chance(Ratio::percent(50));
+        let enable_auth_faults = prng.chance(Ratio::percent(65));
         let enable_storage_faults = prng.chance(Ratio::percent(75));
         let enable_dual_write_failpoints = prng.chance(Ratio::percent(70));
 
@@ -363,7 +363,7 @@ impl ChaosProfile {
         for w in &mut weights[..RANDOMIZED_OP_KINDS] {
             *w = prng.range_inclusive(1, 4) as u32;
         }
-        weights[44] = prng.range_inclusive(24, 34) as u32;
+        weights[44] = prng.range_inclusive(42, 52) as u32;
         if enable_partitions {
             weights[19] += 5;
         }
@@ -372,6 +372,9 @@ impl ChaosProfile {
         }
         if enable_schedules {
             weights[26] += 6;
+        }
+        if enable_auth_faults {
+            weights[28] += 8;
         }
         if enable_project_archive {
             weights[29] += 5;
@@ -1479,7 +1482,7 @@ struct BotChaosDeck {
     prng: Prng,
     kind_deck: [u8; 30],
     kind_cursor: usize,
-    acp_deck: [u8; 12],
+    acp_deck: [u8; 13],
     acp_cursor: usize,
 }
 
@@ -1488,7 +1491,9 @@ impl BotChaosDeck {
         let mut prng = Prng::from_seed(seed ^ 0xB07C_4A05_2026_1337);
         let mut kind_deck: [u8; 30] = std::array::from_fn(|i| i as u8);
         prng.shuffle(&mut kind_deck);
-        let mut acp_deck: [u8; 12] = std::array::from_fn(|i| i as u8);
+        // Weight arm 7 (`agy_eof_continue_steer`, which requires 2 consecutive online turns)
+        // with 2 deck slots so 12-seed batches reliably exercise it even under WAN/partition chaos.
+        let mut acp_deck: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 7, 8, 9, 10, 11];
         prng.shuffle(&mut acp_deck);
         Self {
             prng,
@@ -1593,7 +1598,7 @@ impl BotChaosDeck {
             13 => BotChaosOp::ListBotCommands {
                 bot_pick: self.prng.index(16),
             },
-            14 | 22 => BotChaosOp::WebGatewayOp {
+            14 => BotChaosOp::WebGatewayOp {
                 op_pick: self.prng.index(4) as u8,
                 tag,
             },
@@ -1605,12 +1610,17 @@ impl BotChaosDeck {
                 op_pick: self.prng.index(2) as u8,
                 tag,
             },
-            18 | 24 | 25 | 26 | 28 => BotChaosOp::AcpFaultChaos {
+            18 | 22 | 24 | 25 | 26 | 28 | 29 => BotChaosOp::AcpFaultChaos {
                 thread_pick: self.prng.index(16),
                 fault_pick: self.next_acp_fault(),
                 tag,
             },
-            20 | 21 => BotChaosOp::ProjectBotGitObserve { op_pick: 0, tag },
+            20 => BotChaosOp::ProjectBotGitObserve { op_pick: 0, tag },
+            21 => BotChaosOp::SubagentProtocolChaos {
+                vendor_pick: (self.prng.index(16) % 5) as u8,
+                fault_pick: (tag % 4) as u8,
+                tag,
+            },
             19 | 27 => {
                 let pick = self.prng.index(6) as u8;
                 BotChaosOp::AgySwarmSessionLifecycle {
@@ -1619,11 +1629,6 @@ impl BotChaosDeck {
                     tag,
                 }
             }
-            29 => BotChaosOp::BotScheduleOp {
-                bot_pick: self.prng.index(16),
-                op_pick: self.prng.index(3) as u8,
-                tag,
-            },
             _ => BotChaosOp::ProjectBotGitObserve {
                 op_pick: self.prng.index(2) as u8,
                 tag,
