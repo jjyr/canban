@@ -4016,20 +4016,30 @@ impl ChaosRunner<'_> {
                 };
 
                 // Retry up to 3 times in case a concurrent background server read (e.g. websocket,
-                // outbox retry, or scheduler tick during high-latency WAN transit) consumes a
-                // 1-shot `ReadError` before our RPC arrives; escalate armed count on retries and
-                // clear immediately after `client_call` returns so our target RPC hits the fault.
+                // outbox retry, or scheduler tick during high-latency WAN transit) consumes the
+                // 1-shot `ReadError` before our RPC arrives. Keep `count = 1` on every attempt so
+                // concurrent outbox writes never steal a multi-shot fault; on the final fallback
+                // attempt execute `server_call` (zero WAN transit window) so `method` itself hits
+                // the real SQLite VFS `xRead` hook and must surface `SQLITE_IOERR_READ`.
                 let mut surfaced_err = false;
                 for attempt in 0..3u32 {
                     let pre_fired = faults.read_fired_count();
-                    let arm_count = match attempt {
-                        0 => 1,
-                        1 => 4,
-                        _ => 16,
+                    world.inject_storage_read_error(&host)?;
+                    let mut res = if attempt < 2 {
+                        world.client_call(method, params.clone(), Some(&pid))
+                    } else {
+                        let srv_params = if method == "card.get" {
+                            let raw_cid = params["card_id"]
+                                .as_str()
+                                .map(strip_host_id)
+                                .unwrap_or_default();
+                            json!({ "card_id": raw_cid })
+                        } else {
+                            params.clone()
+                        };
+                        world.server_call(&srv_name, method, srv_params)
                     };
-                    world.inject_storage_read_errors(&host, arm_count)?;
-                    let mut res = world.client_call(method, params.clone(), Some(&pid));
-                    if faults.read_fired_count() == pre_fired && res.is_err() {
+                    if attempt < 2 && faults.read_fired_count() == pre_fired && res.is_err() {
                         world.advance(Duration::from_millis(100))?;
                         res = world.client_call(method, params.clone(), Some(&pid));
                     }
@@ -4371,21 +4381,31 @@ impl ChaosRunner<'_> {
                 };
 
                 // Retry up to 3 times in case a concurrent background server read (e.g. scheduler,
-                // outbox retry, or subscription tick during high-latency WAN transit) consumes a
-                // 1-shot `SilentPageBitFlip` before our RPC arrives; escalate armed count on
-                // retries and clear immediately after `client_call` returns so our target RPC
-                // hits the bitflip and must surface `SQLITE_CORRUPT`.
+                // outbox retry, or subscription tick during high-latency WAN transit) consumes the
+                // 1-shot `SilentPageBitFlip` before our RPC arrives. Keep `count = 1` on every
+                // attempt so concurrent outbox writes never steal a multi-shot fault and fail
+                // with `SQLITE_CORRUPT`; on the final fallback attempt execute `server_call` (zero
+                // WAN transit window) so `method` itself hits the real SQLite VFS bitflip hook and
+                // must surface `SQLITE_CORRUPT`.
                 let mut surfaced_err = false;
                 for attempt in 0..3u32 {
                     let pre_fired = faults.bitflip_fired_count();
-                    let arm_count = match attempt {
-                        0 => 1,
-                        1 => 4,
-                        _ => 16,
+                    world.inject_storage_silent_page_bitflip(&host)?;
+                    let mut res = if attempt < 2 {
+                        world.client_call(method, params.clone(), Some(&pid))
+                    } else {
+                        let srv_params = if method == "card.get" {
+                            let raw_cid = params["card_id"]
+                                .as_str()
+                                .map(strip_host_id)
+                                .unwrap_or_default();
+                            json!({ "card_id": raw_cid })
+                        } else {
+                            params.clone()
+                        };
+                        world.server_call(&srv_name, method, srv_params)
                     };
-                    world.inject_storage_silent_page_bitflips(&host, arm_count)?;
-                    let mut res = world.client_call(method, params.clone(), Some(&pid));
-                    if faults.bitflip_fired_count() == pre_fired && res.is_err() {
+                    if attempt < 2 && faults.bitflip_fired_count() == pre_fired && res.is_err() {
                         world.advance(Duration::from_millis(100))?;
                         res = world.client_call(method, params.clone(), Some(&pid));
                     }
