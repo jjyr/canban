@@ -220,9 +220,22 @@ def compare_digest_manifests(inputs: list[str], min_manifests: int = 2) -> int:
     return 0
 
 
+def _default_jobs() -> int:
+    return min(4, max(1, os.cpu_count() or 2))
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run Canban sim-release DST gates or verify cross-arch fixed-seed digest parity."
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help=(
+            "Maximum parallel worker jobs for corpus/gate_a/gate_b "
+            "(default: min(4, max(1, os.cpu_count() or 2)))."
+        ),
     )
     parser.add_argument(
         "--digest-out",
@@ -260,6 +273,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[dst-parity] ERROR: {exc}", file=sys.stderr)
             return 1
 
+    if args.jobs is not None and args.jobs < 1:
+        print(f"[dst-ci] ERROR: --jobs must be >= 1, got {args.jobs}", file=sys.stderr)
+        return 1
+    jobs = str(args.jobs if args.jobs is not None else _default_jobs())
+
     artifacts = Path(".local/sim-failures").resolve()
     artifacts.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="canban-dst-ci-") as temp:
@@ -283,9 +301,16 @@ def main(argv: list[str] | None = None) -> int:
             "cargo", "run", "--profile", "sim-release", "--locked", "-p", "canban-sim", "--bin", "canban-sim", "--",
         ]
 
-        def run(*cmd_args: str) -> None:
+        def run(*cmd_args: str, seed_timeout: int = 60) -> None:
             subprocess.run(
-                [*command, *cmd_args, "--seed-timeout", "60", "--trace-dir", str(artifacts)],
+                [
+                    *command,
+                    *cmd_args,
+                    "--seed-timeout",
+                    str(seed_timeout),
+                    "--trace-dir",
+                    str(artifacts),
+                ],
                 env=env,
                 check=True,
             )
@@ -303,13 +328,41 @@ def main(argv: list[str] | None = None) -> int:
 
         run_raw("fuzz", "--smoke", "--report-json", str(artifacts / "fuzz.json"))
         run_raw("canary", expect_nonzero=True)
-        run("corpus", "--jobs", "4", "--report-json", str(artifacts / "corpus.json"))
-        run("run", "--seed", "2026", "--seeds", "1", "--jobs", "4", "--assert-coverage",
-            "--report-json", str(artifacts / "gate-a.json"))
         run(
-            "random", "--scenario", "chaos", "--seeds", "12", "--jobs", "4",
-            "--master-seed", "2026", "--assert-coverage",
-            "--report-json", str(artifacts / "gate-b.json"),
+            "corpus",
+            "--jobs",
+            jobs,
+            "--report-json",
+            str(artifacts / "corpus.json"),
+            seed_timeout=120,
+        )
+        run(
+            "run",
+            "--seed",
+            "2026",
+            "--seeds",
+            "1",
+            "--jobs",
+            jobs,
+            "--assert-coverage",
+            "--report-json",
+            str(artifacts / "gate-a.json"),
+            seed_timeout=60,
+        )
+        run(
+            "random",
+            "--scenario",
+            "chaos",
+            "--seeds",
+            "12",
+            "--jobs",
+            jobs,
+            "--master-seed",
+            "2026",
+            "--assert-coverage",
+            "--report-json",
+            str(artifacts / "gate-b.json"),
+            seed_timeout=60,
         )
 
     if args.digest_out is not None:

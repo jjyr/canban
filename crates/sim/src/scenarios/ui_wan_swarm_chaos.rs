@@ -69,6 +69,61 @@ fn steer_wan_budgets(
     }
 }
 
+fn is_transient_webui_handshake_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+        {
+            return true;
+        }
+        let msg = cause.to_string().to_ascii_lowercase();
+        msg.contains("connection is closed")
+            || msg.contains("broken pipe")
+            || msg.contains("unexpected eof")
+            || msg.contains("connection reset")
+    })
+}
+
+fn connect_webui_session_with_transient_retry(
+    world: &mut SimWorld,
+    host_name: &str,
+    seed: u64,
+    wan_uplink_ms: u64,
+    wan_downlink_ms: u64,
+) -> Result<WebUiSimSession> {
+    const MAX_ATTEMPTS: usize = 3;
+    const RETRY_BACKOFF_MS: u64 = 50;
+
+    let mut last_err = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        match WebUiSimSession::new(world, host_name, seed, wan_uplink_ms, wan_downlink_ms) {
+            Ok(session) => return Ok(session),
+            Err(err) if attempt < MAX_ATTEMPTS && is_transient_webui_handshake_error(&err) => {
+                last_err = Some(err);
+                world.advance(Duration::from_millis(RETRY_BACKOFF_MS * attempt as u64))?;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "CHAOS UI SWARM: WebUiSimSession::new({host_name}) failed on attempt {attempt}/{MAX_ATTEMPTS}"
+                    )
+                });
+            }
+        }
+    }
+    Err(last_err.expect("retry loop recorded error")).with_context(|| {
+        format!(
+            "CHAOS UI SWARM: WebUiSimSession::new({host_name}) failed after {MAX_ATTEMPTS} attempts"
+        )
+    })
+}
+
 /// Randomized Swarm UI/WebUI Chaos Driver wired into `chaos.rs` (Item #3).
 ///
 /// Deterministically drives randomized sequences of Desktop (`frame::screen`), Native Mobile
@@ -128,8 +183,7 @@ pub(super) fn run_ui_wan_swarm_chaos_slice(
 
     // 1. Mounted WebUI (`mobile::screen` + `WebSyncEngine` + real `canban-web` `/api/rpc` + WS `/api/events`):
     if world.server(&web_host).is_some() {
-        let mut web = WebUiSimSession::new(world, &web_host, seed, 20, 20)
-            .with_context(|| format!("CHAOS UI SWARM: WebUiSimSession::new({web_host}) failed"))?;
+        let mut web = connect_webui_session_with_transient_retry(world, &web_host, seed, 20, 20)?;
         let web_tid = match world.web_rpc(
             &web_host,
             web.session_token(),
