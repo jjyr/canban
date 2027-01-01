@@ -751,13 +751,15 @@ pub fn run(seed: u64) -> Result<u64> {
         //     `{ outcome, summary }` with NO `state`, NO `request_key`, and omitted `task_id`
         //     must succeed (`accepted: true`) and record `blocked`, `backlog`, and `completed`
         //     transitions accurately, while preserving legacy `state`/`message`/`request_key` aliases.
-        let outcome_repo_tmp = tempfile::tempdir().context("create temp repo for outcome test")?;
+        let outcome_repo_dir = world
+            .project_dir("mcp-outcome-project")
+            .context("create deterministic repo dir for outcome test")?;
         let outcome_proj = world.client_call(
             "project.create",
             json!({
                 "host_id": TARGET_HOST,
                 "name": "MCP Outcome Project",
-                "directory": outcome_repo_tmp.path().display().to_string(),
+                "directory": outcome_repo_dir,
             }),
             None,
         )?;
