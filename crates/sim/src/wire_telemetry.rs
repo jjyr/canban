@@ -194,6 +194,128 @@ impl WirePayloadTracker {
         Self::default()
     }
 
+    pub fn to_worker_json(&self) -> Value {
+        let stats_to_json = |s: &MethodPayloadStats| {
+            serde_json::json!({
+                "count": s.count,
+                "total_req_raw_bytes": s.total_req_raw_bytes,
+                "total_resp_raw_bytes": s.total_resp_raw_bytes,
+                "total_resp_gzip_bytes": s.total_resp_gzip_bytes,
+                "total_resp_zstd_bytes": s.total_resp_zstd_bytes,
+                "max_resp_raw_bytes": s.max_resp_raw_bytes,
+                "max_resp_gzip_bytes": s.max_resp_gzip_bytes,
+                "max_resp_zstd_bytes": s.max_resp_zstd_bytes,
+                "resp_raw_samples": s.resp_raw_samples,
+            })
+        };
+        let methods: Vec<Value> = self
+            .methods
+            .iter()
+            .map(|((ch, method), stats)| {
+                serde_json::json!({
+                    "channel": ch.as_str(),
+                    "method": method,
+                    "stats": stats_to_json(stats),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "methods": methods,
+            "full_state_stats": stats_to_json(&self.full_state_stats),
+            "mobile_state_stats": stats_to_json(&self.mobile_state_stats),
+            "unchanged_state_stats": stats_to_json(&self.unchanged_state_stats),
+            "full_snapshot_fields": self.full_snapshot_fields,
+            "mobile_snapshot_fields": self.mobile_snapshot_fields,
+            "transport_raw_bytes": self.transport_raw_bytes,
+            "transport_wire_bytes": self.transport_wire_bytes,
+            "transport_compressed_frames": self.transport_compressed_frames,
+            "transport_total_frames": self.transport_total_frames,
+            "acp": {
+                "total_turns": self.acp_payload_summary.total_turns,
+                "fresh_turns": self.acp_payload_summary.fresh_turns,
+                "warm_turns": self.acp_payload_summary.warm_turns,
+                "total_prompt_bytes": self.acp_payload_summary.total_prompt_bytes,
+                "total_system_prompt_bytes": self.acp_payload_summary.total_system_prompt_bytes,
+                "max_prompt_bytes": self.acp_payload_summary.max_prompt_bytes,
+            },
+            "channel": {
+                "total_ops": self.channel_outbound_summary.total_ops,
+                "telegram_ops": self.channel_outbound_summary.telegram_ops,
+                "discord_ops": self.channel_outbound_summary.discord_ops,
+                "slack_ops": self.channel_outbound_summary.slack_ops,
+                "feishu_ops": self.channel_outbound_summary.feishu_ops,
+                "edit_ops": self.channel_outbound_summary.edit_ops,
+                "plain_fallback_ops": self.channel_outbound_summary.plain_fallback_ops,
+                "max_utf16_len": self.channel_outbound_summary.max_utf16_len,
+                "max_char_len": self.channel_outbound_summary.max_char_len,
+            },
+        })
+    }
+
+    pub fn from_worker_json(val: &Value) -> anyhow::Result<Self> {
+        let stats_from_json = |v: &Value| -> anyhow::Result<MethodPayloadStats> {
+            Ok(MethodPayloadStats {
+                count: v["count"].as_u64().unwrap_or(0),
+                total_req_raw_bytes: v["total_req_raw_bytes"].as_u64().unwrap_or(0),
+                total_resp_raw_bytes: v["total_resp_raw_bytes"].as_u64().unwrap_or(0),
+                total_resp_gzip_bytes: v["total_resp_gzip_bytes"].as_u64().unwrap_or(0),
+                total_resp_zstd_bytes: v["total_resp_zstd_bytes"].as_u64().unwrap_or(0),
+                max_resp_raw_bytes: v["max_resp_raw_bytes"].as_u64().unwrap_or(0) as usize,
+                max_resp_gzip_bytes: v["max_resp_gzip_bytes"].as_u64().unwrap_or(0) as usize,
+                max_resp_zstd_bytes: v["max_resp_zstd_bytes"].as_u64().unwrap_or(0) as usize,
+                resp_raw_samples: serde_json::from_value(v["resp_raw_samples"].clone())?,
+            })
+        };
+        let mut methods = BTreeMap::new();
+        if let Some(arr) = val["methods"].as_array() {
+            for item in arr {
+                let ch = match item["channel"].as_str() {
+                    Some("web_mobile") => WireChannel::WebMobile,
+                    Some("node_sync") => WireChannel::NodeSync,
+                    other => anyhow::bail!("unknown wire channel: {other:?}"),
+                };
+                let method = item["method"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing wire method name"))?
+                    .to_owned();
+                methods.insert((ch, method), stats_from_json(&item["stats"])?);
+            }
+        }
+        Ok(Self {
+            methods,
+            full_state_stats: stats_from_json(&val["full_state_stats"])?,
+            mobile_state_stats: stats_from_json(&val["mobile_state_stats"])?,
+            unchanged_state_stats: stats_from_json(&val["unchanged_state_stats"])?,
+            full_snapshot_fields: serde_json::from_value(val["full_snapshot_fields"].clone())?,
+            mobile_snapshot_fields: serde_json::from_value(val["mobile_snapshot_fields"].clone())?,
+            transport_raw_bytes: val["transport_raw_bytes"].as_u64().unwrap_or(0),
+            transport_wire_bytes: val["transport_wire_bytes"].as_u64().unwrap_or(0),
+            transport_compressed_frames: val["transport_compressed_frames"].as_u64().unwrap_or(0),
+            transport_total_frames: val["transport_total_frames"].as_u64().unwrap_or(0),
+            acp_payload_summary: SimAcpPayloadSummary {
+                total_turns: val["acp"]["total_turns"].as_u64().unwrap_or(0) as usize,
+                fresh_turns: val["acp"]["fresh_turns"].as_u64().unwrap_or(0) as usize,
+                warm_turns: val["acp"]["warm_turns"].as_u64().unwrap_or(0) as usize,
+                total_prompt_bytes: val["acp"]["total_prompt_bytes"].as_u64().unwrap_or(0) as usize,
+                total_system_prompt_bytes: val["acp"]["total_system_prompt_bytes"]
+                    .as_u64()
+                    .unwrap_or(0) as usize,
+                max_prompt_bytes: val["acp"]["max_prompt_bytes"].as_u64().unwrap_or(0) as usize,
+            },
+            channel_outbound_summary: SimChannelOutboundSummary {
+                total_ops: val["channel"]["total_ops"].as_u64().unwrap_or(0),
+                telegram_ops: val["channel"]["telegram_ops"].as_u64().unwrap_or(0),
+                discord_ops: val["channel"]["discord_ops"].as_u64().unwrap_or(0),
+                slack_ops: val["channel"]["slack_ops"].as_u64().unwrap_or(0),
+                feishu_ops: val["channel"]["feishu_ops"].as_u64().unwrap_or(0),
+                edit_ops: val["channel"]["edit_ops"].as_u64().unwrap_or(0),
+                plain_fallback_ops: val["channel"]["plain_fallback_ops"].as_u64().unwrap_or(0),
+                max_utf16_len: val["channel"]["max_utf16_len"].as_u64().unwrap_or(0) as usize,
+                max_char_len: val["channel"]["max_char_len"].as_u64().unwrap_or(0) as usize,
+            },
+        })
+    }
+
     pub fn channel_totals(&self, channel: WireChannel) -> ChannelPayloadTotals {
         let mut out = ChannelPayloadTotals::default();
         for ((ch, _), stats) in &self.methods {

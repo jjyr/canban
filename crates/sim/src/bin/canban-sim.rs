@@ -317,6 +317,20 @@ enum Command {
         #[arg(long)]
         max_as_mib: Option<u64>,
     },
+    /// Internal single-seed worker invoked by multi-seed / parallel runners so every seed starts
+    /// with a fresh process-global Tokio `OwnedTasks` ID counter (`NEXT_ID == 1`), preventing
+    /// cross-thread shard-drop-order nondeterminism on `turmoil::Sim::crash` / `bounce`.
+    #[command(hide = true, name = "internal-seed-worker")]
+    InternalSeedWorker {
+        #[arg(long)]
+        scenario: String,
+        #[arg(long)]
+        seed: u64,
+        #[arg(long, default_value_t = 40)]
+        ops: usize,
+        #[arg(long)]
+        result_json: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1165,6 +1179,138 @@ fn format_panic_payload(payload: &(dyn Any + Send)) -> String {
         s.clone()
     } else {
         "non-string panic payload".into()
+    }
+}
+
+struct SeedWorkerPayload {
+    digest: std::result::Result<u64, String>,
+    coverage: CoverageTracker,
+    wire: WirePayloadTracker,
+}
+
+fn run_internal_seed_worker(
+    scenario: String,
+    seed: u64,
+    ops: usize,
+    result_json: PathBuf,
+) -> Result<()> {
+    let sc = Scenario::parse(&scenario)?;
+    let (res, coverage, wire) = std::thread::Builder::new()
+        .name("sim-seed-worker".into())
+        .stack_size(SIM_WORKER_STACK_BYTES)
+        .spawn(move || execute_seed_caught(sc, seed, ops))
+        .context("spawn isolated seed worker thread")?
+        .join()
+        .map_err(|payload| anyhow!("PANIC: {}", format_panic_payload(payload.as_ref())))?;
+    let payload = match res {
+        Ok(digest) => serde_json::json!({
+            "ok": true,
+            "digest": digest,
+            "coverage": coverage.to_worker_json(),
+            "wire": wire.to_worker_json(),
+        }),
+        Err(err) => serde_json::json!({
+            "ok": false,
+            "error": format!("{err:#}"),
+            "coverage": coverage.to_worker_json(),
+            "wire": wire.to_worker_json(),
+        }),
+    };
+    let encoded = serde_json::to_vec(&payload).context("serialize seed worker payload")?;
+    std::fs::write(&result_json, encoded)
+        .with_context(|| format!("write seed worker payload to {}", result_json.display()))?;
+    Ok(())
+}
+
+/// Runs a single simulation seed in a fresh child `canban-sim internal-seed-worker` process so
+/// process-global counters inside dependencies (notably Tokio's `OwnedTasks` 4-shard
+/// `ShardedList` indexed by process-global `task::Id::NEXT_ID % 4`) always start at `1` and
+/// cannot be scrambled across concurrent `--jobs > 1` worker threads or prior seeds.
+fn execute_seed_isolated(
+    sc: Scenario,
+    seed: u64,
+    ops: usize,
+) -> (Result<u64>, CoverageTracker, WirePayloadTracker) {
+    let run = || -> Result<SeedWorkerPayload> {
+        let exe = std::env::current_exe().context("resolve current canban-sim executable")?;
+        let result_file = tempfile::Builder::new()
+            .prefix("canban-sim-worker-")
+            .suffix(".json")
+            .tempfile()
+            .context("create temp result file for isolated seed worker")?;
+        let result_path = result_file.path().to_path_buf();
+
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let mut cmd = canban_exec::raw_command(exe);
+        cmd.arg("internal-seed-worker")
+            .arg("--scenario")
+            .arg(sc.name())
+            .arg("--seed")
+            .arg(seed.to_string())
+            .arg("--ops")
+            .arg(ops.to_string())
+            .arg("--result-json")
+            .arg(&result_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("spawn isolated worker for {} seed={seed}", sc.name()))?;
+        let mut guard = ChildGuard(Some(child));
+        let status = guard
+            .0
+            .as_mut()
+            .expect("child present")
+            .wait()
+            .context("wait for isolated seed worker")?;
+        guard.0 = None;
+        if !status.success() {
+            bail!(
+                "isolated seed worker exited with {status} for {} seed={seed} ops={ops}",
+                sc.name()
+            );
+        }
+        let raw = std::fs::read(&result_path)
+            .with_context(|| format!("read seed worker result from {}", result_path.display()))?;
+        let val: serde_json::Value =
+            serde_json::from_slice(&raw).context("decode seed worker payload JSON")?;
+        let digest = if val["ok"].as_bool() == Some(true) {
+            Ok(val["digest"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("missing digest in seed worker payload"))?)
+        } else {
+            Err(val["error"]
+                .as_str()
+                .unwrap_or("isolated seed worker failed")
+                .to_owned())
+        };
+        let coverage = CoverageTracker::from_worker_json(&val["coverage"])
+            .context("decode seed worker coverage")?;
+        let wire = WirePayloadTracker::from_worker_json(&val["wire"])
+            .context("decode seed worker wire telemetry")?;
+        Ok(SeedWorkerPayload {
+            digest,
+            coverage,
+            wire,
+        })
+    };
+
+    match run() {
+        Ok(payload) => (
+            payload.digest.map_err(anyhow::Error::msg),
+            payload.coverage,
+            payload.wire,
+        ),
+        Err(err) => (Err(err), CoverageTracker::new(), WirePayloadTracker::new()),
     }
 }
 
@@ -2532,8 +2678,11 @@ fn run_corpus(
 
                         watchdog.begin_seed(worker_id, entry.scenario, entry.seed, entry.ops);
                         let t0 = Instant::now();
-                        let (res, cov, wire) =
-                            execute_seed_caught(entry.scenario, entry.seed, entry.ops);
+                        let (res, cov, wire) = if total > 1 {
+                            execute_seed_isolated(entry.scenario, entry.seed, entry.ops)
+                        } else {
+                            execute_seed_caught(entry.scenario, entry.seed, entry.ops)
+                        };
                         watchdog.end_seed(worker_id);
                         let seed_vacuous = cov.vacuous_armed_faults();
                         vacuous_seeds.record(entry.scenario, entry.seed, entry.ops, &seed_vacuous);
@@ -2914,8 +3063,11 @@ fn run_suite(args: RunArgs) -> Result<()> {
 
                         watchdog.begin_seed(worker_id, entry.scenario, entry.seed, entry.ops);
                         let t0 = Instant::now();
-                        let (res, cov, wire) =
-                            execute_seed_caught(entry.scenario, entry.seed, entry.ops);
+                        let (res, cov, wire) = if total > 1 {
+                            execute_seed_isolated(entry.scenario, entry.seed, entry.ops)
+                        } else {
+                            execute_seed_caught(entry.scenario, entry.seed, entry.ops)
+                        };
                         watchdog.end_seed(worker_id);
                         let seed_vacuous = cov.vacuous_armed_faults();
                         vacuous_seeds.record(entry.scenario, entry.seed, entry.ops, &seed_vacuous);
@@ -3442,7 +3594,11 @@ fn run_random(args: RandomArgs) -> Result<()> {
 
                         watchdog.begin_seed(worker_id, sc, seed, ops);
                         let t0 = Instant::now();
-                        let (res, cov, wire) = execute_seed_caught(sc, seed, ops);
+                        let (res, cov, wire) = if max_seeds != Some(1) {
+                            execute_seed_isolated(sc, seed, ops)
+                        } else {
+                            execute_seed_caught(sc, seed, ops)
+                        };
                         watchdog.end_seed(worker_id);
                         let seed_vacuous = cov.vacuous_armed_faults();
                         vacuous_seeds.record(sc, seed, ops, &seed_vacuous);
@@ -3813,6 +3969,12 @@ fn main() -> Result<()> {
             max_rss_mib,
             max_as_mib,
         ),
+        Some(Command::InternalSeedWorker {
+            scenario,
+            seed,
+            ops,
+            result_json,
+        }) => run_internal_seed_worker(scenario, seed, ops, result_json),
     }
 }
 

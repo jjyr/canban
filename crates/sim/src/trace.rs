@@ -802,6 +802,25 @@ impl CoverageTracker {
         Self::default()
     }
 
+    pub fn to_worker_json(&self) -> serde_json::Value {
+        let faults = self.faults.lock().unwrap();
+        serde_json::json!({
+            "counts": self.counts,
+            "armed": faults.armed,
+            "fired": faults.fired,
+        })
+    }
+
+    pub fn from_worker_json(val: &serde_json::Value) -> Result<Self> {
+        let counts: BTreeMap<String, u64> = serde_json::from_value(val["counts"].clone())?;
+        let armed: BTreeMap<String, u64> = serde_json::from_value(val["armed"].clone())?;
+        let fired: BTreeMap<String, u64> = serde_json::from_value(val["fired"].clone())?;
+        Ok(Self {
+            counts,
+            faults: Mutex::new(FaultTelemetry { armed, fired }),
+        })
+    }
+
     pub fn hit(&mut self, property: &str) {
         self.hit_n(property, 1);
     }
