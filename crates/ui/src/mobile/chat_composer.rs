@@ -1412,20 +1412,10 @@ impl MobileComposerDock {
                         })
                     });
                     let tid_btn = tid_for_snippets.clone();
-                    let tid_wf_memo = tid_btn.clone();
-                    let wf_ctx_memo = computed(move || {
-                        ui.snapshot.with(|snap| {
-                            crate::workflow_trigger::workflow_trigger_context_for_thread(
-                                snap,
-                                &tid_wf_memo,
-                            )
-                        })
-                    });
                     dynamic(move || {
                         let (is_external, agent, acp_label) = pill_state.get();
                         let show_model = !is_external && !acp_label.trim().is_empty();
                         let tid_open = tid_btn.clone();
-                        let wf_ctx_opt = wf_ctx_memo.get();
                         let snippets_btn = press_target()
                             .app_class(motion::CONTROL_TRANSITION)
                             .w(px(44.))
@@ -1463,50 +1453,6 @@ impl MobileComposerDock {
                                     initial_body: None,
                                 });
                             });
-                        let workflow_btn = wf_ctx_opt.map(|ctx| {
-                            let tid_w = tid_btn.clone();
-                            press_target()
-                                .app_class(motion::CONTROL_TRANSITION)
-                                .w(px(44.))
-                                .h(px(44.))
-                                .min_w(px(44.))
-                                .min_h(px(44.))
-                                .flex_shrink_0()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .active(|s| s.opacity(0.72).scale(0.96))
-                                .accessibility_label(Some(SharedString::from("Run workflow")))
-                                .child(
-                                    view()
-                                        .w(px(30.))
-                                        .h(px(30.))
-                                        .rounded_full()
-                                        .bg(SURFACE)
-                                        .items_center()
-                                        .justify_center()
-                                        .pointer_events(PointerEvents::None)
-                                        .child(
-                                            icon_tinted(Icon::Trigger, MUTED).w(px(14.)).h(px(14.)),
-                                        ),
-                                )
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    quick_model_picker_open.set(false);
-                                    state.open_sheet(MobileSheet::WorkflowTrigger {
-                                        thread_id: tid_w.clone(),
-                                        project_id: ctx.project_id.clone(),
-                                        is_conversation: ctx.is_conversation,
-                                    });
-                                })
-                        });
-                        let right_controls = view()
-                            .flex_row()
-                            .items_center()
-                            .gap_0p5()
-                            .flex_shrink_0()
-                            .children(workflow_btn)
-                            .child(snippets_btn);
                         view()
                             .w_full()
                             .min_w(px(0.))
@@ -1579,7 +1525,7 @@ impl MobileComposerDock {
                             } else {
                                 view().flex_1().into_element()
                             })
-                            .child(right_controls)
+                            .child(snippets_btn)
                             .into_element()
                     })
                 };

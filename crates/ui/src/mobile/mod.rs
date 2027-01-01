@@ -29,7 +29,6 @@ mod snippets;
 pub mod terminals;
 #[cfg(target_arch = "wasm32")]
 pub mod web_pair;
-mod workflow_trigger;
 
 use crate::presenter::Ui;
 #[cfg(not(target_arch = "wasm32"))]
@@ -196,11 +195,6 @@ pub enum MobileSheet {
         project_id: Option<String>,
         initial_body: Option<String>,
     },
-    WorkflowTrigger {
-        thread_id: String,
-        project_id: String,
-        is_conversation: bool,
-    },
     Autopilot(String),
 }
 
@@ -208,11 +202,7 @@ impl MobileSheet {
     fn is_medium_default(&self) -> bool {
         matches!(
             self,
-            Self::ProjectPicker
-                | Self::MoveCard(_)
-                | Self::NetworkSync
-                | Self::WorkflowTrigger { .. }
-                | Self::Autopilot(_)
+            Self::ProjectPicker | Self::MoveCard(_) | Self::NetworkSync | Self::Autopilot(_)
         )
     }
 }
@@ -1618,21 +1608,6 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
             "Snippets".into(),
             snippets::snippets_sheet_body(ui, state, thread_id, project_id, initial_body)
                 .into_element(),
-        ),
-        MobileSheet::WorkflowTrigger {
-            thread_id,
-            project_id,
-            is_conversation,
-        } => (
-            "Workflow".into(),
-            workflow_trigger::workflow_trigger_sheet_body(
-                ui,
-                state,
-                thread_id,
-                project_id,
-                is_conversation,
-            )
-            .into_element(),
         ),
     };
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()

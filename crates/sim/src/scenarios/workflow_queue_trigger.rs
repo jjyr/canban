@@ -11,8 +11,7 @@
 //! 5. Project-bound Conversation `workflow.trigger` (idle) -> atomic Conversation -> Card
 //!    promotion (inheriting project & recent conversation context + `RichEmbed` in source
 //!    conversation) + `workflow.start` + `request_key` idempotency (zero duplicate Cards).
-//! 6. Non-project/Global conversation & Bot thread rejection by `workflow.trigger` and hiding by
-//!    `workflow_trigger_context_for_thread`.
+//! 6. Non-project/Global conversation & Bot thread rejection by `workflow.trigger`.
 //! 7. Multi-host routing & `SnapshotProjection` optimistic `WorkflowQueueCancel` + rollback.
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -23,9 +22,7 @@ use canban_types::{
 };
 use canban_ui::{
     presenter::submission::{InFlightMutationKind, SnapshotProjection},
-    workflow_trigger::{
-        format_step_summary, queued_workflow_for_thread, workflow_trigger_context_for_thread,
-    },
+    workflow_trigger::queued_workflow_for_thread,
 };
 use serde_json::json;
 use std::time::Duration;
@@ -397,7 +394,7 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("workflow_queue_trigger.conversation_promote_and_idempotency_verified");
 
-        // 4. Non-project / Global conversation & Bot thread MUST be rejected and hidden in UI.
+        // 4. Non-project / Global conversation & Bot thread MUST be rejected.
         let global_conv = world.client_call(
             "chat.thread.create",
             json!({ "title": "General Scratchpad" }),
@@ -434,16 +431,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 )
                 .is_err(),
             "bot thread must reject workflow.trigger"
-        );
-        // [B-ORACLE] Read local snapshot to verify UI guard predicates.
-        let snap_guard = world.server("local").context("local")?.snapshot()?;
-        ensure!(
-            workflow_trigger_context_for_thread(&snap_guard, &global_conv_tid).is_none(),
-            "non-project conversation must not expose [Workflow] trigger in UI"
-        );
-        ensure!(
-            workflow_trigger_context_for_thread(&snap_guard, "thread:bot:main").is_none(),
-            "bot thread must not expose [Workflow] trigger in UI"
         );
         world.hit("workflow_queue_trigger.non_project_and_bot_rejected");
 
@@ -605,7 +592,6 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("remote queued workflow visible in merged snapshot")?
             .thread_id
             .clone();
-        ensure!(format_step_summary(&["develop".into(), "review".into()]) == "develop → review");
 
         let mut proj = SnapshotProjection::default();
         let tr = proj.begin_in_flight(
